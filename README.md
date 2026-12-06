@@ -37,6 +37,11 @@ unchanged.
 3. Double-click the app. The first time, go to System Settings > Privacy & Security and click "Open Anyway". If it can't see
    the folder, it asks you to pick it once.
 
+**Linux** (x86_64, a Vulkan driver)
+1. Download the Linux tar.gz from the [latest release](https://github.com/argallo/DeCombat/releases/latest) and unpack it.
+2. Put your client folder next to the `DeCombat` file, or pick it when it asks.
+3. Run `./DeCombat`. `./install-menu-entry.sh` adds it to your application menu with its logo.
+
 **iPad** (Bluetooth keyboard and mouse required)
 
 There's no download yet: you build the app on a Mac with Xcode and copy your client folder across. A free Apple ID's install

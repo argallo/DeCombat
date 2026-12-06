@@ -160,6 +160,48 @@ jobs:
           retention-days: 30
 
   # On a tag or by hand only: a Mac runner's minutes are not spent on every master push.
+  linux-client:
+    name: game download (Linux x86_64)
+    # 22.04: binaries linked against its glibc 2.35 also run on newer distributions (not the reverse)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: a release needs its lobby
+        shell: bash
+        run: |
+          if [ -n "$DC_FRIEND_SERVER" ]; then exit 0; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::set the repository variable DC_FRIEND_SERVER: a release without its client packages is not published"; exit 1; fi
+          echo "::warning::set the repository variable DC_FRIEND_SERVER to build the game downloads; only the bare client is uploaded"
+      - name: Install Rust
+        run: rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-linux-gnu && rustup default 1.99.1
+      - name: client libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config
+      - name: build settings
+        run: bash tools/ci_env.sh
+      - name: build dc-client
+        run: cargo build --locked --release -p dc-client -p dc-botclient --target x86_64-unknown-linux-gnu
+      - name: check for build machine paths
+        run: bash tools/ci_check_paths.sh --warn target/x86_64-unknown-linux-gnu/release/dc-client
+      - name: package the Linux tar.gz
+        if: env.DC_FRIEND_SERVER != ''
+        run: bash tools/friend_pack_linux.sh --bin-dir target/x86_64-unknown-linux-gnu/release --server "$DC_FRIEND_SERVER" --fingerprint "$DC_FRIEND_FINGERPRINT" --name "DeCombat-linux-x86_64-$LABEL"
+      - name: upload the game download
+        if: env.DC_FRIEND_SERVER != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DeCombat-linux-x86_64-${{ github.sha }}
+          path: out_friend/*.tar.gz
+          if-no-files-found: error
+          retention-days: 90
+      - name: upload bare client
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dc-client-linux-${{ github.sha }}
+          path: target/x86_64-unknown-linux-gnu/release/dc-client
+          retention-days: 30
+
   ios:
     name: iOS package (.ipa)
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -400,7 +442,7 @@ jobs:
   # builds the release as a draft and publishes it last. The token's write right is given to this job alone.
   publish:
     name: publish the GitHub Release
-    needs: [mac-client, windows-client, ios, mac-mapkit, windows-mapkit, mac-gunkit, windows-gunkit, linux-servers]
+    needs: [mac-client, windows-client, linux-client, ios, mac-mapkit, windows-mapkit, mac-gunkit, windows-gunkit, linux-servers]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     permissions:
@@ -435,6 +477,7 @@ jobs:
           cd dist
           ls -l
           for want in "DeCombat-win-$GITHUB_REF_NAME.zip" "DeCombat-win-$GITHUB_REF_NAME-bots.zip" "DeCombat-mac-$GITHUB_REF_NAME.zip" \
+                      "DeCombat-linux-x86_64-$GITHUB_REF_NAME.tar.gz" \
                       "DeCombat-MapKit-win-$GITHUB_REF_NAME.zip" "DeCombat-MapKit-mac-$GITHUB_REF_NAME.zip" \
                       "DeCombat-GunKit-win-$GITHUB_REF_NAME.zip" "DeCombat-GunKit-mac-$GITHUB_REF_NAME.zip" \
                       "DeCombat-ModKit-win-$GITHUB_REF_NAME.zip" "DeCombat-ModKit-mac-$GITHUB_REF_NAME.zip" \
@@ -448,8 +491,8 @@ jobs:
           done
           [ "$ipas" -le 1 ] || { echo "::error::expected at most one .ipa, found $ipas; nothing is published"; exit 1; }
           [ "$ipas" -eq 1 ] || echo "::warning::no .ipa (the iOS job failed): the release goes out without it"
-          # the 11 packages checked above (SHA256SUMS is written after this), plus the .ipa when it built
-          [ "$(ls | wc -l)" -eq $((11 + ipas)) ] || { echo "::error::expected $((11 + ipas)) assets; nothing is published"; exit 1; }
+          # the 12 packages checked above (SHA256SUMS is written after this), plus the .ipa when it built
+          [ "$(ls | wc -l)" -eq $((12 + ipas)) ] || { echo "::error::expected $((12 + ipas)) assets; nothing is published"; exit 1; }
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS SHA256SUMS
           cat SHA256SUMS
@@ -466,7 +509,7 @@ jobs:
           if ls dist/*-unsigned.ipa >/dev/null 2>&1; then
             signed="The iOS .ipa is unsigned: a sideloading tool signs it with your own Apple ID. See docs/RELEASES.md."
           fi
-          printf '%s\n\n%s\n\nDeCombat runs on your own copy of the original Combat Arms EU client files (2009). We do not provide them or link to them. Check a download against SHA256SUMS (Get-FileHash in PowerShell, shasum -a 256 on macOS). The Windows exe is not code-signed: SmartScreen may say Windows protected your PC (More info, Run anyway) and Defender may flag it as Trojan:Win32/Wacatac.B!ml, a known false positive for new unsigned programs; the build has been submitted to Microsoft. The macOS app is not notarised (System Settings, Privacy and Security, Open Anyway). This is a beta: accounts and progress may be reset before the full launch. Discord: https://discord.gg/hNWcXpTST . Built from %s.\n' \
+          printf '%s\n\n%s\n\nDeCombat runs on your own copy of the original Combat Arms EU client files (2009). We do not provide them or link to them. Check a download against SHA256SUMS (Get-FileHash in PowerShell, shasum -a 256 on macOS, sha256sum on Linux). The Windows exe is not code-signed: SmartScreen may say Windows protected your PC (More info, Run anyway) and Defender may flag it as Trojan:Win32/Wacatac.B!ml, a known false positive for new unsigned programs; the build has been submitted to Microsoft. The macOS app is not notarised (System Settings, Privacy and Security, Open Anyway). This is a beta: accounts and progress may be reset before the full launch. Discord: https://discord.gg/hNWcXpTST . Built from %s.\n' \
             "DeCombat $TAG." "$signed" "$GITHUB_SHA" > notes.md
           pre=""
           case "$TAG" in *-*) pre="--prerelease" ;; esac
