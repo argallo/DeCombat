@@ -50,6 +50,10 @@ codesign -s - -f "$STAGE/dc-client" 2>/dev/null || true
 
 PIN=""; [ -z "$FP" ] || PIN="--server-fingerprint $FP"
 HOST="${SERVER%:*}"
+PORT="${SERVER##*:}"
+case "$PORT" in ''|*[!0-9]*) echo "--server: the port of $SERVER is not a number" >&2; exit 2 ;; esac
+# the lobby's web port (register page) is its auth port + 8080 (dc-lobby-server --clanweb default)
+WEB_PORT=$((PORT + 8080))
 
 # ---- DeCombat.app: double-click starts the game; the 2009 client folder sits next to the app
 APP="$STAGE/DeCombat.app"
@@ -184,7 +188,7 @@ FPLINE="The app pins the server's certificate fingerprint ($FP): a changed serve
 cat > "$STAGE/README.md" <<README
 # DeCombat for macOS: play on $HOST
 
-1. Register at https://$HOST:18080/register (your name, a password you use nowhere else; if the page asks for an
+1. Register at https://$HOST:$WEB_PORT/register (your name, a password you use nowhere else; if the page asks for an
    invite code, the server's host gives you one). The browser warns about the server's own certificate: continue, that is expected.
 2. Unzip this. DeCombat runs on your own copy of the original Combat Arms EU client files (2009). We don't provide
    them or link to them. Point DeCombat at the folder of your existing install: put that folder (the one with

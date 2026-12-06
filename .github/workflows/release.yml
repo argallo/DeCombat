@@ -1,13 +1,14 @@
 name: release
 
 # Builds every package from one commit and, on a tag `v*`, publishes them all as one GitHub Release: the Windows zip,
-# the macOS universal app zip, the iOS .ipa, the two MapKit zips, the two GunKit zips, the Linux server tarball, SHA256SUMS and generated
-# notes (docs/RELEASES.md). A release is all or nothing: job `publish` needs every build job, and the release stays a
-# draft until each asset is on it. Also runs on pushes to master that touch the code or the packaging (the packages stay
-# workflow artifacts there) and by hand. Moving the servers is another workflow, deploy-servers.yml; a release never
-# touches a server. Release builds restore no cache: what ships comes from a clean build.
-#   variables  DC_FRIEND_SERVER       the public lobby host (or host:port) baked into the Windows and macOS zips;
-#                                     required on a tag
+# the macOS universal app zip, the Linux x86_64 tar.gz, the iOS .ipa, the two MapKit zips, the two GunKit zips, the
+# Linux server tarball, SHA256SUMS and generated notes (docs/RELEASES.md). A release is all or nothing: job `publish`
+# needs every build job, and the release stays a draft until each asset is on it. Also runs on pushes to master that
+# touch the code or the packaging (the packages stay workflow artifacts there) and by hand. Moving the servers is
+# another workflow, deploy-servers.yml; a release never touches a server. Release builds restore no cache: what ships
+# comes from a clean build.
+#   variables  DC_FRIEND_SERVER       the public lobby host (or host:port) baked into the Windows, macOS and Linux
+#                                     downloads; required on a tag
 #              DC_FRIEND_FINGERPRINT  that lobby's certificate fingerprint (without it: trust on first use)
 #   secrets    DC_IOS_*               optional: a signed .ipa instead of the -unsigned one
 #              DC_MAC_*               optional: Developer ID signing and notarisation of the macOS zips
@@ -160,7 +161,6 @@ jobs:
           path: target/x86_64-pc-windows-msvc/release/dc-client.exe
           retention-days: 30
 
-  # On a tag or by hand only: a Mac runner's minutes are not spent on every master push.
   linux-client:
     name: game download (Linux x86_64)
     # 22.04: binaries linked against its glibc 2.35 also run on newer distributions (not the reverse)
@@ -203,6 +203,7 @@ jobs:
           path: target/x86_64-unknown-linux-gnu/release/dc-client
           retention-days: 30
 
+  # On a tag or by hand only: a Mac runner's minutes are not spent on every master push.
   ios:
     name: iOS package (.ipa)
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
