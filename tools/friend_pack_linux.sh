@@ -39,6 +39,10 @@ mkdir -p "$STAGE/bin"
 install -m 0755 "$BIN/dc-client" "$STAGE/bin/dc-client"
 cp "$HERE/assets/icon/decombat_logo_small.png" "$STAGE/decombat.png"
 HOST="${SERVER%:*}"
+PORT="${SERVER##*:}"
+case "$PORT" in ''|*[!0-9]*) echo "--server: the port of $SERVER is not a number" >&2; exit 2 ;; esac
+# the lobby's web port (register page) is its auth port + 8080 (dc-lobby-server --clanweb default)
+WEB_PORT=$((PORT + 8080))
 
 # ---- DeCombat: the launcher. The 2009 client folder sits next to it, or is picked once and remembered.
 cat > "$STAGE/DeCombat" <<LAUNCH
@@ -146,13 +150,17 @@ set -eu
 BASE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$APPS"
+# Desktop Entry spec: inside a quoted Exec argument " ` $ \ take a backslash and % is written %%; then every
+# backslash of a string value is doubled (the string escape is undone before the quoting)
+EXEC_PATH="$(printf '%s' "$BASE/DeCombat" | sed -e 's/[\\"`$]/\\&/g' -e 's/%/%%/g' -e 's/\\/\\\\/g')"
+ICON_PATH="$(printf '%s' "$BASE/decombat.png" | sed -e 's/\\/\\\\/g')"
 cat > "$APPS/decombat.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=DeCombat
 Comment=Combat Arms 2009, played on your own client folder
-Exec="$BASE/DeCombat"
-Icon=$BASE/decombat.png
+Exec="$EXEC_PATH"
+Icon=$ICON_PATH
 Terminal=false
 Categories=Game;
 StartupWMClass=decombat
@@ -167,7 +175,7 @@ FPLINE="The launcher pins the server's certificate fingerprint ($FP): a changed 
 cat > "$STAGE/README.md" <<README
 # DeCombat for Linux: play on $HOST
 
-1. Register at https://$HOST:18080/register (your name, a password you use nowhere else; if the page asks for an
+1. Register at https://$HOST:$WEB_PORT/register (your name, a password you use nowhere else; if the page asks for an
    invite code, the server's host gives you one). The browser warns about the server's own certificate: continue,
    that is expected.
 2. Unpack this. DeCombat runs on your own copy of the original Combat Arms EU client files (2009). We don't provide

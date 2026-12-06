@@ -973,10 +973,17 @@ pub fn host_attributes(
     if placed && !IOS {
         attrs = attrs.with_position(PhysicalPosition::new(plan.x, plan.y));
     }
-    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+    if X11_WAYLAND {
         attrs = attrs.with_window_icon(window_icon());
     }
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    // the same targets as X11_WAYLAND (the trait exists only there)
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
     {
         // the X11 and Wayland `with_name` set the same attribute, so one call names the window on both backends
         use winit::platform::x11::WindowAttributesExtX11;
@@ -991,8 +998,16 @@ pub fn host_attributes(
 // (winit's set_window_icon does nothing there); X11 takes the window icon, and the WM_CLASS ties it to the entry
 // PUBLIC: winit docs (WindowAttributesExtX11 / WindowAttributesExtWayland::with_name), freedesktop Desktop Entry
 // Spec (desktop file id, StartupWMClass)
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-const APP_ID: &str = "decombat";
+pub const APP_ID: &str = "decombat";
+
+/// Linux and the BSDs: the X11 / Wayland desktops (CLI-1963), not only FreeBSD.
+const X11_WAYLAND: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+));
 
 /// The project's own logo (assets/icon, never ROM data) as the window icon.
 // DC-DEFAULT: CLI-1963 (proposed) on Linux / BSD the window carries the DeCombat logo; Windows takes the icon of the

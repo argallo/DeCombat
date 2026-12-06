@@ -111,7 +111,11 @@ def main() -> int:
             s = find_stamp(f.read())
         print(f"{exe}: {'stamp ' + ' '.join(f'{k} {v}' for k, v in s.items()) if s else 'no stamp (allowed)'}")
     server = a.server if ":" in a.server else a.server + ":10000"
-    host = server.rsplit(":", 1)[0]
+    host, port = server.rsplit(":", 1)
+    if not port.isdigit():
+        sys.exit(f"--server: the port of {server} is not a number")
+    # the lobby's web port (register page) is its auth port + 8080 (dc-lobby-server --clanweb default)
+    web_port = int(port) + 8080
     fingerprint = a.fingerprint.strip()
     commit = a.commit
     name = a.name or f"DeCombat-win-{commit}"
@@ -128,7 +132,7 @@ def main() -> int:
               "The game trusts the server's certificate at your first login and remembers it; a changed server identity is refused later.")
     readme = f"""# DeCombat for Windows: play on {host}
 
-1. Register at https://{host}:18080/register (your name, an email address, a password you use nowhere else; if the
+1. Register at https://{host}:{web_port}/register (your name, an email address, a password you use nowhere else; if the
    page asks for an invite code, the server's host gives you one). The browser warns about the server's own certificate: continue,
    that is expected.
 2. Unzip this. DeCombat runs on your own copy of the original Combat Arms EU client files (2009). We don't provide
