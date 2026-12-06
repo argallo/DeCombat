@@ -32,6 +32,7 @@ on:
       - "tools/ios_release.sh"
       - "tools/friend_pack_mac.sh"
       - "tools/friend_pack_win.py"
+      - "tools/friend_pack_linux.sh"
       - "tools/mapkit_pack_mac.sh"
       - "tools/mapkit_pack_win.py"
       - "tools/gunkit_pack_mac.sh"

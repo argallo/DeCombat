@@ -51,20 +51,51 @@ BASE="\$(cd "\$(dirname "\$(readlink -f "\$0")")" && pwd)"
 CFG="\${XDG_CONFIG_HOME:-\$HOME/.config}/decombat"
 LOGS="\${XDG_STATE_HOME:-\$HOME/.local/state}/decombat"
 mkdir -p "\$CFG" "\$LOGS"
+# every message also goes to launcher.log (its last 200 lines): a start from the menu has no terminal to show it
+LOG="\$LOGS/launcher.log"
+[ -f "\$LOG" ] && tail -n 200 "\$LOG" > "\$LOG.tmp" 2>/dev/null && mv -f "\$LOG.tmp" "\$LOG"
+log() { printf '%s %s\\n' "\$(date '+%F %T')" "\$1" >> "\$LOG" 2>/dev/null; }
+IN_TERM=0; if [ "\${1:-}" = --in-terminal ]; then IN_TERM=1; shift; fi
+log "start (\$BASE)"
+GUI=""; if command -v zenity >/dev/null; then GUI=zenity; elif command -v kdialog >/dev/null; then GUI=kdialog; fi
+# started from the menu (no terminal) on a desktop without zenity or kdialog: open again in a terminal, where the
+# questions can be answered; with no terminal program either, a notification says what to do
+if [ -z "\$GUI" ] && [ ! -t 0 ]; then
+  if [ \$IN_TERM = 0 ] && command -v x-terminal-emulator >/dev/null; then
+    log "no zenity or kdialog and no terminal: opening x-terminal-emulator"
+    exec x-terminal-emulator -e "\$(readlink -f "\$0")" --in-terminal "\$@"
+  fi
+  msg="DeCombat needs zenity or kdialog to ask its questions when started from the menu. Install one, or run \$(readlink -f "\$0") once from a terminal."
+  log "\$msg"
+  notify-send DeCombat "\$msg" 2>/dev/null || xmessage -center "\$msg" 2>/dev/null || true
+  exit 2
+fi
+# keeps a terminal opened by the menu start on screen until the player has read the last message
+leave() {
+  if [ \$IN_TERM = 1 ] && [ "\$1" -ne 0 ]; then read -r -p "Press Enter to close. " _; fi
+  exit "\$1"
+}
 say() {
-  if command -v zenity >/dev/null; then zenity --error --title DeCombat --text "\$1" 2>/dev/null
-  elif command -v kdialog >/dev/null; then kdialog --title DeCombat --error "\$1" 2>/dev/null
-  else echo "DeCombat: \$1" >&2; fi
+  log "\$1"
+  case "\$GUI" in
+    zenity) zenity --error --title DeCombat --text "\$1" 2>/dev/null ;;
+    kdialog) kdialog --title DeCombat --error "\$1" 2>/dev/null ;;
+    *) echo "DeCombat: \$1" >&2; notify-send DeCombat "\$1" 2>/dev/null || true ;;
+  esac
 }
 ask() {  # \$1 prompt; prints the answer
-  if command -v zenity >/dev/null; then zenity --entry --title DeCombat --text "\$1" 2>/dev/null
-  elif command -v kdialog >/dev/null; then kdialog --title DeCombat --inputbox "\$1" 2>/dev/null
-  else read -r -p "\$1 " a && printf '%s' "\$a"; fi
+  case "\$GUI" in
+    zenity) zenity --entry --title DeCombat --text "\$1" 2>/dev/null ;;
+    kdialog) kdialog --title DeCombat --inputbox "\$1" 2>/dev/null ;;
+    *) read -r -p "\$1 " a && printf '%s' "\$a" ;;
+  esac
 }
 pick_dir() {
-  if command -v zenity >/dev/null; then zenity --file-selection --directory --title "\$1" 2>/dev/null
-  elif command -v kdialog >/dev/null; then kdialog --title DeCombat --getexistingdirectory "\$HOME" 2>/dev/null
-  else read -r -p "\$1: " a && printf '%s' "\$a"; fi
+  case "\$GUI" in
+    zenity) zenity --file-selection --directory --title "\$1" 2>/dev/null ;;
+    kdialog) kdialog --title DeCombat --getexistingdirectory "\$HOME" 2>/dev/null ;;
+    *) read -r -p "\$1: " a && printf '%s' "\$a" ;;
+  esac
 }
 is_rom() { [ -d "\$1/Game" ] && { [ -f "\$1/Engine.exe" ] || [ -f "\$1/Game/CShell.dll" ]; }; }
 ROM=""
@@ -78,10 +109,10 @@ fi
 if [ -z "\$ROM" ]; then
   picked="\$(pick_dir "Pick your Combat Arms folder (the one with Engine.exe and a Game folder)")"
   picked="\${picked%/}"
-  [ -n "\$picked" ] || exit 2
+  [ -n "\$picked" ] || { log "no Combat Arms folder picked"; leave 2; }
   if ! is_rom "\$picked"; then
     say "That folder has no Game folder with the game archives inside. Pick the 2009 Combat Arms client folder itself (it holds Engine.exe and Game)."
-    exit 2
+    leave 2
   fi
   ROM="\$picked"
 fi
@@ -89,22 +120,25 @@ printf '%s\\n' "\$ROM" > "\$CFG/rom-path.txt"
 NAME="\$(cat "\$CFG/launcher-name.txt" 2>/dev/null | tr -d '\\r\\n')"
 if [ -z "\$NAME" ]; then
   NAME="\$(ask "Your DeCombat account name (the one you registered):" | tr -d '\\r\\n')"
-  [ -n "\$NAME" ] || exit 2
+  [ -n "\$NAME" ] || { log "no account name given"; leave 2; }
   printf '%s\\n' "\$NAME" > "\$CFG/launcher-name.txt"
 fi
 PIN=(); [ -z "\$FP" ] || PIN=(--server-fingerprint "\$FP")
 # the client's working folder is the log folder: its crash-report folder lands there
-cd "\$LOGS" || exit 2
+cd "\$LOGS" || { say "Cannot open the log folder \$LOGS."; leave 2; }
+log "client: \$ROM, account \$NAME, server \$SERVER"
 [ -f dc-client.out ] && mv -f dc-client.out dc-client.prev.out
 "\$BASE/bin/dc-client" --menu lobby --lobby "\$SERVER" --name "\$NAME" --rom "\$ROM" "\${PIN[@]+"\${PIN[@]}"}" \\
   --net-log "\$LOGS/dc-client.net.jsonl" "\$@" > "\$LOGS/dc-client.out" 2>&1
 rc=\$?
+log "client exit \$rc"
 [ \$rc -eq 0 ] || say "DeCombat ended with an error (code \$rc). The log is \$LOGS/dc-client.out; send it to the host."
-exit \$rc
+leave \$rc
 LAUNCH
 chmod 0755 "$STAGE/DeCombat"
 
-# ---- install-menu-entry.sh: a menu entry with the logo; StartupWMClass ties the game's window to it
+# ---- install-menu-entry.sh: a menu entry with the logo. Its name (decombat.desktop) matches the window's Wayland app_id and
+#      StartupWMClass its X11 WM_CLASS (window::APP_ID, CLI-1963): the window gets the icon and groups with the entry
 cat > "$STAGE/install-menu-entry.sh" <<'MENU'
 #!/usr/bin/env bash
 # Adds DeCombat to the desktop's application menu (this user only). Run it again after moving the folder.
@@ -121,7 +155,7 @@ Exec="$BASE/DeCombat"
 Icon=$BASE/decombat.png
 Terminal=false
 Categories=Game;
-StartupWMClass=dc-client
+StartupWMClass=decombat
 EOF
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
 echo "DeCombat is in the application menu ($APPS/decombat.desktop)."
@@ -163,7 +197,7 @@ This is a beta: accounts and progress may be reset before the full launch.
 - Mail: contact@decombat.com
 - In the game: the **Report a Bug** form in the menu, or type \`/report\` in the chat.
 
-Logs for the host: ~/.local/state/decombat (no password in them). Client build $COMMIT, x86_64, glibc 2.35 or later.
+Logs for the host: ~/.local/state/decombat (launcher.log and dc-client.out; no password in them). Client build $COMMIT, x86_64, glibc 2.35 or later.
 README
 
 # BOT-102: the local bots, when the bot client is built next to the client

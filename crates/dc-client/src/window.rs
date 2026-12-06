@@ -976,8 +976,23 @@ pub fn host_attributes(
     if cfg!(any(target_os = "linux", target_os = "freebsd")) {
         attrs = attrs.with_window_icon(window_icon());
     }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        // the X11 and Wayland `with_name` set the same attribute, so one call names the window on both backends
+        use winit::platform::x11::WindowAttributesExtX11;
+        attrs = attrs.with_name(APP_ID, APP_ID);
+    }
     attrs
 }
+
+/// The window's application name: the Wayland app_id and the X11 WM_CLASS. A desktop file named `decombat.desktop`
+/// (and `StartupWMClass=decombat` for X11) gives the window its icon and groups it with the menu entry.
+// DC-DEFAULT: CLI-1963 (proposed) Wayland takes a window's icon only from the desktop file matching its app_id
+// (winit's set_window_icon does nothing there); X11 takes the window icon, and the WM_CLASS ties it to the entry
+// PUBLIC: winit docs (WindowAttributesExtX11 / WindowAttributesExtWayland::with_name), freedesktop Desktop Entry
+// Spec (desktop file id, StartupWMClass)
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const APP_ID: &str = "decombat";
 
 /// The project's own logo (assets/icon, never ROM data) as the window icon.
 // DC-DEFAULT: CLI-1963 (proposed) on Linux / BSD the window carries the DeCombat logo; Windows takes the icon of the
