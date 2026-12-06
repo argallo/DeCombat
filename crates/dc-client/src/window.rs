@@ -973,7 +973,52 @@ pub fn host_attributes(
     if placed && !IOS {
         attrs = attrs.with_position(PhysicalPosition::new(plan.x, plan.y));
     }
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        attrs = attrs.with_window_icon(window_icon());
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        // the X11 and Wayland `with_name` set the same attribute, so one call names the window on both backends
+        use winit::platform::x11::WindowAttributesExtX11;
+        attrs = attrs.with_name(APP_ID, APP_ID);
+    }
     attrs
+}
+
+/// The window's application name: the Wayland app_id and the X11 WM_CLASS. A desktop file named `decombat.desktop`
+/// (and `StartupWMClass=decombat` for X11) gives the window its icon and groups it with the menu entry.
+// DC-DEFAULT: CLI-1963 (proposed) Wayland takes a window's icon only from the desktop file matching its app_id
+// (winit's set_window_icon does nothing there); X11 takes the window icon, and the WM_CLASS ties it to the entry
+// PUBLIC: winit docs (WindowAttributesExtX11 / WindowAttributesExtWayland::with_name), freedesktop Desktop Entry
+// Spec (desktop file id, StartupWMClass)
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const APP_ID: &str = "decombat";
+
+/// The project's own logo (assets/icon, never ROM data) as the window icon.
+// DC-DEFAULT: CLI-1963 (proposed) on Linux / BSD the window carries the DeCombat logo; Windows takes the icon of the
+// executable's resources (build.rs), macOS the bundle's
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon/decombat_logo_small.png");
+const ICON_SIDE: u32 = 128;
+
+/// The logo at [`ICON_SIDE`] pixels, or `None` (no icon, a logged note) when it cannot be decoded.
+// PUBLIC: winit docs (Icon::from_rgba: RGBA8 rows, width * height * 4 bytes); X11 / Wayland panels scale the icon
+fn window_icon() -> Option<winit::window::Icon> {
+    let img = match image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("dc-client: window icon not decoded: {e}");
+            return None;
+        }
+    };
+    let rgba = image::imageops::resize(
+        &img.to_rgba8(),
+        ICON_SIDE,
+        ICON_SIDE,
+        image::imageops::FilterType::Triangle,
+    );
+    winit::window::Icon::from_rgba(rgba.into_raw(), ICON_SIDE, ICON_SIDE)
+        .map_err(|e| eprintln!("dc-client: window icon refused: {e}"))
+        .ok()
 }
 
 /// Opens the window (hidden: the caller shows it after its first frame was presented, so no undrawn, white window
@@ -4288,6 +4333,12 @@ impl MatchTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CLI-1963: the built-in logo decodes into a window icon
+    #[test]
+    fn the_window_icon_decodes() {
+        assert!(window_icon().is_some());
+    }
 
     #[test]
     fn modifier_keys_carry_their_family_and_altgr_carries_none() {
