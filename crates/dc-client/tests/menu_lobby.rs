@@ -404,6 +404,7 @@ fn menu_logs_in_creates_a_room_starts_plays_and_returns_to_the_waiting_room() {
         title: "menu test".into(),
         mode: tdm,
         map: None,
+        goal: None,
         start_after: 2,
     };
     let o = scenario(&stack, "MenuHost", room, RoomChoice::Any, "host");
@@ -504,6 +505,7 @@ fn the_pilot_creates_a_room_with_the_named_mode_and_map() {
             title: "mapmode".into(),
             mode: Some(mode),
             map: Some(map),
+            goal: None,
             start_after: 9,
         },
         matches: 1,
@@ -560,4 +562,79 @@ fn rom_common_bar_notice_slot_has_no_red_placeholder_over_the_inbox_button() {
         .part(1, 5, dc_ui_data::WidgetKind::Text)
         .expect("notice string control");
     assert!(!t.shown, "the placeholder text is drawn: {:?}", t.text);
+}
+
+/// CLI-1971: the scripted host of a Fire Team room picks the difficulty (`--pilot-goal 2`) in the waiting room's goal
+/// list after the map, as a player does. Needs the ROM.
+#[test]
+fn the_pilot_picks_the_fire_team_difficulty_in_the_goal_list() {
+    let Some(rom) = std::env::var_os("CA_ROM")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+    else {
+        println!("skipped: CA_ROM unset");
+        return;
+    };
+    let g = dc_bute::GameRoomData::from_rom(&rom).expect("room table");
+    let names = dc_client::menu::pilot::RoomNames::from_rows(&g.maps(), &g.modes(false));
+    let mode = names.mode("COOP").expect("a COOP row");
+    let map = names.map("CabinFever").expect("CabinFever");
+    let watchdog = Watchdog::arm("menu-coopgoal", Duration::from_secs(120));
+    let stack = Stack::start_with(
+        "menu-coopgoal",
+        &watchdog,
+        &[(
+            "DC_MODES__PLAYABLE",
+            r#"["TDM", "TDM_CLAN", "COOP", "FFA"]"#,
+        )],
+    );
+    let nick = "CoopGoalHost";
+    let mut link = LinkOptions::new(nick);
+    link.log = Some(stack.dir.join("menu_events.jsonl"));
+    let mut menu = Menu::new(MenuOptions {
+        auth: stack.auth,
+        user: nick.into(),
+        link,
+        rom: Some(rom),
+        font: Some((synth_font(), 0)),
+        width: 1024,
+        height: 768,
+    });
+    // nobody joins: the host never starts, the run ends at its timeout in the waiting room
+    let mut pilot = Pilot::new(PilotPlan {
+        password: PASSWORD.into(),
+        room: PilotRoom::Create {
+            title: "coopgoal".into(),
+            mode: Some(mode),
+            map: Some(map),
+            goal: Some(2),
+            start_after: 9,
+        },
+        matches: 1,
+        shots: None,
+        timeout: Duration::from_secs(30),
+    });
+    let base = NetOptions::new(
+        Connect::Lobby {
+            auth: stack.auth,
+            room: RoomChoice::Any,
+            password: String::new(),
+            channel: None,
+        },
+        nick,
+    );
+    let mut lines = Vec::new();
+    let hopts = HeadlessOptions::default();
+    let report = {
+        let mut play = headless_runner(&base, nick.into(), &hopts, &mut lines);
+        run_pilot(&mut menu, &mut pilot, &mut play)
+    };
+    let (got_mode, got_map, got_goal) = (menu.data.room.mode, menu.data.room.map, menu.data.room.goal);
+    let screen = menu.screen_name();
+    drop(menu);
+    let text = stack.stop();
+    println!("trail: {} | end {}", report.trail.join(" -> "), report.end);
+    assert_eq!(screen, "room", "in the waiting room; lobby log: {text}");
+    assert!(pilot.warnings.is_empty(), "{:?}", pilot.warnings);
+    assert_eq!((got_mode, got_map, got_goal), (mode, map, 2), "the room's mode, map and goal");
 }

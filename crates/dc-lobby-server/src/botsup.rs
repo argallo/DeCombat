@@ -13,7 +13,7 @@
 // Provenance: ORIGINAL (DeCombat operator tooling)
 // DC-DEFAULT: LG-388 the supervisor, its flags, restarts and stop
 
-use crate::botgroups::{self, Group, RoomPick, Spot, Steer};
+use crate::botgroups::{self, Group, Roam, RoamAt, RoomPick, Spot, Steer, Style};
 use crate::state::{Core, Shared};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -154,6 +154,8 @@ pub struct ProcStatus {
     pub note: String,
     pub channel: u32,
     pub group: i64,
+    /// OPS-34: a roaming bot's place ("" for the other groups' bots).
+    pub roam: String,
 }
 
 /// The bot processes of one lobby.
@@ -165,6 +167,8 @@ pub struct Supervisor {
     dying: Vec<(String, Child, Instant)>,
     stopped: bool,
     last_start: Option<Instant>,
+    /// OPS-34: the roaming bots' places, by name.
+    roam: BTreeMap<String, String>,
 }
 
 impl Supervisor {
@@ -176,6 +180,7 @@ impl Supervisor {
             dying: Vec::new(),
             stopped: false,
             last_start: None,
+            roam: BTreeMap::new(),
         }
     }
 
@@ -362,6 +367,11 @@ impl Supervisor {
         }
     }
 
+    /// OPS-34: the roaming bots' places as the dashboard shows them.
+    pub fn set_roam(&mut self, texts: BTreeMap<String, String>) {
+        self.roam = texts;
+    }
+
     pub fn status(&self, now: Instant) -> BTreeMap<String, ProcStatus> {
         let mut out = BTreeMap::new();
         for (n, p) in &self.procs {
@@ -388,6 +398,7 @@ impl Supervisor {
                     note: p.note.clone(),
                     channel: p.want.channel,
                     group: p.want.group,
+                    roam: self.roam.get(n).cloned().unwrap_or_default(),
                 },
             );
         }
@@ -403,6 +414,7 @@ impl Supervisor {
                     note: String::new(),
                     channel: 0,
                     group: 0,
+                    roam: String::new(),
                 });
                 s.state = "stopping";
                 s.pid = Some(c.id());
@@ -542,11 +554,18 @@ pub fn bot_args(f: &Facts, g: &Group, name: &str, channel: u32) -> Vec<String> {
         a.push(k.to_string());
         a.push(v);
     };
+    // LG-452: only a human group names a style, so a classic group's line is the one from before the option and a
+    // bot binary without `--style` still starts for it
+    if g.style == Style::Human {
+        add("--style", Style::Human.as_str().to_string());
+    }
     match &g.room {
         // BOT-102: the filler rule with one name: only where that player sits
         RoomPick::Follow(n) => add("--filler", format!("={n}")),
         // BOT-84: a member without the group's prefix is a person
         RoomPick::Any | RoomPick::Title(_) => add("--filler", g.prefix.clone()),
+        // OPS-34: the lobby picks a roaming bot's room (`--room <n>`) or keeps it in none (`--room wait`)
+        RoomPick::Roam(_) => {}
     }
     if let RoomPick::Title(t) = &g.room {
         add("--room-title", t.clone());
@@ -579,10 +598,38 @@ pub fn bot_args(f: &Facts, g: &Group, name: &str, channel: u32) -> Vec<String> {
     a
 }
 
+/// OPS-34: the flags of roaming bot `name` of group `g` going to `at`: that entry and channel, `--room <n>` for a
+/// room, `--room wait` (logged in on the channel, in no room) else.
+pub fn roam_args(f: &Facts, g: &Group, name: &str, at: RoamAt) -> Vec<String> {
+    let mut a = bot_args(
+        f,
+        &Group {
+            server_id: at.entry(),
+            ..g.clone()
+        },
+        name,
+        at.channel(),
+    );
+    if let Some(i) = a.iter().position(|x| x == "--room") {
+        a[i + 1] = match at {
+            RoamAt::Room { no, .. } => no.to_string(),
+            RoamAt::Wait { .. } => "wait".to_string(),
+        };
+    }
+    a
+}
+
 /// The bots of the enabled groups (none on a lobby that does not manage bots or is stopping), within the total cap
 /// in group order (a cap lowered below what is stored leaves the later groups' bots out). A following group in
-/// `spots` sits where its steering put it (OPS-15), on that entry's channels.
-pub fn wants(st: &Core, groups: &[Group], f: &Facts, spots: &BTreeMap<i64, Spot>) -> Vec<Want> {
+/// `spots` sits where its steering put it (OPS-15), on that entry's channels; a roaming bot in `roam` where its
+/// group's round sent it (OPS-34; one not planned yet waits on the group's first channel).
+pub fn wants(
+    st: &Core,
+    groups: &[Group],
+    f: &Facts,
+    spots: &BTreeMap<i64, Spot>,
+    roam: &BTreeMap<String, RoamAt>,
+) -> Vec<Want> {
     if !st.opts.bots_managed || st.stopping {
         return Vec::new();
     }
@@ -610,6 +657,19 @@ pub fn wants(st: &Core, groups: &[Group], f: &Facts, spots: &BTreeMap<i64, Spot>
                 return out;
             }
             left -= 1;
+            if let RoomPick::Roam(_) = g.room {
+                let at = roam.get(&name).copied().unwrap_or(RoamAt::Wait {
+                    entry: g.server_id,
+                    channel: chs[0],
+                });
+                out.push(Want {
+                    args: roam_args(f, g, &name, at),
+                    name,
+                    group: g.id,
+                    channel: at.channel(),
+                });
+                continue;
+            }
             let channel = Group::channel_of(&chs, i as u32 + 1);
             out.push(Want {
                 args: bot_args(f, g, &name, channel),
@@ -680,6 +740,64 @@ impl Follows {
     }
 }
 
+/// OPS-34: the places of the roaming groups' bots, kept by the supervisor thread between its rounds.
+#[derive(Default)]
+pub struct Roams {
+    pub(crate) groups: HashMap<i64, Roam>,
+    next: Option<Instant>,
+}
+
+impl Roams {
+    /// Every `ROAM_PLAN_EVERY`: a round for each enabled roaming group (in group order, so a later group sees the
+    /// seats an earlier one just took). Returns every roaming bot's place, its dashboard line and the log lines.
+    pub fn update(
+        &mut self,
+        st: &Core,
+        groups: &[Group],
+        now: Instant,
+    ) -> (
+        BTreeMap<String, RoamAt>,
+        BTreeMap<String, String>,
+        Vec<String>,
+    ) {
+        let mut lines = Vec::new();
+        let roaming: Vec<&Group> = groups
+            .iter()
+            .filter(|g| g.enabled && matches!(g.room, RoomPick::Roam(_)))
+            .collect();
+        self.groups
+            .retain(|id, _| roaming.iter().any(|g| g.id == *id));
+        if self.next.is_none_or(|t| now >= t) {
+            self.next = Some(now + botgroups::ROAM_PLAN_EVERY);
+            let entries = crate::servers::entries(st);
+            let mut taken = BTreeMap::new();
+            for g in &roaming {
+                let Ok(chs) = botgroups::usable_channels(g, &entries) else {
+                    continue;
+                };
+                let RoomPick::Roam(per_room) = g.room else {
+                    continue;
+                };
+                let names = g.names();
+                let view = botgroups::roam_view(st, &entries, &names, (g.server_id, chs[0]));
+                let r = self.groups.entry(g.id).or_default();
+                for l in r.step(per_room, &names, &view, &mut taken, now) {
+                    lines.push(format!("group {} {}: {l}", g.id, g.prefix));
+                }
+            }
+        }
+        let mut places = BTreeMap::new();
+        let mut texts = BTreeMap::new();
+        for r in self.groups.values() {
+            for (n, b) in &r.bots {
+                places.insert(n.clone(), b.at);
+                texts.insert(n.clone(), b.text.clone());
+            }
+        }
+        (places, texts, lines)
+    }
+}
+
 /// The groups' loadouts (LG-251's `account loadout`), given to each bot account once per spec: after its first login
 /// made the account, or at once when it has one. The bot then restarts so the kit counts.
 #[derive(Default)]
@@ -692,6 +810,8 @@ pub struct Loadouts {
     next_check: HashMap<String, Instant>,
     /// logins with a lobby session at the last round (a new session is checked at once).
     online: BTreeSet<String>,
+    /// LG-453: the bots of a group without a loadout whose old random kit was checked (and drawn again if needed).
+    redraw_checked: BTreeSet<String>,
 }
 
 /// How long a refused loadout stays refused before the next try.
@@ -727,6 +847,9 @@ impl Loadouts {
             };
             let spec = g.loadout.as_str();
             if spec.is_empty() {
+                if self.redraw_old_kit(st, &w.name, now) {
+                    restart.push(w.name.clone());
+                }
                 notes.push((w.name.clone(), String::new()));
                 continue;
             }
@@ -766,7 +889,10 @@ impl Loadouts {
                 continue;
             }
             self.next_check.insert(login.clone(), now + LOADOUT_POLL);
-            if botgroups::applied_loadout(&st.db, &login).is_ok_and(|s| s == spec) {
+            // LG-453: a random spec counts as given only under the current draw rule
+            if botgroups::applied_loadout(&st.db, &login)
+                .is_ok_and(|s| s == botgroups::applied_key(spec))
+            {
                 self.done.insert(login, spec.to_string());
                 notes.push((w.name.clone(), format!("loadout {shown}")));
                 continue;
@@ -788,7 +914,7 @@ impl Loadouts {
                     let _ = botgroups::set_applied_loadout(
                         &st.db,
                         &login,
-                        spec,
+                        &botgroups::applied_key(spec),
                         crate::clock::unix_now(),
                     );
                     self.done.insert(login, spec.to_string());
@@ -805,6 +931,43 @@ impl Loadouts {
         }
         (restart, notes)
     }
+
+    /// LG-453: a bot of a group without a loadout keeps its guns, except a kit an older random draw gave that
+    /// today's would not (`accounts::repair_bot_kit`): checked once per bot and lobby run, once its account has a
+    /// character (read at most every LOADOUT_POLL until then). True when a new kit went on (the bot restarts).
+    fn redraw_old_kit(&mut self, st: &Core, name: &str, now: Instant) -> bool {
+        let login = name.to_ascii_lowercase();
+        if self.redraw_checked.contains(&login)
+            || self.next_check.get(&login).is_some_and(|t| now < *t)
+        {
+            return false;
+        }
+        self.next_check.insert(login.clone(), now + LOADOUT_POLL);
+        let has_char = crate::db::account_by_login(&st.db, &login)
+            .ok()
+            .flatten()
+            .and_then(|a| crate::db::character(&st.db, a.user_no).ok().flatten())
+            .is_some();
+        if !has_char {
+            return false;
+        }
+        self.redraw_checked.insert(login.clone());
+        match crate::accounts::repair_bot_kit(&st.db, &st.rom, &login) {
+            Ok(Some(line)) => {
+                st.note(&format!(
+                    "bots: old random kit drawn again (LG-453): {line}"
+                ));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                st.note(&format!(
+                    "bots: old random kit of {name} not drawn again: {e}"
+                ));
+                false
+            }
+        }
+    }
 }
 
 /// One round of the supervisor thread; false once the lobby stops.
@@ -813,10 +976,11 @@ pub fn tick(
     sup: &Handle,
     lo: &mut Loadouts,
     fo: &mut Follows,
+    ro: &mut Roams,
     dir: &Path,
 ) -> bool {
     let now = Instant::now();
-    let (wants, restart, notes, log) = {
+    let (wants, restart, notes, roam_texts, log) = {
         let g = crate::net::lock(shared);
         if g.stopping {
             return false;
@@ -831,12 +995,13 @@ pub fn tick(
         };
         let f = facts(&g, dir);
         let (spots, moves) = fo.update(&g, &groups, now);
-        let w = wants(&g, &groups, &f, &spots);
+        let (places, texts, roams) = ro.update(&g, &groups, now);
+        let w = wants(&g, &groups, &f, &spots, &places);
         let (r, n) = lo.apply(&g, &groups, &w);
-        for m in &moves {
+        for m in moves.iter().chain(&roams) {
             g.note(&format!("bots: {m}"));
         }
-        (w, r, n, Arc::clone(&g.log))
+        (w, r, n, texts, Arc::clone(&g.log))
     };
     let mut s = lock(sup);
     if s.is_stopped() {
@@ -851,6 +1016,7 @@ pub fn tick(
     for (n, t) in notes {
         s.set_note(&n, t);
     }
+    s.set_roam(roam_texts);
     drop(s);
     for l in lines {
         log.line(&format!("bots: {l}"));
@@ -902,9 +1068,10 @@ pub fn spawn(shared: &Shared) {
         .spawn(move || {
             let mut lo = Loadouts::default();
             let mut fo = Follows::default();
+            let mut ro = Roams::default();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                if !tick(&shared, &sup, &mut lo, &mut fo, &dir) {
+                if !tick(&shared, &sup, &mut lo, &mut fo, &mut ro, &dir) {
                     break;
                 }
             }

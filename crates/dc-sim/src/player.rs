@@ -102,12 +102,16 @@ impl Container {
     }
 }
 
-/// Knockback after damage: the last damage direction and the time since the knockback window started.
+/// Knockback after damage: the last damage direction, the time since the knockback window started (seconds) and
+/// the window's own strength (the `knockback` parameter wins when it is not 0).
 // SPEC: MOVEMENT_2009.md §6.9 (d = controller+0x1ec..+0x1f4 from shell id 0x74; mag = (1 - (now - start)) k^2)
+// EVIDENCE: cshell+0x2001c0 (k = mover+0x318, replaced by the `KnockBack` variable when that is not 0),
+// cshell+0x1fd670 (mover+0x318 := the strength of the window's start)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Knockback {
     pub dir: V3,
     pub elapsed: f32,
+    pub strength: i32,
 }
 
 /// Everything the step needs besides the state, the parameters and the world.
@@ -998,8 +1002,13 @@ impl PlayerState {
         }
         // 6.9: knockback replaces the acceleration
         if let Some(kb) = input.knockback {
-            if p.knockback != 0 {
-                let k = p.knockback as f32;
+            let k = if p.knockback != 0 {
+                p.knockback
+            } else {
+                kb.strength
+            };
+            if k != 0 {
+                let k = k as f32;
                 let mut mag = (1.0 - kb.elapsed) * k * k;
                 if self.has(CROUCH) {
                     if self.has(ANY_MOVE) {

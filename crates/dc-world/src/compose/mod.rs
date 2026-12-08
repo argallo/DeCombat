@@ -21,6 +21,11 @@
 //! - blockers clipped the same way; particle blockers left out (nothing reads them);
 //! - the light grid: one grid over the composed extents ([`grid`]).
 //!
+//! A program that never draws (the game server, the bot program) composes without the render section
+//! ([`compose_with_options`] with `render: false`): the top-level blocks are still clipped one at a time, because the
+//! world's extents grow with them, but each is only measured and dropped; the render models and named grids are
+//! measured, not kept; the file carries an empty render section, and every byte before it is the full world's.
+//!
 //! Pieces never overlap (an error otherwise). The composed bytes are the same on every machine with the same ROM
 //! world (a piece may pin its world's SHA-256): fixed iteration order, no hash maps, plain `f32` arithmetic.
 
@@ -33,7 +38,9 @@ pub mod render;
 pub mod tree;
 
 use crate::names;
-use crate::synth::{SynthModel, SynthObject, SynthProp, SynthRenderWorld, SynthValue, SynthWorld};
+use crate::synth::{
+    SynthBlock, SynthModel, SynthObject, SynthProp, SynthRenderWorld, SynthValue, SynthWorld,
+};
 use crate::{BspModel, NodeRef, Object, ObjectRole, PropKind, Property, World, WorldError};
 use clip::{Aabb, HalfSpace, V};
 use std::collections::{BTreeMap, BTreeSet};
@@ -466,6 +473,75 @@ pub struct ComposeStats {
 pub struct Composed {
     pub bytes: Vec<u8>,
     pub stats: ComposeStats,
+    /// The length of the whole composed world file: `bytes.len()`, or, composed without the render section, the
+    /// length the file has with it.
+    pub full_len: usize,
+}
+
+/// What to build. `render: false` leaves the render section empty: the world's bytes up to the render section are
+/// the full world's, byte for byte, and [`Composed::full_len`] still gives the full file's length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComposeOptions {
+    pub render: bool,
+}
+
+impl Default for ComposeOptions {
+    fn default() -> Self {
+        ComposeOptions { render: true }
+    }
+}
+
+/// A world as a loader holds it after [`compose_with_rom_options`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedBytes {
+    /// The world (composed, or the bytes read when the map names no piece).
+    pub bytes: Vec<u8>,
+    /// The length of the whole world file (see [`Composed::full_len`]).
+    pub full_len: usize,
+    /// Whether the map was composed from pieces.
+    pub composed: bool,
+}
+
+/// Where the composer's render data goes: kept for the file, or measured (its file bytes counted) and dropped.
+enum RenderOut {
+    Keep(SynthRenderWorld),
+    Measure { bytes: usize, model_bytes: usize },
+}
+
+impl RenderOut {
+    fn new(render: bool) -> RenderOut {
+        if render {
+            RenderOut::Keep(SynthRenderWorld::default())
+        } else {
+            RenderOut::Measure {
+                bytes: 0,
+                model_bytes: 0,
+            }
+        }
+    }
+
+    /// A top-level block, counted into `stats`.
+    fn block(&mut self, b: SynthBlock, stats: &mut ComposeStats) {
+        stats.blocks += 1;
+        stats.vertices += b.vertices.len();
+        stats.triangles += b.triangles.len();
+        match self {
+            RenderOut::Keep(r) => r.blocks.push(b),
+            RenderOut::Measure { bytes, .. } => {
+                *bytes += crate::synth::render_block_len(&b);
+            }
+        }
+    }
+
+    /// A named render model; `make` runs only when the model is kept.
+    fn model(&mut self, name: Vec<u8>, make: impl FnOnce() -> SynthRenderWorld) {
+        match self {
+            RenderOut::Keep(r) => r.models.push((name, make())),
+            RenderOut::Measure { model_bytes, .. } => {
+                *model_bytes += crate::synth::render_model_len(&name, &make());
+            }
+        }
+    }
 }
 
 /// The piece records of a parsed map, in object order.
@@ -533,8 +609,22 @@ pub fn compose_with_rom(
     bytes: Vec<u8>,
     vfs: Option<&dc_vfs::Vfs>,
 ) -> Result<Vec<u8>, ComposeError> {
+    compose_with_rom_options(bytes, vfs, ComposeOptions::default()).map(|l| l.bytes)
+}
+
+/// [`compose_with_rom`] with [`ComposeOptions`]: a program that never draws asks for no render section.
+pub fn compose_with_rom_options(
+    bytes: Vec<u8>,
+    vfs: Option<&dc_vfs::Vfs>,
+    opts: ComposeOptions,
+) -> Result<LoadedBytes, ComposeError> {
+    let plain = |bytes: Vec<u8>| LoadedBytes {
+        full_len: bytes.len(),
+        bytes,
+        composed: false,
+    };
     if !has_pieces(&bytes) {
-        return Ok(bytes);
+        return Ok(plain(bytes));
     }
     let Some(vfs) = vfs else {
         return Err(ComposeError::Record(
@@ -543,9 +633,13 @@ pub fn compose_with_rom(
     };
     let mut read = rom_reader(vfs);
     let mut size = rom_texture_size(vfs);
-    match compose_with(&bytes, &mut read, &mut size)? {
-        Some(c) => Ok(c.bytes),
-        None => Ok(bytes),
+    match compose_with_options(&bytes, &mut read, &mut size, opts)? {
+        Some(c) => Ok(LoadedBytes {
+            bytes: c.bytes,
+            full_len: c.full_len,
+            composed: true,
+        }),
+        None => Ok(plain(bytes)),
     }
 }
 
@@ -766,6 +860,16 @@ pub fn compose_with(
     read: &mut RomRead<'_>,
     size: &mut TexSize<'_>,
 ) -> Result<Option<Composed>, ComposeError> {
+    compose_with_options(map, read, size, ComposeOptions::default())
+}
+
+/// [`compose_with`] with [`ComposeOptions`].
+pub fn compose_with_options(
+    map: &[u8],
+    read: &mut RomRead<'_>,
+    size: &mut TexSize<'_>,
+    opts: ComposeOptions,
+) -> Result<Option<Composed>, ComposeError> {
     let bw = World::parse(map).map_err(ComposeError::Map)?;
     let pieces = pieces_of(&bw)?;
     if pieces.is_empty() {
@@ -835,26 +939,19 @@ pub fn compose_with(
         .collect();
     let empty_render = crate::RenderData::default();
     let br = bw.render.as_ref().unwrap_or(&empty_render);
-    let mut render = SynthRenderWorld {
-        blocks: br
-            .world
-            .blocks
-            .iter()
-            .map(|b| render::moved_block(b, [0.0; 3], false, 0))
-            .collect(),
-        models: br
-            .world
-            .models
-            .iter()
-            .filter(|m| !own_sky.contains(m.name))
-            .map(|m| {
-                (
-                    m.name.to_vec(),
-                    render::moved_world(&m.world, [0.0; 3], false, 0),
-                )
-            })
-            .collect(),
+    let mut stats = ComposeStats {
+        pieces: pieces.len(),
+        ..ComposeStats::default()
     };
+    let mut render = RenderOut::new(opts.render);
+    for b in &br.world.blocks {
+        render.block(render::moved_block(b, [0.0; 3], false, 0), &mut stats);
+    }
+    for m in br.world.models.iter().filter(|m| !own_sky.contains(m.name)) {
+        render.model(m.name.to_vec(), || {
+            render::moved_world(&m.world, [0.0; 3], false, 0)
+        });
+    }
     let grids: Vec<_> = br
         .grids
         .iter()
@@ -876,10 +973,6 @@ pub fn compose_with(
     let own_grid = grid::Window::of(&bw.light_grid, &all);
     let mut sources: Vec<(Aabb, Vec<Aabb>, V, grid::Window)> = Vec::new();
     let mut roots: Vec<(Aabb, i32)> = Vec::new();
-    let mut stats = ComposeStats {
-        pieces: pieces.len(),
-        ..ComposeStats::default()
-    };
 
     // DC-DEFAULT: MAP-120 a texture at most PLACEHOLDER_TEXELS a side, once per name
     let mut tiny: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
@@ -1161,10 +1254,9 @@ pub fn compose_with(
                     brushes.push(sm);
                     objects.push(place(o, &name));
                     if let Some(sub) = sub_named(m.name) {
-                        render.models.push((
-                            name.clone(),
-                            render::moved_world(&sub.world, t, true, piece.min_light),
-                        ));
+                        render.model(name.clone(), || {
+                            render::moved_world(&sub.world, t, true, piece.min_light)
+                        });
                     }
                 }
                 Kind::Sky(mi) => {
@@ -1191,9 +1283,9 @@ pub fn compose_with(
                     }
                     objects.push(so);
                     if let Some(sub) = sub_named(m.name) {
-                        render
-                            .models
-                            .push((name.clone(), render::moved_world(&sub.world, ts, true, 0)));
+                        render.model(name.clone(), || {
+                            render::moved_world(&sub.world, ts, true, 0)
+                        });
                     }
                 }
                 Kind::Clipped(mi) => {
@@ -1216,22 +1308,29 @@ pub fn compose_with(
                     brushes.push(sm);
                     objects.push(place(o, &name));
                     if let Some(sub) = sub_named(m.name) {
-                        let w = if whole {
-                            render::moved_world(&sub.world, t, true, piece.min_light)
-                        } else {
-                            SynthRenderWorld {
-                                blocks: sub
-                                    .world
-                                    .blocks
-                                    .iter()
-                                    .filter_map(|b| {
-                                        render::clipped_block(b, t, region, cuts, piece.min_light)
-                                    })
-                                    .collect(),
-                                models: Vec::new(),
+                        render.model(name.clone(), || {
+                            if whole {
+                                render::moved_world(&sub.world, t, true, piece.min_light)
+                            } else {
+                                SynthRenderWorld {
+                                    blocks: sub
+                                        .world
+                                        .blocks
+                                        .iter()
+                                        .filter_map(|b| {
+                                            render::clipped_block(
+                                                b,
+                                                t,
+                                                region,
+                                                cuts,
+                                                piece.min_light,
+                                            )
+                                        })
+                                        .collect(),
+                                    models: Vec::new(),
+                                }
                             }
-                        };
-                        render.models.push((name.clone(), w));
+                        });
                     }
                 }
                 Kind::Volume(mi) => {
@@ -1304,14 +1403,14 @@ pub fn compose_with(
                 if let Some(bb) = render::block_bounds(&sb) {
                     bounds = bounds.union(&bb);
                 }
-                render.blocks.push(sb);
+                render.block(sb, &mut stats);
             }
         }
         if let Some(b) = fill_block {
             if let Some(bb) = render::block_bounds(&b) {
                 bounds = bounds.union(&bb);
             }
-            render.blocks.push(b);
+            render.block(b, &mut stats);
         }
         // blockers, clipped (an open piece has none)
         for p in rw.blockers.polys.iter().filter(|_| piece.blockers) {
@@ -1354,10 +1453,21 @@ pub fn compose_with(
     models.extend(brushes);
     stats.models = models.len();
     stats.objects = objects.len();
-    stats.blocks = render.blocks.len();
-    stats.vertices = render.blocks.iter().map(|b| b.vertices.len()).sum();
-    stats.triangles = render.blocks.iter().map(|b| b.triangles.len()).sum();
     stats.grid_dims = grid_dims;
+    // without the render section: an empty one in its place, and the length the full one would have taken
+    let (render, grids, render_len) = match render {
+        RenderOut::Keep(r) => (r, grids, None),
+        RenderOut::Measure {
+            bytes, model_bytes, ..
+        } => {
+            let grid_bytes: usize = grids.iter().map(crate::synth::grid_len).sum();
+            (
+                SynthRenderWorld::default(),
+                Vec::new(),
+                Some(4 + bytes + 4 + model_bytes + 4 + grid_bytes),
+            )
+        }
+    };
     let w = SynthWorld {
         info: bw.info_text.to_vec(),
         extent_min: extent.min,
@@ -1377,11 +1487,18 @@ pub fn compose_with(
         grids,
     };
     let bytes = w.build();
-    if bytes.len() > MAX_COMPOSED_BYTES {
+    let full_len = match render_len {
+        None => bytes.len(),
+        Some(n) => bytes.len() - crate::synth::EMPTY_RENDER_LEN + n,
+    };
+    if full_len > MAX_COMPOSED_BYTES {
         return Err(ComposeError::Record(format!(
-            "the composed world is {} bytes (at most {MAX_COMPOSED_BYTES})",
-            bytes.len()
+            "the composed world is {full_len} bytes (at most {MAX_COMPOSED_BYTES})"
         )));
     }
-    Ok(Some(Composed { bytes, stats }))
+    Ok(Some(Composed {
+        bytes,
+        stats,
+        full_len,
+    }))
 }

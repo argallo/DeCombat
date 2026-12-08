@@ -625,6 +625,25 @@ pub fn check(cfg: &Config, opts: CheckOptions) -> Vec<Issue> {
     if !(1..=240).contains(&cfg.dserver.tick_hz) {
         out.push(Issue::error("dserver.tick_hz", "must be between 1 and 240"));
     }
+    // DSV-671, DSV-673: a bad recorder setting never stops a server (it runs without recording): warnings only
+    let rec_dir = cfg.dserver.record_dir.trim();
+    if !rec_dir.is_empty() && !std::path::Path::new(rec_dir).is_absolute() {
+        out.push(Issue::warning(
+            "dserver.record_dir",
+            "must be an absolute folder; the game servers run without recording",
+        ));
+    }
+    if cfg.dserver.record_max_mb == 0 || cfg.dserver.record_file_mb == 0 {
+        out.push(Issue::warning(
+            "dserver.record_max_mb",
+            "the recorder's caps must be at least 1 MiB; 0 keeps the default (1024 in all, 64 a file)",
+        ));
+    } else if cfg.dserver.record_file_mb > cfg.dserver.record_max_mb {
+        out.push(Issue::warning(
+            "dserver.record_file_mb",
+            "is above dserver.record_max_mb; one file is held to the whole folder's cap",
+        ));
+    }
     one_of(&mut out, "auth.file_check", &cfg.auth.file_check, &["off"]);
     one_of(
         &mut out,

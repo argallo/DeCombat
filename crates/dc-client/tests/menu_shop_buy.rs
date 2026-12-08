@@ -182,6 +182,7 @@ fn rom_a_weapon_bought_in_the_purchase_window_and_equipped_is_carried_into_the_m
             title: "bought kit".into(),
             mode: None,
             map: None,
+            goal: None,
             start_after: 2,
         },
         matches: 1,

@@ -451,6 +451,8 @@ fn main() -> ExitCode {
         sky: a.sky,
         translucent: a.translucent,
         fog: a.fog,
+        // the viewer draws the file's look: models that start hidden stay out (CLI-1995)
+        hidden_models: false,
     };
     req.generate_mips = a.gen_mips;
     req.frame = FrameOptions {

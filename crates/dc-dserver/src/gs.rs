@@ -988,6 +988,11 @@ pub struct PlayerInfo {
     /// Field 21 `m2` (record +0x1f4): in the co-op class the player's points, the field 0xd7 sub 1 writes.
     // SPEC: GAME_MESSAGES_2009_S2C.md §3.2.1 row 21, §3.5 (0xd7 sub 1 record +0x1f4 := points)
     pub mode_m2: u32,
+    /// Field 21 `m3`, `m4` (record +0x1fc, +0x200): in the co-op class the result row's longest lifetime (ms) and
+    /// kill score.
+    // SPEC: GAME_MESSAGES_2009_S2C.md §3.2.1 row 21; FIRETEAM_2009.md §2.6 (the result screen's co-op row)
+    pub mode_m3: u32,
+    pub mode_m4: u16,
     /// Fields 9-11 `v64`, `v68`, `v6c` (record +0x64 / +0x68 / +0x6c): the board's mission column. The 2009 board
     /// shows `v68/v6c` in the flag classes 7 / 8, else `v64` (cshell+0xc0ac0, cshell+0xbe7c0).
     // DC-DEFAULT: DSV-253 (proposed, playtest report "mission scoreboard not updating") flag classes: v68 = the
@@ -1091,8 +1096,8 @@ pub fn player_info_marked(p: &PlayerInfo, mark: &PlayerMark) -> BitWriter {
         w.write_u8(0); // unused
         w.write_u8(p.mode_m1)
             .write_u32(p.mode_m2)
-            .write_u32(0)
-            .write_u16(0); // m1..m4 mode values
+            .write_u32(p.mode_m3)
+            .write_u16(p.mode_m4); // m1..m4 mode values
     })
 }
 
@@ -2316,6 +2321,8 @@ mod tests {
             mode_m1: 0,
             mission: [0; 3],
             mode_m2: 0,
+            mode_m3: 0,
+            mode_m4: 0,
             mark: PlayerMark::default(),
         };
         let m = player_info(&p);
@@ -2357,6 +2364,8 @@ mod tests {
             mode_m1: 0,
             mission: [0; 3],
             mode_m2: 0,
+            mode_m3: 0,
+            mode_m4: 0,
             mark: PlayerMark::default(),
         };
         let plain = player_info(&p);
@@ -2444,6 +2453,8 @@ mod tests {
             mode_m1: 0,
             mission: [0; 3],
             mode_m2: 0,
+            mode_m3: 0,
+            mode_m4: 0,
             mark: PlayerMark::of_roster(Some(&e)),
         };
         let m = player_info(&p);

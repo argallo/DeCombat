@@ -27,7 +27,7 @@ mod nav;
 mod recovery;
 mod specials;
 use nav::{NavGoal, NavMove};
-pub use nav::{NavSlot, NavStats};
+pub use nav::{NavSlot, NavState, NavStats, VOLUME_REACH_UP};
 pub use recovery::heal_share;
 pub use specials::{Cloud, DeathSpecial, Growth};
 
@@ -72,7 +72,7 @@ pub fn heal_in_part(
     (health + to_health, armor + to_armor)
 }
 
-/// The caption of an AI whose ROM row has no display name.
+/// The caption of a boss AI without a template name (DSV-695: the other AI have none).
 // DC-DEFAULT: FT-S3 (proposed)
 pub const FALLBACK_CAPTION: &[u8] = b"AI";
 
@@ -87,9 +87,13 @@ pub const MELEE_CLOSE: f32 = 2.0 / 3.0;
 /// Co-op rule values (`-coop key=value,...`). Every value is a DeCombat default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoopTuning {
-    /// AI pool size = the most AIs alive at once (each AI keeps two object ids for the match).
-    // DC-DEFAULT: FT-2 (proposed: 32); FT-S4 (proposed) 12 for slice 1
+    /// The operator's ceiling on the AIs alive at once (each AI keeps two object ids for the match): the GMS spawn
+    /// table row's `LimitMaxAliveNum` rules below it (DSV-691), `default_alive` on a world whose rows give none.
+    // DC-DEFAULT: DSV-691 (proposed) 64 (was FT-S4's pool of 12 for every world)
     pub max_alive: u32,
+    /// The AI pool of a world whose GMS gives no `LimitMaxAliveNum` (the mission world, the synthetic plan).
+    // DC-DEFAULT: FT-S4 (proposed) 12; DSV-691 (proposed) only where no row gives the limit
+    pub default_alive: u32,
     /// Lives of a human counting the first one; `None` = the difficulty row's `LifeCount`, else `default_lives`.
     // DC-DEFAULT: FT-5 (proposed) ROM `LifeCount`, 1 when absent; operator override
     pub lives: Option<u32>,
@@ -169,12 +173,18 @@ pub struct CoopTuning {
     // DC-DEFAULT: DSV-642 (proposed) 2000 units (beyond the AI's 1500-unit shot range), 20 s
     pub retire_range: f32,
     pub retire_age_ms: u32,
+    /// An operator's test setting, never offered in the room UI: a round world's match begins at this round as if
+    /// the rounds before it had been cleared (their spawn tables skipped, the world's round ends run in order, so
+    /// every statement of those rounds has run); clamped to the difficulty's last round. 1 = from the first round.
+    // DC-DEFAULT: DSV-684 (proposed) 1
+    pub start_round: u32,
 }
 
 impl Default for CoopTuning {
     fn default() -> Self {
         CoopTuning {
-            max_alive: 12,
+            max_alive: 64,
+            default_alive: 12,
             lives: None,
             default_lives: 1,
             waves: 5,
@@ -204,6 +214,7 @@ impl Default for CoopTuning {
             full_accuracy: true,
             retire_range: 2_000.0,
             retire_age_ms: 20_000,
+            start_round: 1,
         }
     }
 }
@@ -218,8 +229,9 @@ pub enum AiHealthSource {
 }
 
 /// The `-coop` keys.
-pub const COOP_KEYS: [&str; 23] = [
+pub const COOP_KEYS: [&str; 25] = [
     "max_alive",
+    "default_alive",
     "lives",
     "waves",
     "first_wave_ms",
@@ -242,6 +254,7 @@ pub const COOP_KEYS: [&str; 23] = [
     "full_accuracy",
     "retire_range",
     "retire_age_ms",
+    "start_round",
 ];
 
 impl CoopTuning {
@@ -260,6 +273,7 @@ impl CoopTuning {
         let int = || v.parse::<u32>().map_err(|_| bad());
         match k {
             "max_alive" => self.max_alive = int()?.clamp(1, 64),
+            "default_alive" => self.default_alive = int()?.clamp(1, 64),
             "lives" => self.lives = Some(int()?.clamp(1, 255)),
             "waves" => self.waves = int()?.clamp(1, 100),
             "first_wave_ms" => self.first_wave_ms = int()?,
@@ -317,6 +331,7 @@ impl CoopTuning {
             }
             "retire_range" => self.retire_range = num()?,
             "retire_age_ms" => self.retire_age_ms = int()?,
+            "start_round" => self.start_round = int()?.clamp(1, 1000),
             "ai_health" => {
                 self.ai_health = match v {
                     "rows" => AiHealthSource::Rows,
@@ -447,6 +462,11 @@ impl AiChar {
         self.state == AiState::Alive
     }
 
+    /// When the AI of this slot was spawned (a reused slot gets a new time; tests tell AI apart by it).
+    pub fn spawned_at(&self) -> Millis {
+        self.spawned_at
+    }
+
     /// Half extents of the AI's box (the body's stand box, else the default player box).
     pub fn dims(&self, fallback: [f32; 3]) -> [f32; 3] {
         self.spec.look.assets.rig.stand_extent.unwrap_or(fallback)
@@ -519,10 +539,16 @@ pub struct Coop {
     pub points: BTreeMap<u32, u32>,
     pub kills: BTreeMap<u32, u32>,
     pub deaths: BTreeMap<u32, u32>,
+    /// The result row's values per account (DSV-686): combo kills, points from AI kills, the start of the life in
+    /// play and the longest life so far (ms).
+    pub combos: BTreeMap<u32, u32>,
+    pub kill_points: BTreeMap<u32, u32>,
+    pub life_start: BTreeMap<u32, Millis>,
+    pub longest_life: BTreeMap<u32, u32>,
     pub ai_killed: u32,
-    /// Points and deaths of earlier stays of rejoined accounts: still the team's (DSV-621).
+    /// Points of earlier stays of rejoined accounts: still the team's (DSV-621; the team death total went with
+    /// DSV-670, nothing sends it).
     pub banked_points: u32,
-    pub banked_deaths: u32,
     pub waves_cleared: u32,
     pub stage: Option<u8>,
     /// Accounts whose refused respawn request was logged since their last death.
@@ -571,6 +597,19 @@ pub struct Coop {
     pub death_blasts: u32,
     pub death_throws: u32,
     pub death_clouds: u32,
+    /// Where the AI steps' time goes (measurements, logs).
+    pub prof: CoopProf,
+}
+
+/// Wall time of the room's AI steps (microseconds) and its line-of-sight share: the AI steps made, their time in all
+/// and the most one step of all AI took; the sight rays cast by the AI steps and their time (nanoseconds).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CoopProf {
+    pub steps: u64,
+    pub step_us: u64,
+    pub step_max_us: u64,
+    pub rays: std::cell::Cell<u64>,
+    pub ray_ns: std::cell::Cell<u64>,
 }
 
 /// The account key of a player for the per-account co-op counters (the account id, else the client id).
@@ -650,6 +689,23 @@ pub fn ray_box(
 }
 
 impl Coop {
+    /// The life of account `k` in play ends at `now`: its length may be the longest.
+    // DC-DEFAULT: DSV-686 (proposed)
+    fn end_life(&mut self, k: u32, now: Millis) {
+        if let Some(t) = self.life_start.remove(&k) {
+            let ms = since(now, t);
+            let l = self.longest_life.entry(k).or_default();
+            *l = (*l).max(ms);
+        }
+    }
+
+    /// The longest life of account `k` with the life in play counted to `now`.
+    fn longest_with(&self, k: u32, now: Millis) -> u32 {
+        let done = self.longest_life.get(&k).copied().unwrap_or(0);
+        let open = self.life_start.get(&k).map_or(0, |t| since(now, *t));
+        done.max(open)
+    }
+
     fn new(plan: CoopPlan, goal: u32, tables: AiTables, cfg: &CoopTuning) -> Coop {
         let waves = Self::waves_of(&plan, goal, cfg);
         Coop {
@@ -668,12 +724,15 @@ impl Coop {
             points: BTreeMap::new(),
             kills: BTreeMap::new(),
             deaths: BTreeMap::new(),
+            combos: BTreeMap::new(),
+            kill_points: BTreeMap::new(),
+            life_start: BTreeMap::new(),
+            longest_life: BTreeMap::new(),
             ai_killed: 0,
             waves_cleared: 0,
             stage: None,
             refusals_logged: std::collections::BTreeSet::new(),
             banked_points: 0,
-            banked_deaths: 0,
             started: None,
             last_step: None,
             events: Vec::new(),
@@ -698,6 +757,7 @@ impl Coop {
             death_blasts: 0,
             death_throws: 0,
             death_clouds: 0,
+            prof: CoopProf::default(),
         }
     }
 
@@ -720,9 +780,10 @@ impl Coop {
                         .collect(),
                     // filled from the spawner names when the wave starts
                     spots: Vec::new(),
+                    // DC-DEFAULT: DSV-691 (proposed) the row's limit, under the operator's ceiling
                     max_alive: r
                         .max_alive
-                        .unwrap_or(cfg.max_alive)
+                        .unwrap_or(cfg.default_alive)
                         .min(cfg.max_alive)
                         .max(1),
                 })
@@ -743,7 +804,7 @@ impl Coop {
                         every_ms: cfg.spawn_interval_ms,
                     }],
                     spots: Vec::new(),
-                    max_alive: cfg.max_alive.max(1),
+                    max_alive: cfg.default_alive.min(cfg.max_alive).max(1),
                 }
             })
             .collect()
@@ -763,11 +824,17 @@ impl Coop {
     fn total_points(&self) -> u32 {
         self.banked_points + self.points.values().sum::<u32>()
     }
-
-    fn total_deaths(&self) -> u32 {
-        self.banked_deaths + self.deaths.values().sum::<u32>()
-    }
 }
+
+/// The panel time the 2009 client uses when 0x46 carries none (stages other than 2).
+// DISASM: cshell+0x4a7ff (0x3e8 kept unless stage 2 reads it)
+pub const DEFAULT_PANEL_MS: u32 = 1_000;
+
+/// How long the co-op result panel stays up before 0x48 closes it: room for the first time, the four rows and the
+/// names at the ROM's step times.
+// DISASM: cshell+0x4ab30..0x4ab38 (0x48: cshell+0x76db0(0, 0) closes the panel), cshell+0x791e0 (the steps)
+// DC-DEFAULT: DSV-670 (proposed) 4500 ms
+pub const COOP_PANEL_SPAN_MS: u32 = 4_500;
 
 impl Game {
     /// Whether the room is a co-op room with its co-op state.
@@ -782,6 +849,89 @@ impl Game {
     /// Replaces the world's co-op objects (tests with synthetic spawners and templates).
     pub fn set_coop_world(&mut self, w: CoopWorld) {
         self.coop_world = w;
+    }
+
+    /// The room line as the game reads it (after a co-op `-goal` rewrote its difficulty values, DSV-687).
+    pub fn room_settings(&self) -> &crate::pipe::RoomSettings {
+        &self.room
+    }
+
+    /// DSV-687: a `-goal` that names another difficulty than the room line's: the room line's difficulty values
+    /// (`trig` start / end triggers, `obj`, `map`, and `time` when it was the difficulty's own `TimeLimit`) are
+    /// rebuilt from the GMS objective row `Object<goal>` as the lobby builds them; without that row the override is
+    /// refused (logged) and the room keeps its difficulty.
+    // SPEC: DSERVER_PIPE.md §3.2 (`trig` field order); FIRETEAM_2009.md §3.1 (one objective row per difficulty)
+    pub(super) fn coop_goal_override(&mut self) {
+        let Some(want) = self.cfg.goal else {
+            return;
+        };
+        let want = want.min(2);
+        let room_goal = self
+            .room
+            .get("goal")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 2) as u32;
+        if want == room_goal {
+            return;
+        }
+        let key = self.room.mode_key().to_string();
+        let doc = self
+            .vfs
+            .as_ref()
+            .and_then(|v| coop_rom::find_gms(v, &key, &self.world_announce));
+        let row = format!("Object{want}");
+        let Some(doc) = doc else {
+            // no GMS (no ROM, a community world): the room line carries no difficulty values to rebuild
+            self.room.pairs.insert("goal".into(), want.to_string());
+            self.log(format!(
+                "co-op room: -goal {want} overrides the room's difficulty {room_goal} (no GMS: nothing else to rebuild)"
+            ));
+            return;
+        };
+        if doc.get(&row).is_none() {
+            self.rules.goal = room_goal;
+            self.log(format!(
+                "co-op room: -goal {want} refused: no GMS row {row} for this world; the room keeps difficulty {room_goal}"
+            ));
+            return;
+        }
+        let old_row = format!("Object{room_goal}");
+        let text = |sec: &str, k: &str| -> String {
+            doc.get(sec)
+                .and_then(|s| s.get(k))
+                .map(|s| s.trim().replace(' ', "_"))
+                .unwrap_or_default()
+        };
+        let set = |pairs: &mut BTreeMap<String, String>, k: &str, v: Option<String>| match v
+            .filter(|v| !v.is_empty())
+        {
+            Some(v) => {
+                pairs.insert(k.to_string(), v);
+            }
+            None => {
+                pairs.remove(k);
+            }
+        };
+        let pairs = &mut self.room.pairs;
+        set(pairs, "trig", dc_bute::room_triggers(&doc, &row));
+        set(pairs, "obj", Some(text(&row, "Name")));
+        set(pairs, "map", Some(text(&row, "MapName")));
+        let (old_t, new_t) = (text(&old_row, "TimeLimit"), text(&row, "TimeLimit"));
+        if self.cfg.round_secs.is_none()
+            && !new_t.is_empty()
+            && self.room.get("time").is_some_and(|t| t.trim() == old_t)
+        {
+            set(&mut self.room.pairs, "time", Some(new_t.clone()));
+            if let Ok(t) = new_t.parse::<i64>() {
+                self.rules.round_secs = super::room_time_secs(t);
+            }
+        }
+        self.room.pairs.insert("goal".into(), want.to_string());
+        let trig = self.room.get("trig").unwrap_or("-").to_string();
+        self.log(format!(
+            "co-op room: -goal {want} overrides the room's difficulty {room_goal}: trig={trig} from GMS row {row}"
+        ));
     }
 
     /// Sets the co-op state up for the room line of a class-5 room: the GMS of this world for the room's mode key
@@ -864,7 +1014,7 @@ impl Game {
             .clamp(1, 255)
     }
 
-    fn player_key(&self, pid: u8) -> u32 {
+    pub(super) fn player_key(&self, pid: u8) -> u32 {
         key_of(self.players.get(&pid).and_then(|p| p.uid), pid)
     }
 
@@ -893,8 +1043,12 @@ impl Game {
             return;
         };
         c.banked_points += c.points.remove(&uid).unwrap_or(0);
-        c.banked_deaths += c.deaths.remove(&uid).unwrap_or(0);
+        c.deaths.remove(&uid);
         c.kills.remove(&uid);
+        c.combos.remove(&uid);
+        c.kill_points.remove(&uid);
+        c.life_start.remove(&uid);
+        c.longest_life.remove(&uid);
     }
 
     /// A human was placed: its lives are set once per account (a rejoin keeps what is left).
@@ -909,9 +1063,14 @@ impl Game {
     /// After a human's spawn set: 0xd7 sub 2 `[n][n]` with the lives counting this one (the client's record +0x1f8).
     // SPEC: FIRETEAM_2009.md §2.2 row 2, §2.3
     // DC-DEFAULT: FT-L1 (proposed); FT-5 (proposed) sub 2 after every spawn
-    pub(super) fn coop_after_spawn(&mut self, pid: u8) {
+    pub(super) fn coop_after_spawn(&mut self, pid: u8, now: Millis) {
         if self.coop.is_none() {
             return;
+        }
+        // DC-DEFAULT: DSV-686 (proposed) a life is timed from its spawn set
+        let k = self.player_key(pid);
+        if let Some(c) = self.coop.as_mut() {
+            c.life_start.insert(k, now);
         }
         let n = self.coop_lives_of(pid).min(255) as u8;
         self.send(pid, gs::coop_lives(n, n));
@@ -922,11 +1081,12 @@ impl Game {
     /// would re-arm on the old value).
     // SPEC: FIRETEAM_2009.md §2.3 (DISASM cshell+0x60ac0..0x60bcc), §2.2 re-arm (needs a dead state and a == b)
     // DC-DEFAULT: FT-L1 (proposed; D6 of the design diff)
-    pub(super) fn coop_on_human_death(&mut self, vpid: u8) {
+    pub(super) fn coop_on_human_death(&mut self, vpid: u8, now: Millis) {
         let k = self.player_key(vpid);
         let Some(c) = self.coop.as_mut() else {
             return;
         };
+        c.end_life(k, now);
         let left = c.lives.get(&k).copied().unwrap_or(0).saturating_sub(1);
         c.lives.insert(k, left);
         c.refusals_logged.remove(&k);
@@ -1047,7 +1207,6 @@ impl Game {
         let t = template.and_then(|n| self.coop_world.template(n).cloned());
         let player = self.player_rig();
         let mut assets = None;
-        let mut row_name = None;
         let mut worn: Option<String> = None;
         if let (Some(player), Some(c)) = (player.as_ref(), self.coop.as_ref()) {
             let rows: Vec<AiBodyRow> = c.tables.bodies.values().cloned().collect();
@@ -1071,7 +1230,6 @@ impl Game {
             for r in order {
                 if let Some(a) = self.ai_row_look(r, player) {
                     assets = Some(a);
-                    row_name = Some(r.ai_name.clone().unwrap_or_default());
                     worn = Some(r.name.clone());
                     break;
                 }
@@ -1120,12 +1278,15 @@ impl Game {
             .and_then(|c| c.plan.boss_name.as_deref())
             .zip(template)
             .is_some_and(|(b, t)| b.as_bytes().eq_ignore_ascii_case(t));
-        let caption = match (&boss, &row_name) {
-            (true, _) => template.map(<[u8]>::to_vec),
-            (false, Some(n)) if !n.is_empty() => Some(n.as_bytes().to_vec()),
-            _ => None,
-        }
-        .unwrap_or_else(|| FALLBACK_CAPTION.to_vec());
+        // DC-DEFAULT: DSV-695 (proposed; amends FT-S3) only the boss (the GMS name table's boss) has a caption; every
+        // other AI an empty one, so a 2009 client makes no marker entry for it (no caption, no rank icon, no bar,
+        // FIRETEAM_2009.md §1.4) instead of showing the body row's internal row name (`AIName` equals the row's own
+        // `Name` on 11 of the 12 rows: an identifier, not a display text)
+        let caption = if boss {
+            template.map_or_else(|| FALLBACK_CAPTION.to_vec(), <[u8]>::to_vec)
+        } else {
+            Vec::new()
+        };
         let max_health = self.ai_health_max(t.as_ref());
         let gear = t
             .as_ref()
@@ -1332,12 +1493,17 @@ impl Game {
                             yaw: s.rot[1],
                             template: s.target.clone(),
                         });
+                    let start = self.cfg.coop.start_round;
                     let Some(c) = self.coop.as_mut() else {
                         return;
                     };
+                    // DC-DEFAULT: DSV-684 (proposed) a skipped round's statements spawn nothing (its AI count as
+                    // killed): dropped as a spawn past the waiting limit is; DSV-696: up to the difficulty's last round
+                    let skipped =
+                        c.round_world && c.round < start.min(c.plan.last_round().max(1) as u32);
                     match spot {
                         // DC-DEFAULT: DSV-571 (proposed) at most 256 waiting spawns
-                        Some(s) if c.mission_queue.len() < 256 => {
+                        Some(s) if !skipped && c.mission_queue.len() < 256 => {
                             c.mission_queue.push_back((s, name))
                         }
                         _ => c.mission_dropped += 1,
@@ -1353,6 +1519,8 @@ impl Game {
                     }
                     self.log(format!("co-op: AI {}", if f { "frozen" } else { "go on" }));
                 }
+                // DC-DEFAULT: DSV-688 (proposed) logged only: the 0xc9 sub 4 start needs seconds the statement does
+                // not carry (FIRETEAM_2009 §2.6.2)
                 Effect::MissionTimer(on) => self.log(format!(
                     "co-op: mission timer {} (not shown)",
                     if on { "on" } else { "off" }
@@ -1448,7 +1616,9 @@ impl Game {
             c.wave = idx;
             c.phase = WavePhase::Next { at: now };
         }
-        let total = c.waves.len();
+        // DC-DEFAULT: DSV-696 (proposed; amends DSV-684) the room's rounds are its difficulty's (DSV-584), not every
+        // spawn-table row of the world
+        let total = c.plan.last_round();
         // DC-DEFAULT: DSV-594 (proposed) a new chapter starts with the full recovery; DSV-593 (proposed) a round end
         // without `healinpart` pays its recovery at the next round's start
         let chapter = starts && c.chapter_ends.contains(&(n - 1));
@@ -1465,6 +1635,38 @@ impl Game {
         ));
         if chapter || owed {
             self.coop_recover(now, chapter);
+        }
+        // DC-DEFAULT: DSV-684 (proposed) `start_round`: a round before it is cleared as it starts (nothing spawns);
+        // its round end runs as a cleared round's does, and that end counts the next round
+        let last = total.max(1) as u32;
+        // DC-DEFAULT: DSV-696 (proposed) a `start_round` past the difficulty's last round starts at that last round
+        // (said once in the log): before, every round up to the world's last spawn-table row was skipped and the
+        // difficulty's own last round end completed the mission with nothing fought
+        if n == 1 && starts && self.cfg.coop.start_round > last {
+            self.log(format!(
+                "co-op: start_round {} is past this difficulty's last round {last}: the room starts at round {last}",
+                self.cfg.coop.start_round
+            ));
+        }
+        if starts && n < self.cfg.coop.start_round.min(last) {
+            let end = self.coop_world.rounds.as_ref().and_then(|r| {
+                r.clear_events
+                    .iter()
+                    .find(|e| e.0 == n)
+                    .map(|e| e.1.clone())
+            });
+            if let Some(cmd) = end {
+                if let Some(c) = self.coop.as_mut() {
+                    c.waves_cleared += 1;
+                    c.phase = WavePhase::Idle;
+                    c.recovery_owed = true;
+                }
+                self.out.push(GameOut::WorldScript(cmd));
+                self.log(format!(
+                    "co-op: round {n} skipped (start_round {}): the world's round end runs",
+                    self.cfg.coop.start_round.min(last)
+                ));
+            }
         }
     }
 
@@ -1555,13 +1757,30 @@ impl Game {
         ))
     }
 
+    /// The AI pool (the slots kept for the match): the largest alive limit of the room's waves (the GMS rows'
+    /// `LimitMaxAliveNum` under the operator's ceiling, DSV-691), else `default_alive` (FT-S4), never above `max_alive`.
+    // DC-DEFAULT: DSV-691 (proposed)
+    pub fn coop_pool(&self) -> usize {
+        let cfg = &self.cfg.coop;
+        let rowless = cfg.default_alive.min(cfg.max_alive);
+        let rows = self.coop.as_ref().and_then(|c| {
+            c.plan
+                .rounds
+                .iter()
+                .filter_map(|r| r.max_alive)
+                .max()
+                .map(|m| m.min(cfg.max_alive))
+        });
+        rows.unwrap_or(rowless).max(1) as usize
+    }
+
     /// The waiting spawns of a mission world, while AI slots are free.
     fn coop_tick_mission(&mut self, now: Millis) {
         if !matches!(self.phase, RoundPhase::Running { .. }) {
             return;
         }
         loop {
-            let pool = self.cfg.coop.max_alive as usize;
+            let pool = self.coop_pool();
             let Some(c) = self.coop.as_ref() else {
                 return;
             };
@@ -1899,7 +2118,7 @@ impl Game {
         let Some(spec) = self.ai_spec(want.as_deref()) else {
             return false;
         };
-        let pool = self.cfg.coop.max_alive as usize;
+        let pool = self.coop_pool();
         let dims = spec
             .look
             .assets
@@ -2001,7 +2220,7 @@ impl Game {
                 let cap = c
                     .waves
                     .get(c.wave)
-                    .map_or(self.cfg.coop.max_alive, |w| w.max_alive)
+                    .map_or(self.coop_pool() as u32, |w| w.max_alive)
                     as usize;
                 loop {
                     let Some(c) = self.coop.as_ref() else {
@@ -2012,7 +2231,7 @@ impl Game {
                         break;
                     }
                     // a pool slot must be free (a dead AI keeps its slot for the corpse time)
-                    let pool = self.cfg.coop.max_alive as usize;
+                    let pool = self.coop_pool();
                     let free =
                         c.ais.len() < pool || c.ais.iter().any(|a| a.state == AiState::Hidden);
                     if !free {
@@ -2091,6 +2310,13 @@ impl Game {
         }
         self.log(format!("co-op: mission over (stage {stage})"));
         let win = if stage == STAGE_COMPLETE { 1 } else { 2 };
+        // DC-DEFAULT: DSV-720 (proposed) the recorder's mission end
+        let why = match stage {
+            STAGE_COMPLETE => "complete",
+            STAGE_TIMEOUT => "time",
+            _ => "failed",
+        };
+        self.record_round_end(win, why, now);
         self.end_round(now, win);
     }
 
@@ -2113,26 +2339,26 @@ impl Game {
         }
     }
 
-    /// The co-op block of the round result: `c1` team points, `c2` waves cleared, `c3` AIs killed, `c4` human
-    /// deaths, `c5` 0, `c6` mission seconds; for a completed mission the humans' names.
-    // SPEC: FIRETEAM_2009.md §2.6 (stages, field targets; labels UNPROVEN, V-FT-11)
-    // DC-DEFAULT: FT-13 (proposed) the six values; FT-S8 (proposed) names = the humans, panel 5000 ms
+    /// The co-op block of the round result as the 2009 panel shows it: `c1` total (team points), `c2` kills (AIs
+    /// killed), `c3` lives multiplier 0, `c4` time score 0, `c5` survival score 0, `c6` mission time in ms (the panel
+    /// shows mission score = `c1 - c5 - c4` = the team points); for a completed mission the humans' names.
+    // SPEC: FIRETEAM_2009.md §2.6 (stages, field targets); GAME_MESSAGES_2009_S2C.md §2.1.2
+    // DISASM: cshell+0x791e0 (the panel's rows: +0xe0 kills, +0xe8 multiplier, +0xec survival, +0xf0 / 1000 minutes
+    // and seconds, +0xf4 time score, +0xf8 total), cshell+0x4a734..0x4a8f6 (c1..c6 -> +0xf8, +0xe0, +0xe8, +0xf4, +0xec,
+    // +0xf0)
+    // DC-DEFAULT: DSV-670 (proposed; amends FT-13 / FT-S8: before, c2 waves cleared, c3 AIs killed, c4 deaths, c6
+    // seconds, panel 5000 ms) no survival or time score is scored, so those values and the multiplier are 0; the panel
+    // time is the difficulty row's `ShowCoopResultDelayTime` (FT-12), else the client's own 1000 ms; the round end
+    // holds 0x48 (which closes the panel) until [`COOP_PANEL_SPAN_MS`] after the panel opens (`Game::end_round_with`)
     pub(super) fn coop_result(&self, now: Millis) -> gs::CoopResult {
         let Some(c) = self.coop.as_ref() else {
             return gs::CoopResult::default();
         };
         let stage = c.stage.unwrap_or(STAGE_FAILED);
-        let secs = c.started.map_or(0, |s| since(now, s) / 1000);
+        let ms = c.started.map_or(0, |s| since(now, s));
         gs::CoopResult {
             stage,
-            values: [
-                c.total_points(),
-                c.waves_cleared,
-                c.ai_killed,
-                c.total_deaths(),
-                0,
-                secs,
-            ],
+            values: [c.total_points(), c.ai_killed, 0, 0, 0, ms],
             names: if stage == STAGE_COMPLETE {
                 self.players
                     .values()
@@ -2144,24 +2370,47 @@ impl Game {
             },
             title: Vec::new(),
             text: Vec::new(),
-            panel_ms: 5_000,
+            panel_ms: c
+                .plan
+                .difficulty
+                .result_delay_ms
+                .unwrap_or(DEFAULT_PANEL_MS),
         }
     }
 
-    /// The co-op block of a player's summary: own points, own AI kills, own points, own deaths.
-    // DC-DEFAULT: FT-13 (proposed)
-    pub(super) fn coop_summary(&self, pid: u8) -> [u32; 4] {
+    /// The co-op block of a player's summary at the mission's end `end`: `c1` its combo kills (the record's total
+    /// combo), `c2` its AI kills, `c3` its points (the total score), `c4` its longest life in ms, the life still in
+    /// play counted to `end`.
+    // SPEC: GAME_MESSAGES_2009_S2C.md §3.4 row 0x65 (`c1` +0x208, `c2` +0x204, `c3` +0x1f4, `c4` +0x1fc);
+    // FIRETEAM_2009.md §2.6 (the result screen's co-op row: +0x208 total combo, +0x1fc longest lifetime in ms, +0x1f4
+    // total score)
+    // DC-DEFAULT: DSV-686 (proposed; amends FT-13: `c1` was the points, `c4` the deaths, shown as a lifetime)
+    pub(super) fn coop_summary(&self, pid: u8, end: Millis) -> [u32; 4] {
         let k = self.player_key(pid);
         let Some(c) = self.coop.as_ref() else {
             return [0; 4];
         };
-        let pts = c.points.get(&k).copied().unwrap_or(0);
+        let get = |m: &BTreeMap<u32, u32>| m.get(&k).copied().unwrap_or(0);
         [
-            pts,
-            c.kills.get(&k).copied().unwrap_or(0),
-            pts,
-            c.deaths.get(&k).copied().unwrap_or(0),
+            get(&c.combos),
+            get(&c.kills),
+            get(&c.points),
+            c.longest_with(k, end),
         ]
+    }
+
+    /// The result row's longest life (finished lives only; the summary's `c4` adds the life in play) and kill score
+    /// of a player: 0x6b field 21 `m3`, `m4`.
+    // SPEC: GAME_MESSAGES_2009_S2C.md §3.2.1 row 21 (`m3` +0x1fc, `m4:u16` +0x200)
+    // DC-DEFAULT: DSV-686 (proposed) the kill score is the points of its AI kills (capped at 65535)
+    pub fn coop_record_values(&self, pid: u8) -> (u32, u16) {
+        let k = self.player_key(pid);
+        let Some(c) = self.coop.as_ref() else {
+            return (0, 0);
+        };
+        let kp = c.kill_points.get(&k).copied().unwrap_or(0);
+        let longest = c.longest_life.get(&k).copied().unwrap_or(0);
+        (longest, kp.min(u32::from(u16::MAX)) as u16)
     }
 
     // ------------------------------------------------------------------------------------------- AI steps
@@ -2192,12 +2441,19 @@ impl Game {
             self.coop_tick_waves(now);
         }
         let n = self.coop.as_ref().map_or(0, |c| c.ais.len());
+        let t0 = std::time::Instant::now();
         // DC-DEFAULT: FT-S11 (proposed) the navigation grid grows and the step's plans open before the AI move
         self.ai_nav_begin(now);
         for slot in 0..n {
             self.ai_step(slot, dt, now);
         }
         self.ai_nav_end();
+        if let Some(c) = self.coop.as_mut() {
+            let us = t0.elapsed().as_micros() as u64;
+            c.prof.steps += 1;
+            c.prof.step_us += us;
+            c.prof.step_max_us = c.prof.step_max_us.max(us);
+        }
         // DC-DEFAULT: DSV-599 / DSV-600 (proposed) the dead AIs' dropped items and clouds
         self.coop_tick_hazards(now);
         if matches!(self.phase, RoundPhase::Running { .. }) {
@@ -2205,14 +2461,23 @@ impl Game {
         }
     }
 
-    /// A clear segment of the trace world (no world: clear).
+    /// A clear segment of the sight world: the trace world and the plain models that stop a ray (DSV-761; no world:
+    /// clear). The AI sees and shoots only along it.
+    // DC-DEFAULT: DSV-761 (proposed)
     fn sight_clear(&self, a: [f32; 3], b: [f32; 3]) -> bool {
-        match self.trace.as_ref() {
+        let t0 = std::time::Instant::now();
+        let clear = match self.sight.as_ref().or(self.trace.as_ref()) {
             Some(w) => w
                 .ray(dc_sim::V3::from_array(a), dc_sim::V3::from_array(b))
                 .is_none(),
             None => true,
+        };
+        if let Some(p) = self.coop.as_ref().map(|c| &c.prof) {
+            p.rays.set(p.rays.get() + 1);
+            p.ray_ns
+                .set(p.ray_ns.get() + t0.elapsed().as_nanos() as u64);
         }
+        clear
     }
 
     /// A waypoint toward `target` among the world's AI nodes: of the 24 nodes nearest to the AI, the one with a
@@ -2826,6 +3091,12 @@ impl Game {
                 c.ai_killed += 1;
                 if let Some(k) = key {
                     *c.kills.entry(k).or_default() += 1;
+                    // DC-DEFAULT: DSV-686 (proposed) the kill score and the combo kills (a kill inside the chain)
+                    let kp = c.kill_points.entry(k).or_default();
+                    *kp = kp.saturating_add(gained);
+                    if combo.is_some_and(|n| n > 1) {
+                        *c.combos.entry(k).or_default() += 1;
+                    }
                 }
                 c.events.push(match by {
                     Some(pid) => format!("kill slot {slot} by client {pid}"),
@@ -3006,6 +3277,15 @@ impl Game {
         }
     }
 
+    /// Puts AI `slot` at `pos`, standing (tests).
+    #[doc(hidden)]
+    pub fn place_ai(&mut self, slot: usize, pos: [f32; 3]) {
+        if let Some(a) = self.coop.as_mut().and_then(|c| c.ais.get_mut(slot)) {
+            a.pos = pos;
+            a.vel = [0.0; 3];
+        }
+    }
+
     pub fn ai_chars(&self) -> &[AiChar] {
         self.coop.as_ref().map_or(&[], |c| c.ais.as_slice())
     }
@@ -3126,6 +3406,13 @@ mod tests {
             (false, 500, 64.0)
         );
         assert!(t.set("specials", "1").is_err());
+        // DSV-684: the start round, 1 when absent, at least 1
+        assert_eq!(t.start_round, 1);
+        t.set("coop.start_round", "11").unwrap();
+        assert_eq!(t.start_round, 11);
+        t.set("start_round", "0").unwrap();
+        assert_eq!(t.start_round, 1);
+        assert!(t.set("start_round", "x").is_err());
     }
 
     #[test]

@@ -152,6 +152,18 @@ impl Game {
         p.vel = t.vel();
         // DC-DEFAULT: DSV-483 (proposed) the end point of a move onto this player
         p.on_ground_report = t.on_ground();
+        // DSV-672: what the recorder reads of this update beyond the state above
+        p.rec_pose = super::record::Pose {
+            pitch: u
+                .wide
+                .map(|w| f32::from_bits(w[0]))
+                .filter(|x| x.is_finite())
+                .unwrap_or(p.rec_pose.pitch),
+            crouch: u
+                .control()
+                .is_some_and(|c| c & dc_sim::player::bits::CROUCH != 0),
+            ladder: t.surface() == super::fall::LADDER_SURFACE,
+        };
         if t.on_ground()
             && u.control()
                 .is_none_or(|c| c & dc_sim::player::bits::CROUCH == 0)

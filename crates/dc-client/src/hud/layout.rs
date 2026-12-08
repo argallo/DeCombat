@@ -270,6 +270,8 @@ pub struct TopLayout {
     pub mission: super::mission::MissionLayout,
     /// The Fire Team score and drop-item notes (mode class 5).
     pub coop: super::coopscore::CoopScoreLayout,
+    /// The Fire Team result panel after 0x46 (mode class 5, CLI-1965).
+    pub coop_result: super::coopresult::CoopResultLayout,
     /// The door use prompt and the activate-type table (CLI-1230).
     pub prompt: super::prompt::PromptLayout,
 }
@@ -441,6 +443,8 @@ pub struct HudLayout {
     /// client-scoreboard: the board's place, level icon and header columns ([`super::board`]; filled by
     /// `Hud::from_rom`).
     pub board_columns: super::board::BoardColumns,
+    /// CLI-1977: the Fire Team score board's own keys ([`super::coopboard`]; filled by `Hud::from_rom`).
+    pub coop_board: super::coopboard::CoopBoardLayout,
     /// CLI-1910: the clan mark table the board rows' clan marks are drawn from (filled by `Hud::from_rom`).
     pub clan_marks: crate::menu::clan::ClanMarks,
     /// The chat colours, the chat input element and the system banner ([`super::chat`]; filled by `Hud::from_rom`).
@@ -824,7 +828,10 @@ impl HudLayout {
             qrt: super::qrt::QrtLayout::load(&v),
             spy: super::spy::SpyLayout::load(&v),
             mission: super::mission::MissionLayout::load(&v),
-            coop: super::coopscore::CoopScoreLayout::load(&v),
+            coop_result: super::coopresult::CoopResultLayout::load(&v),
+            coop: super::coopscore::CoopScoreLayout::load(&v).with_count_form(
+                strings.and_then(|s| s.get(super::coopscore::RESPAWNS_LEFT_TEXT_ID)),
+            ),
             prompt: super::prompt::PromptLayout::load(&v),
         };
         let mk = v.pair(K::MkPos).map(|pos| MkLayout {
@@ -960,6 +967,7 @@ impl HudLayout {
             rank_icons: None,
             board_sound_file: None,
             board_columns: super::board::BoardColumns::default(),
+            coop_board: Default::default(),
             clan_marks: Default::default(),
             chat_look: super::chat::ChatLook::fallback(),
             ping_art: Default::default(),
@@ -1102,6 +1110,7 @@ impl HudLayout {
             board_sound_file: None,
             // DC-DEFAULT: CLI-382 (proposed) no ROM: no place numbers, level icons or extra header labels
             board_columns: super::board::BoardColumns::default(),
+            coop_board: Default::default(),
             clan_marks: Default::default(),
             chat_look: super::chat::ChatLook::fallback(),
             ping_art: Default::default(),

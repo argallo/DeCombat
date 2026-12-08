@@ -196,11 +196,12 @@ struct Node {
     pos: u32,
 }
 
-/// One world model: polygons plus the BSP over them.
+/// One world model: polygons plus the BSP over them. Never changed once built: a clone shares the polygons and the
+/// tree (two worlds over the same model, such as a server's shot trace and its surface probe, hold it once).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollModel {
-    set: PolySet,
-    nodes: Vec<Node>,
+    set: alloc::sync::Arc<PolySet>,
+    nodes: alloc::sync::Arc<[Node]>,
     root: u32,
     lo: V3,
     hi: V3,
@@ -212,7 +213,13 @@ pub type Child = Option<u32>;
 impl CollModel {
     /// From faces and nodes `(face, negative child, positive child)`.
     pub fn new(faces: &[ConvexPoly], nodes: &[(u32, Child, Child)], root: Child) -> CollModel {
-        let mut set = PolySet::default();
+        // sized once: a level model is most of a world, and the model is kept as built
+        let corners: usize = faces.iter().map(|f| f.verts.len()).sum();
+        let mut set = PolySet {
+            faces: Vec::with_capacity(faces.len()),
+            verts: Vec::with_capacity(corners),
+            edges: Vec::with_capacity(corners),
+        };
         for f in faces {
             set.push(f.normal, f.dist, &f.verts, f.flags);
         }
@@ -234,8 +241,8 @@ impl CollModel {
         let root = link(root);
         let (lo, hi) = set.bounds();
         CollModel {
-            set,
-            nodes,
+            set: alloc::sync::Arc::new(set),
+            nodes: nodes.into(),
             root,
             lo,
             hi,
@@ -1443,7 +1450,17 @@ impl Collider for CollisionWorld {
                 return true;
             }
         }
-        (0..self.blockers.faces.len() as u32).any(|i| face_overlap(&self.blockers, i, shape, at))
+        // SIM-27: the faces near the body (the grid), or every face (the plain scan): the same answer. Before, every
+        // blocker face was tested on each call: on a composed community map of several hundred MB with ~46,000 of
+        // them a bot's grid spent about a millisecond per probe here alone
+        let mut buf = [0u32; BLOCKER_CANDIDATES];
+        match self.blocker_grid.candidates(at, shape.bound, &mut buf) {
+            Some(n) => buf[..n]
+                .iter()
+                .any(|&i| face_overlap(&self.blockers, i, shape, at)),
+            None => (0..self.blockers.faces.len() as u32)
+                .any(|i| face_overlap(&self.blockers, i, shape, at)),
+        }
     }
 }
 
@@ -2326,6 +2343,19 @@ mod tests {
             hits += a.is_some() as u32;
         }
         assert!(hits > 200, "{hits}");
+        // the overlap test of a standing body takes the grid too: the plain scan's answer at every place
+        let mut inside = 0;
+        for k in 0..20_000 {
+            let at = V3::new(
+                rnd(-4_500.0, 4_500.0),
+                rnd(-100.0, 400.0),
+                rnd(-4_500.0, 4_500.0),
+            );
+            let (a, b) = (grid.overlaps(&shape, at), plain.overlaps(&shape, at));
+            assert_eq!(a, b, "overlap {k} at {at:?}");
+            inside += a as u32;
+        }
+        assert!(inside > 50, "{inside}");
     }
 
     /// SIM-27: a world whose blockers lie a million units apart gets larger cells, not more of them (at most

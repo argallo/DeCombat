@@ -626,9 +626,42 @@ pub fn mission_values_text(m: [u8; 3], mode_class: Option<u8>) -> String {
     }
 }
 
+/// The flag classes (capture the flag and its clan variant): their mission column is `captures/returns`.
+pub const FLAG_CLASSES: [u8; 2] = [7, 8];
+
+/// The board and result order of two rows, best first: in the flag classes the captures (`v68`) come before the
+/// kills; everywhere else the kills lead. Ties fall to the caller's further keys.
+// DC-DEFAULT: CLI-1969 (proposed) a capture-the-flag board ranks by captures, then kills (player report
+// 2026-11-17: the 2009 flag board put the most captures on top; the sort itself was not read)
+pub fn rank_order(
+    a: (i32, [u8; 3]),
+    b: (i32, [u8; 3]),
+    mode_class: Option<u8>,
+) -> std::cmp::Ordering {
+    let by_flags = mode_class.is_some_and(|c| FLAG_CLASSES.contains(&c));
+    let caps = if by_flags {
+        b.1[1].cmp(&a.1[1])
+    } else {
+        std::cmp::Ordering::Equal
+    };
+    caps.then(b.0.cmp(&a.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI-1969: the in-match board of a flag class puts the capturer above the fragger.
+    #[test]
+    fn ctf_board_ranks_captures_before_kills() {
+        use std::cmp::Ordering::{Greater, Less};
+        let fragger = (9, [0, 0, 3]);
+        let capturer = (2, [0, 1, 0]);
+        assert_eq!(rank_order(capturer, fragger, Some(7)), Less);
+        assert_eq!(rank_order(capturer, fragger, Some(8)), Less);
+        assert_eq!(rank_order(capturer, fragger, Some(1)), Greater);
+        assert_eq!(rank_order(capturer, fragger, None), Greater);
+    }
 
     /// FFA (class 6): one ranking list, 8 rows on the left with places 1..8, then the right column from place 9,
     /// whatever the team values; a team board splits by team.

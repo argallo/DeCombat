@@ -712,6 +712,16 @@ impl Visibility {
                 .is_some_and(|t| since(now, t) <= max_ms)
     }
 
+    /// DSV-672: the (viewer, enemy) pairs whose last real sight (a clear segment test or the always radius, as
+    /// [`Visibility::sees_for_ping`] counts it) is at most `max_ms` old: what this layer already computed, read by
+    /// the match recorder.
+    pub fn sight_pairs(&self, now: Millis, max_ms: u32) -> impl Iterator<Item = (u8, u8)> + '_ {
+        self.pairs
+            .iter()
+            .filter(move |(_, p)| p.last_sight.is_some_and(|t| since(now, t) <= max_ms))
+            .map(|(k, _)| *k)
+    }
+
     /// The last clear test of the pair (tests).
     pub fn last_clear(&self, viewer: u8, enemy: u8) -> Option<Millis> {
         self.pairs.get(&(viewer, enemy)).and_then(|p| p.last_clear)

@@ -27,7 +27,7 @@
 
 use super::banners::Voice;
 use super::items::DrawItem;
-use super::layout::Img;
+use super::layout::{Img, TextStyle};
 use super::state::HudState;
 use dc_ui_data::{HudKey as K, HudView};
 
@@ -139,6 +139,23 @@ pub struct CoopScoreLayout {
     pub label: Option<Img>,
     pub digits: Option<ScoreDigits>,
     pub pickup: PickupLayout,
+    /// The death panel's co-op parts (CLI-1964).
+    pub lives: LivesLayout,
+}
+
+/// CRes text id of the respawn count ("respawns remaining" with one integer).
+// DISASM: cshell+0xca715..0xca72b (FIRETEAM_2009.md §2.2: 0x5a0 pushed, the string loader cshell+0x1a0420, then
+// swprintf with the value)
+pub const RESPAWNS_LEFT_TEXT_ID: u32 = 0x5a0;
+
+/// The death panel's co-op parts: the "no more respawns" picture and the respawn count text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivesLayout {
+    /// The picture shown while dead with no life left (own value 0).
+    pub no_more: Option<Img>,
+    /// The count text: its point (the line centred on its x) and style, and the printf form of CRes 0x5a0.
+    pub count: Option<([i32; 2], TextStyle)>,
+    pub count_form: String,
 }
 
 impl Default for CoopScoreLayout {
@@ -171,9 +188,35 @@ impl CoopScoreLayout {
                 space: v.int(K::CoopScoreNumSpace).unwrap_or(0),
             })
         })();
+        // EVIDENCE: cshell+0xca9a0 (the picture: texture, place and the "Rect" pair as its size, cshell+0xcb50c..
+        // 0xcb597; the count text: font index, font size, colour and place, cshell+0xcb665..0xcb6c3)
+        let no_more = (|| {
+            Some(Img {
+                tex: text(K::CoopNoRespawnTex)?,
+                pos: v.pair(K::CoopNoRespawnPos)?,
+                size: v.pair(K::CoopNoRespawnRect)?,
+            })
+        })();
+        let count = v.pair(K::CoopRespawnsLeftPos).map(|at| {
+            (
+                at,
+                TextStyle {
+                    font: v.int(K::CoopRespawnsLeftFont).unwrap_or(-1),
+                    colour: v
+                        .rgba(K::CoopRespawnsLeftColour, None)
+                        .unwrap_or([255, 255, 255, 255]),
+                    size: v.int(K::CoopRespawnsLeftFontSize).filter(|n| *n > 0),
+                },
+            )
+        });
         CoopScoreLayout {
             label,
             digits,
+            lives: LivesLayout {
+                no_more,
+                count,
+                count_form: own.lives.count_form.clone(),
+            },
             pickup: PickupLayout {
                 pictures: [
                     text(K::CoopDropHealthTex),
@@ -195,6 +238,19 @@ impl CoopScoreLayout {
         CoopScoreLayout {
             label: None,
             digits: None,
+            // DC-DEFAULT: CLI-1964 (proposed) the no-ROM count line: our own text at our own place, centred
+            lives: LivesLayout {
+                no_more: None,
+                count: Some((
+                    [512, 640],
+                    TextStyle {
+                        font: -1,
+                        colour: [255, 255, 255, 255],
+                        size: None,
+                    },
+                )),
+                count_form: "Respawns left: %d".into(),
+            },
             pickup: PickupLayout {
                 pictures: [None, None, None],
                 size: [64, 64],
@@ -204,6 +260,57 @@ impl CoopScoreLayout {
                 fade_ms: 500,
             },
         }
+    }
+}
+
+impl CoopScoreLayout {
+    /// The layout with the user's CRes form of the respawn count (`None`: our own form stays).
+    pub fn with_count_form(mut self, form: Option<&str>) -> Self {
+        if let Some(f) = form.filter(|f| !f.is_empty()) {
+            self.lives.count_form = f.to_string();
+        }
+        self
+    }
+}
+
+/// Whether the respawn count line is drawn at all (the 2009 panel never made its text control; see [`lives_items`]).
+// DC-DEFAULT: CLI-1964 (proposed; the count line is our addition) on
+pub const SHOW_RESPAWN_COUNT: bool = true;
+
+/// The death panel's co-op parts while the own state is 2 in class 5: with the own lives value 0 the "no more
+/// respawns" picture; with a value `b` above 0 the count line, the CRes 0x5a0 form filled with `b - 1` (the respawns
+/// left after the coming one), centred on its point. Nothing before the first value.
+// DISASM: cshell+0xcbb00 (after the panel's own parts, and also when the panel itself is not drawn: own state 2
+// and class 5 draw the controls +0x8c, +0x90, +0x94, cshell+0xcbdd4..0xcbe1d)
+// EVIDENCE: cshell+0xcbea0 (class 5: a
+// stored count below 0 selects mode 1 of cshell+0xca780, the picture +0x8c shown, the others hidden; else +0x8c and
+// the bonus picture +0x90 hidden and the count text +0x94 shown), cshell+0xca6d0 (stored count := the argument, the
+// text := CRes 0x5a0 with it; flags 0x40014: centred on x, cshell+0x2ee7c0)
+// DISASM: cshell+0xc9830 (the panel's create makes +0x8c, +0x90, +0xa0 but no +0x94: in the 2009 build the count
+// text is never drawn, and cshell+0xca9a0 reads its font, size, colour and place without using them)
+// DC-DEFAULT: CLI-1964 (proposed) the count line is drawn from those keys ([`SHOW_RESPAWN_COUNT`]); the bonus
+// picture (+0x90, shown by cshell+0xca780 mode 2 after a sub 2 and hidden again by the next update) is not drawn
+pub fn lives_items(out: &mut Vec<DrawItem>, l: &LivesLayout, s: &HudState) {
+    if s.mode_class != Some(COOP_CLASS) || s.life_state != 2 {
+        return;
+    }
+    match s.coop_lives {
+        Some(0) => {
+            if let Some(i) = &l.no_more {
+                out.push(picture(&i.tex, i.pos, i.size, 255));
+            }
+        }
+        Some(b) if SHOW_RESPAWN_COUNT => {
+            if let Some((at, style)) = l.count {
+                out.push(DrawItem::Label {
+                    style,
+                    pos: [at[0] as f32, at[1] as f32],
+                    text: super::items::fill_form(&l.count_form, u32::from(b - 1)),
+                    anchor: [0.5, 0.0],
+                });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -289,7 +396,7 @@ pub fn score_digits(v: u32) -> [u32; SCORE_DIGITS] {
     out
 }
 
-fn picture(tex: &str, pos: [i32; 2], size: [i32; 2], alpha: u8) -> DrawItem {
+pub(super) fn picture(tex: &str, pos: [i32; 2], size: [i32; 2], alpha: u8) -> DrawItem {
     let [w, h] = [size[0] as f32, size[1] as f32];
     DrawItem::Image {
         tex: tex.to_string(),
@@ -576,6 +683,224 @@ mod tests {
             assert!(opaque(lp) > 10, "{w}x{h}: the score label");
             let pp = [p.pos[0], p.pos[1], p.size[0], p.size[1]];
             assert!(opaque(pp) > 10, "{w}x{h}: the health picture");
+        }
+    }
+
+    /// CLI-1964 with the user's ROM: the death panel's co-op keys resolve (picture, place, size; count font, colour,
+    /// place), the CRes 0x5a0 form has one integer, the picture loads, and a dead player with no life left sees it
+    /// opaque; with lives left the count line is drawn. Skipped without CA_ROM.
+    #[test]
+    fn rom_lives_keys_resolve_and_draw() {
+        use crate::hud::state::HudEvent;
+        let Ok(rom) = std::env::var("CA_ROM") else {
+            println!("skipped: CA_ROM unset");
+            return;
+        };
+        for (w, h) in [(1024u32, 768u32), (2560, 1440)] {
+            let mut hud =
+                crate::hud::Hud::from_rom(std::path::Path::new(&rom), w, h, None).expect("ROM HUD");
+            let l = hud.layout.top.coop.lives.clone();
+            let pic = l.no_more.clone().expect("no-more picture keys");
+            assert!(pic.size[0] > 0 && pic.size[1] > 0, "{pic:?}");
+            assert!(
+                hud.assets.texture(&pic.tex).is_some(),
+                "texture {}",
+                pic.tex
+            );
+            let (at, style) = l.count.expect("count keys");
+            assert!(at[0] > 0 && at[1] > 0, "{at:?}");
+            assert!(style.colour[3] == 255);
+            assert_eq!(l.count_form.matches("%d").count(), 1, "CRes 0x5a0 form");
+            let (sx, sy) = (w as f32 / 1024.0, h as f32 / 768.0);
+            let mut z = coop(0);
+            z.apply(&HudEvent::CoopLives { a: 0, b: 0 }, 0, 0.0);
+            z.apply(&HudEvent::Life(2), 1000, 0.0);
+            z.now_ms = 2000;
+            let img = hud.render(&z);
+            let (x0, y0) = (
+                (pic.pos[0] as f32 * sx) as u32,
+                (pic.pos[1] as f32 * sy) as u32,
+            );
+            let (x1, y1) = (
+                ((pic.pos[0] + pic.size[0]) as f32 * sx) as u32,
+                ((pic.pos[1] + pic.size[1]) as f32 * sy) as u32,
+            );
+            let opaque = (y0..y1.min(h))
+                .flat_map(|y| (x0..x1.min(w)).map(move |x| (x, y)))
+                .filter(|&(x, y)| img.pixel(x, y)[3] > 200)
+                .count();
+            assert!(opaque > 10, "{w}x{h}: the no-more picture");
+            let mut s = coop(0);
+            s.apply(&HudEvent::CoopLives { a: 3, b: 3 }, 0, 0.0);
+            s.apply(&HudEvent::Life(2), 1000, 0.0);
+            s.now_ms = 2000;
+            let items = hud.items(&s);
+            assert!(
+                items
+                    .iter()
+                    .any(|i| matches!(i, DrawItem::Label { text, .. }
+                    if *text == l.count_form.replacen("%d", "2", 1))),
+                "{w}x{h}: the count line"
+            );
+        }
+    }
+
+    /// CLI-1964: in class 5 the death arms the 7000 ms wait only while the own lives value (0xd7 sub 2 `b`, or the
+    /// own 0x6b `m1`) is above 0; a sub 2 with `a == b` to a dead player arms it again from its arrival; the count
+    /// line shows `b - 1`, the value 0 the "no more respawns" picture. Before: class 5 never armed the wait.
+    #[test]
+    fn coop_lives_arm_the_respawn_wait_and_pick_the_panel_part() {
+        use crate::hud::state::HudEvent;
+        let mut l = CoopScoreLayout::fallback().lives;
+        l.no_more = Some(Img {
+            tex: "t\\nomore.dtx".into(),
+            pos: [400, 500],
+            size: [224, 40],
+        });
+        let shown = |s: &HudState| {
+            let mut out = Vec::new();
+            lives_items(&mut out, &l, s);
+            out
+        };
+        let mut s = coop(0);
+        s.apply(&HudEvent::CoopLives { a: 3, b: 3 }, 100, 0.0);
+        assert_eq!(s.coop_lives, Some(3));
+        assert_eq!(s.respawn_wait_ms, None, "alive: only the value");
+        assert!(shown(&s).is_empty(), "alive: no panel part");
+        s.apply(&HudEvent::Life(2), 1000, 0.0);
+        s.now_ms = 1000;
+        assert_eq!(s.respawn_wait_ms, Some(7000));
+        assert_eq!(s.respawn_left(), Some((7000, 0.0)));
+        match shown(&s).as_slice() {
+            [DrawItem::Label { text, anchor, .. }] => {
+                assert_eq!(text, "Respawns left: 2");
+                assert_eq!(*anchor, [0.5, 0.0]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // back, then the last life: the server's [0][0] comes before the death states
+        s.apply(&HudEvent::Life(1), 8000, 0.0);
+        assert_eq!((s.respawn_wait_ms, s.respawn_armed_at), (None, None));
+        s.apply(&HudEvent::CoopLives { a: 0, b: 0 }, 8100, 0.0);
+        s.apply(&HudEvent::Life(2), 9000, 0.0);
+        s.now_ms = 9500;
+        assert_eq!(s.respawn_wait_ms, None, "no life: no wait, no request");
+        assert_eq!(s.respawn_left(), None);
+        assert_eq!(
+            images(&shown(&s)),
+            vec![("t\\nomore.dtx".into(), [400.0, 500.0, 224.0, 40.0], 255)]
+        );
+        // a life given back while dead: a != b only sets the value, a == b arms from now
+        s.apply(&HudEvent::CoopLives { a: 1, b: 2 }, 11_000, 0.0);
+        assert_eq!(s.respawn_wait_ms, None);
+        s.apply(&HudEvent::CoopLives { a: 1, b: 1 }, 12_000, 0.0);
+        s.now_ms = 13_000;
+        assert_eq!(s.respawn_from(), Some(12_000));
+        assert_eq!(s.respawn_left(), Some((6000, 1000.0 / 7000.0)));
+        assert!(crate::hud::death::respawn_gauge_ticks(&s) > 0);
+        // the own 0x6b m1 carries the value too
+        let mut s = coop(0);
+        s.apply(
+            &HudEvent::Roster(dc_botclient::shell::RosterRecord {
+                name: "me".into(),
+                pid: 0,
+                team: 1,
+                kind: 1,
+                mode_m1: 2,
+                complete: true,
+                ..Default::default()
+            }),
+            0,
+            0.0,
+        );
+        assert_eq!(s.coop_lives, Some(2));
+        s.apply(&HudEvent::Life(2), 500, 0.0);
+        assert_eq!(s.respawn_wait_ms, Some(7000));
+        // another class: unchanged (TDM arms, the co-op parts are not drawn)
+        let mut t = coop(0);
+        t.mode_class = Some(1);
+        t.apply(&HudEvent::Life(2), 500, 0.0);
+        assert_eq!(t.respawn_wait_ms, Some(7000));
+        t.coop_lives = Some(0);
+        assert!(shown(&t).is_empty());
+    }
+
+    /// CLI-1964: the headless frame (CPU compositor) of a dead Fire Team player at 1024 x 768 and 2560 x 1440: with
+    /// lives left the count line under the respawn gauge, with none the "no more respawns" picture.
+    #[test]
+    fn a_headless_frame_shows_the_respawn_count_or_the_no_more_picture() {
+        use crate::hud::state::HudEvent;
+        use crate::testkit::synth_font;
+        struct Pictures;
+        impl TextureSource for Pictures {
+            fn load(&mut self, path: &str) -> Option<Tex> {
+                if !path.contains("nomore") {
+                    return None;
+                }
+                let n = 64u32;
+                Some(Tex {
+                    width: n,
+                    height: n,
+                    rgba: (0..n * n).flat_map(|_| [200, 0, 200, 255]).collect(),
+                })
+            }
+        }
+        for (w, h) in [(1024u32, 768u32), (2560, 1440)] {
+            let mut hud = crate::hud::Hud::fallback(w, h, Some((synth_font(), 0)));
+            hud.assets.textures = Box::new(Pictures);
+            hud.layout.top.coop.lives.no_more = Some(Img {
+                tex: "t\\nomore.dtx".into(),
+                pos: [400, 500],
+                size: [224, 40],
+            });
+            // the synthetic font draws 'A' and 'B' only
+            hud.layout.top.coop.lives.count_form = "ABAB %d BABA".into();
+            let (sx, sy) = (w as f32 / 1024.0, h as f32 / 768.0);
+            let lit = |img: &crate::overlay::text::RgbaImage, r: [u32; 4]| {
+                let (x0, y0) = ((r[0] as f32 * sx) as u32, (r[1] as f32 * sy) as u32);
+                let (x1, y1) = (((r[2]) as f32 * sx) as u32, ((r[3]) as f32 * sy) as u32);
+                (y0..y1.min(h))
+                    .flat_map(|y| (x0..x1.min(w)).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        let p = img.pixel(x, y);
+                        p[0] > 150 && p[1] > 150 && p[2] > 150
+                    })
+                    .count()
+            };
+            let mut s = coop(0);
+            s.apply(&HudEvent::CoopLives { a: 2, b: 2 }, 0, 0.0);
+            s.apply(&HudEvent::Life(2), 1000, 0.0);
+            s.now_ms = 2000;
+            let img = hud.render(&s);
+            assert!(
+                lit(&img, [412, 636, 612, 668]) > 20,
+                "{w}x{h}: the count line"
+            );
+            assert_eq!(
+                img.pixel((512.0 * sx) as u32, (520.0 * sy) as u32)[..3],
+                [0, 0, 0]
+            );
+            // alive: no count line
+            let mut a = coop(0);
+            a.apply(&HudEvent::CoopLives { a: 2, b: 2 }, 0, 0.0);
+            a.now_ms = 2000;
+            assert_eq!(
+                lit(&hud.render(&a), [412, 636, 612, 668]),
+                0,
+                "{w}x{h}: alive"
+            );
+            // no life left: the picture, no count line
+            let mut z = coop(0);
+            z.apply(&HudEvent::CoopLives { a: 0, b: 0 }, 0, 0.0);
+            z.apply(&HudEvent::Life(2), 1000, 0.0);
+            z.now_ms = 2000;
+            let img = hud.render(&z);
+            assert_eq!(
+                img.pixel((512.0 * sx) as u32, (520.0 * sy) as u32),
+                [200, 0, 200, 255],
+                "{w}x{h}: the picture"
+            );
+            assert_eq!(lit(&img, [412, 636, 612, 668]), 0, "{w}x{h}: no count");
         }
     }
 

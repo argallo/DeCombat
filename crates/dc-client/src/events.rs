@@ -350,6 +350,7 @@ impl GameWatch {
                     round_secs,
                     win_team,
                     wins,
+                    ..
                 } => {
                     emit(
                         "round",

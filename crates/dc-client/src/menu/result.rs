@@ -173,6 +173,104 @@ pub mod row_keys {
     ];
 }
 
+/// Window 1 (co-op): the title picture and the one list.
+// EVIDENCE: cshell+0x132b80 (class 5: window 0 hidden, window 1 shown, the list is window 1 control 0xb, control 1
+// takes the picture named at the client shell's +0x16e61)
+pub const COOP_TITLE: i32 = 1;
+/// The co-op window's mark picture (the result's complete / failed / timed-out picture, CLI-1975).
+// EVIDENCE: cshell+0x1326b0 (class 5: the picked picture set on the window's control 0)
+pub const COOP_MARK: i32 = 0;
+
+/// CLI-1975: which of the three co-op marks the 2009 result screen picks for a result value: 2 the complete picture
+/// (0), 3 and 4 the failed picture (1), 5 and every other value the timed-out picture (2).
+// EVIDENCE: cshell+0x1326b0 (class 5: a switch over the screen's winner value +0x12bc: case 2, cases 3 / 4, case 5,
+// default)
+pub fn coop_mark_of(value: Option<u8>) -> usize {
+    match value {
+        Some(2) => 0,
+        Some(3 | 4) => 1,
+        _ => 2,
+    }
+}
+
+/// The class-5 entry sound of the result screen by the co-op result code (CLI-1975): 2 the win sound, 3 / 4 / 5 the
+/// lose sound, anything else none.
+// EVIDENCE: cshell+0x1326b0
+pub fn coop_entry_sound(value: Option<u8>) -> Option<i32> {
+    match value {
+        Some(2) => Some(super::frontfx::SOUND_RESULT_WIN),
+        Some(3..=5) => Some(super::frontfx::SOUND_RESULT_LOSE),
+        _ => None,
+    }
+}
+
+/// The code addresses of the three `push <picture name>` instructions of that switch (complete, failed, timed out):
+/// the names are read from the user's CShell.dll through them, never written here.
+// DISASM: cshell+0x13274e, cshell+0x1327b7, cshell+0x1327be (each `push imm32`, the address of the picture's path;
+// instruction addresses, the function is in C)
+const COOP_MARK_PUSH: [u32; 3] = [0x13274e, 0x1327b7, 0x1327be];
+
+/// The picture path of co-op mark `kind` (see [`coop_mark_of`]) from the user's CShell.dll; `None` when the binary is
+/// missing or the instruction there is not the expected `push` of a `.dtx` path.
+pub fn coop_mark_texture(rom: &std::path::Path, kind: usize) -> Option<String> {
+    let pe = dc_rom::PeFile::from_file(&rom.join("Game").join("CShell.dll")).ok()?;
+    let at = *COOP_MARK_PUSH.get(kind)?;
+    let ins = pe.rva(at, 5).ok()?;
+    if ins[0] != 0x68 {
+        return None;
+    }
+    let va = u32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]);
+    let s = pe.cstr(va).ok()?;
+    s.to_ascii_lowercase().ends_with(".dtx").then_some(s)
+}
+pub const COOP_LIST: i32 = 0xb;
+
+/// The co-op row's offsets inside a result row (keys of the result screen's layout section, read when the row is a
+/// co-op row): bar, place number (the plain key), level icon, name, kills, deaths, mission, level-up mark, total
+/// combo, kill score, longest lifetime, total score; and the own row's bar texture and size.
+// DISASM: cshell+0x1315c0 (row +0x170 set: the co-op keys, else the plain ones; the controls +0x138 / +0x13c /
+// +0x140 / +0x144 at the total combo / kill score / lifetime / total score offsets)
+// EVIDENCE: cshell+0x130220 (row +0x170 := mode class == 5; the own row's bar from the co-op texture and rectangle
+// keys)
+pub mod coop_row_keys {
+    use crate::menu::catalog::{key, KeyPin};
+    pub const BAR_AT: KeyPin = key("465227b8d7fe91e7", 11);
+    pub const INDEX: KeyPin = key("cd706a6f94bf5e6f", 11);
+    pub const LEVEL: KeyPin = key("0ab210ff304bf823", 13);
+    pub const LEVEL_UP: KeyPin = key("e4abc178c25a2c85", 15);
+    pub const BAR: KeyPin = key("168851db4eaf91d3", 8);
+    pub const BAR_SIZE: KeyPin = key("ec275b81892b8476", 9);
+    /// Name, kills, deaths, mission, total combo, kill score, longest lifetime, total score.
+    pub const COLUMNS: [KeyPin; 8] = [
+        key("416bffe0a07bd877", 12),
+        key("368a34317d1f7d2a", 12),
+        key("0fad25cfcdc8dd63", 13),
+        key("22cc7bc2ff97ccd1", 15),
+        key("03d7051716de64eb", 18),
+        key("a14695fd2bafdccf", 18),
+        key("0f235924f5a8919b", 22),
+        key("b7a88844fb21fadf", 18),
+    ];
+}
+
+/// The co-op row's column texts: name, kills, deaths, mission (`v64`), total combo, kill score, longest lifetime,
+/// total score.
+// EVIDENCE: cshell+0x130220 (`%d` of each number; the lifetime from milliseconds), cshell+0x137720 (the values' record
+// fields: kills +0x2c, deaths +0x30, mission +0x64, combo +0x208, kill score +0x200, lifetime +0x1fc, total +0x1f4)
+// DC-DEFAULT: CLI-1970 (proposed)
+pub fn coop_row_texts(r: &ResultRow) -> [String; 8] {
+    [
+        r.name.clone(),
+        r.kills.to_string(),
+        r.deaths.to_string(),
+        r.mission[0].to_string(),
+        r.coop.combo.to_string(),
+        r.coop.kill_score.to_string(),
+        r.coop.lifetime_text(),
+        r.coop.total.to_string(),
+    ]
+}
+
 /// A number with thousands separators; below 1 it is `0`.
 // EVIDENCE: cshell+0x136410 (`%d%s` for the leading group, `,%03d%s` for the others; a value below 1 prints `0`)
 pub fn grouped(v: i64) -> String {
@@ -493,6 +591,8 @@ pub struct ResultScreen {
     /// w1-result: the ROM's level names / bonus values, the level-up mark and its row offset.
     art: Option<ResultArt>,
     level_up_at: Option<[i32; 2]>,
+    /// Fire Team (class 5): the co-op row's offsets and bar (CLI-1970).
+    coop: Option<CoopRowLayout>,
     /// The summary values drawn as coloured runs (control id, markup text).
     runs: Vec<(i32, String)>,
     /// The interface sound to play (the level-up cue), for the menu's sound hook.
@@ -655,6 +755,34 @@ impl ResultScreen {
             }
         }
         let level_up_at = super::catalog::pair(cat.style(UiScreen::Screen7, &row_keys::LEVEL_UP));
+        // CLI-1970: the co-op window's title picture is the last 0x45 intro's mode caption (none: the title hidden;
+        // the page's own picture names one operation only), and its rows the co-op layout
+        let coop_layout = coop.then(|| CoopRowLayout::from_cat(cat));
+        if coop {
+            let title = result.operation.clone().filter(|t| !t.trim().is_empty());
+            let shown = title.is_some();
+            if let (Some(t), Some(p)) = (
+                title,
+                sheet.part_mut(WINDOW_COOP, COOP_TITLE, WidgetKind::Image),
+            ) {
+                if let Look::Panel { tex, .. } = &mut p.look {
+                    *tex = t;
+                }
+            }
+            sheet.show(WINDOW_COOP, COOP_TITLE, WidgetKind::Image, shown);
+            // CLI-1975: the mark by the result (before: the layout's own picture, the complete one, after every
+            // mission); the value is the last 0x46 co-op block's result code
+            // DC-DEFAULT: CLI-1975 (proposed) the 0x46 co-op result code as the screen's winner value in class 5
+            let kind = coop_mark_of(result.coop_stage);
+            if let (Some(t), Some(p)) = (
+                cat.rom.as_deref().and_then(|r| coop_mark_texture(r, kind)),
+                sheet.part_mut(WINDOW_COOP, COOP_MARK, WidgetKind::Image),
+            ) {
+                if let Look::Panel { tex, .. } = &mut p.look {
+                    *tex = t;
+                }
+            }
+        }
         // the 60 s count from the moment the 2009 screen filled its rows (the 0xb leave), when the session gave it
         // DISASM: cshell+0x1343b0 (stamp in the frame after the fill flag), cshell+0x137dd0 (fill at the focus)
         let opened = result.filled_at.unwrap_or_else(Instant::now);
@@ -668,6 +796,7 @@ impl ResultScreen {
             bar,
             art,
             level_up_at,
+            coop: coop_layout,
             runs,
             sound,
             opened,
@@ -889,6 +1018,119 @@ impl ResultScreen {
     }
 }
 
+/// The co-op row's section-7 values ([`coop_row_keys`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CoopRowLayout {
+    pub index_at: Option<[i32; 2]>,
+    pub level_at: Option<[i32; 2]>,
+    pub level_up_at: Option<[i32; 2]>,
+    /// The own row's bar: texture, offset, size.
+    pub bar: Option<(String, [i32; 2], [i32; 2])>,
+    pub columns: [Option<[i32; 2]>; 8],
+}
+
+impl CoopRowLayout {
+    pub fn from_cat(cat: &Catalog) -> CoopRowLayout {
+        let at = |k| super::catalog::pair(cat.style(UiScreen::Screen7, k));
+        let tex = cat
+            .style(UiScreen::Screen7, &coop_row_keys::BAR)
+            .map(|t| t.trim().trim_matches('"').trim().to_string())
+            .filter(|t| !t.is_empty());
+        let bar = match (tex, at(&coop_row_keys::BAR_AT)) {
+            (Some(t), Some(off)) => Some((
+                t,
+                off,
+                at(&coop_row_keys::BAR_SIZE).unwrap_or(ROW_BAR_SIZE),
+            )),
+            _ => None,
+        };
+        CoopRowLayout {
+            index_at: at(&coop_row_keys::INDEX),
+            level_at: at(&coop_row_keys::LEVEL),
+            level_up_at: at(&coop_row_keys::LEVEL_UP),
+            bar,
+            columns: coop_row_keys::COLUMNS.each_ref().map(at),
+        }
+    }
+}
+
+impl ResultScreen {
+    /// The co-op list's rows: the own row's bar, the place number, the level icon, the level-up mark and the eight
+    /// column texts at the co-op offsets (font 0xe, size 12; the name left, the rest centred; the own row orange).
+    // DISASM: cshell+0x1315c0 (each control at the row position plus its co-op offset)
+    // EVIDENCE: cshell+0x130220 (fonts, flags and colours as in the team rows)
+    // DC-DEFAULT: CLI-1970 (proposed) the clan name and the class icon of the co-op row are not drawn (as in the team
+    // rows); the row height and the list's spacing as in the team lists
+    fn draw_coop_rows(&self, list: &Part, l: &CoopRowLayout, rows: &[&ResultRow], out: &mut Vec<DrawItem>) {
+        let own = self.result.own_pid;
+        for (i, r) in rows.iter().enumerate() {
+            let Some(at) = list_row(list, ROW_HEIGHT, i, 0) else {
+                break;
+            };
+            let mine = Some(r.pid) == own;
+            let colour = if mine { OWN_ROW_COLOUR } else { ROW_COLOUR };
+            let image = |tex: &str, off: [i32; 2], size: [i32; 2]| DrawItem::Image {
+                tex: tex.to_string(),
+                src: [size[0] as f32, size[1] as f32],
+                dst: [
+                    (at[0] + off[0]) as f32,
+                    (at[1] + off[1]) as f32,
+                    size[0] as f32,
+                    size[1] as f32,
+                ],
+                tint: [255; 4],
+                turn: None,
+            };
+            if let (true, Some((tex, off, size))) = (mine, &l.bar) {
+                out.push(image(tex, *off, *size));
+            }
+            if let Some(off) = l.index_at {
+                out.push(place_text(
+                    &(i + 1).to_string(),
+                    [at[0] + off[0], at[1] + off[1]],
+                    [0, 0],
+                    ROW_NUMBER_ALIGN,
+                    ROW_FONT,
+                    ROW_TEXT_SIZE,
+                    colour,
+                ));
+            }
+            if let (Some(off), Some(t), Some(tex)) = (
+                l.level_up_at,
+                self.levels.as_ref(),
+                self.art.as_ref().and_then(|a| a.level_up_mark.as_ref()),
+            ) {
+                if r.levelled_up(t) {
+                    out.push(image(tex, off, LEVEL_UP_MARK_SIZE));
+                }
+            }
+            if let (Some(off), Some(t)) = (l.level_at, self.levels.as_ref()) {
+                if let Some(tex) = t.icon_of_exp(r.exp_before.saturating_add(r.exp_gain), &r.name) {
+                    out.push(image(tex, off, ROW_ICON_SIZE));
+                }
+            }
+            for (k, (off, text)) in l.columns.iter().zip(coop_row_texts(r)).enumerate() {
+                let Some(off) = off else {
+                    continue;
+                };
+                out.push(place_text(
+                    &text,
+                    [at[0] + off[0], at[1] + off[1]],
+                    [0, 0],
+                    if k == 0 {
+                        ROW_NAME_ALIGN
+                    } else {
+                        ROW_NUMBER_ALIGN
+                    },
+                    ROW_FONT,
+                    ROW_TEXT_SIZE,
+                    colour,
+                ));
+            }
+        }
+    }
+}
+
 /// The MY SCORE experience and GP texts of `result` with the stored account values.
 pub fn summary_texts(result: &MatchResult, exp: u32, gp: u32) -> (String, String) {
     let own = result.own_row();
@@ -912,13 +1154,22 @@ impl ResultScreen {
     // EVIDENCE: cshell+0x1326b0 (team boards: own team the winner -> 0xf, else 0x10; co-op: complete 0xf, fail /
     // timeout 0x10; each only when no sound is set yet), cshell+0x136e40 (level up: 0xd), cshell+0x1343b0 (played once
     // on the next update)
-    pub fn entry_sound(&self) -> i32 {
-        self.sound
-            .unwrap_or(if self.result.own_won() == Some(true) {
-                super::frontfx::SOUND_RESULT_WIN
-            } else {
-                super::frontfx::SOUND_RESULT_LOSE
-            })
+    pub fn entry_sound(&self) -> Option<i32> {
+        use super::frontfx::{SOUND_RESULT_LOSE, SOUND_RESULT_WIN};
+        if let Some(s) = self.sound {
+            return Some(s);
+        }
+        // CLI-1975: in class 5 the co-op result code decides: 2 the win sound, 3 / 4 / 5 the lose sound, any other
+        // value (or none) no sound (the switch's default branch sets none)
+        // EVIDENCE: cshell+0x1326b0
+        if self.result.mode_class == Some(5) {
+            return coop_entry_sound(self.result.coop_stage);
+        }
+        Some(if self.result.own_won() == Some(true) {
+            SOUND_RESULT_WIN
+        } else {
+            SOUND_RESULT_LOSE
+        })
     }
 }
 
@@ -928,7 +1179,9 @@ impl Screen for ResultScreen {
     }
 
     fn enter(&mut self, ctx: &mut Ctx) {
-        ctx.sound(self.entry_sound());
+        if let Some(s) = self.entry_sound() {
+            ctx.sound(s);
+        }
         // CLI-1880: the active bonus passes lose the match's use
         super::storage::Wares::cached(ctx.cat.rom.as_deref())
             .count_down_passes(&mut ctx.data.store);
@@ -1026,6 +1279,14 @@ impl ResultScreen {
                     let rows = self.result.rows_of(team);
                     self.draw_rows((list, id), cols, &rows, 0, out, notes.as_deref_mut());
                 }
+            }
+        }
+        // CLI-1970: the co-op list (window 1 control 0xb) holds team 1's rows in the co-op row form
+        // EVIDENCE: cshell+0x132b80 (the list), cshell+0x137720 (class 5 fills the team lists; team 1 into this one)
+        if let (Some(l), true) = (&self.coop, self.sheet_window_shown(WINDOW_COOP)) {
+            if let Some(list) = self.sheet.part(WINDOW_COOP, COOP_LIST, WidgetKind::List) {
+                let rows = self.result.rows_of(1);
+                self.draw_coop_rows(list, l, &rows, out);
             }
         }
         // without a ROM page: a plain list so the screen still says something
@@ -1246,6 +1507,121 @@ mod tests {
         let mut out = Vec::new();
         s.draw_extra(&mut cat, &data, 0.0, &mut out);
         assert_eq!(out.len(), 4, "one line per player");
+    }
+
+    #[test]
+    fn coop_mark_follows_the_result_code() {
+        // the entry sound: none for a value outside the switch
+        use super::super::frontfx::{SOUND_RESULT_LOSE, SOUND_RESULT_WIN};
+        assert_eq!(coop_entry_sound(Some(2)), Some(SOUND_RESULT_WIN));
+        for v in [3, 4, 5] {
+            assert_eq!(coop_entry_sound(Some(v)), Some(SOUND_RESULT_LOSE));
+        }
+        assert_eq!(coop_entry_sound(Some(1)), None);
+        assert_eq!(coop_entry_sound(None), None);
+        assert_eq!(coop_mark_of(Some(2)), 0);
+        assert_eq!(coop_mark_of(Some(3)), 1);
+        assert_eq!(coop_mark_of(Some(4)), 1);
+        assert_eq!(coop_mark_of(Some(5)), 2);
+        assert_eq!(coop_mark_of(Some(1)), 2);
+        assert_eq!(coop_mark_of(None), 2);
+        assert_eq!(coop_mark_texture(std::path::Path::new("no such folder"), 0), None);
+    }
+
+    fn coop_sample(operation: Option<&str>) -> MatchResult {
+        let mut r = MatchResult::sample();
+        r.mode_class = Some(5);
+        r.operation = operation.map(str::to_string);
+        for row in r.rows.iter_mut() {
+            row.team = 1;
+            row.coop = crate::hud::coopresult::CoopRowValues {
+                total: 700 + u32::from(row.pid),
+                lifetime_ms: 125_000,
+                kill_score: 40,
+                combo: 3,
+            };
+        }
+        r
+    }
+
+    /// CLI-1970: the co-op row texts and their order (total score first in the list).
+    #[test]
+    fn coop_rows_read_the_record_values() {
+        let r = coop_sample(None);
+        let rows = r.rows_of(1);
+        assert_eq!(rows[0].pid, 3, "the higher total first");
+        assert_eq!(
+            coop_row_texts(rows[0]),
+            ["Runner", "1", "1", "0", "3", "40", "00:02:05", "703"].map(String::from)
+        );
+        let mut z = rows[0].coop;
+        z.lifetime_ms = 0;
+        assert_eq!(z.lifetime_text(), "--:--:--");
+        z.lifetime_ms = 3_725_000;
+        assert_eq!(z.lifetime_text(), "01:02:05");
+    }
+
+    /// CLI-1970 with the user's ROM: class 5 shows window 1, its title takes the intro's caption (hidden without
+    /// one), and the co-op list draws every row's eight columns. Skipped without CA_ROM.
+    #[test]
+    fn rom_coop_result_shows_the_operation_and_the_rows() {
+        let Some(rom) = dc_rom::test_rom() else {
+            println!("skipped: CA_ROM unset");
+            return;
+        };
+        let mut cat = Catalog::from_rom(&rom, 1024, 768).expect("catalog");
+        let l = CoopRowLayout::from_cat(&cat);
+        println!("co-op row layout {l:?}");
+        assert!(l.columns.iter().all(Option::is_some), "{l:?}");
+        let data = MenuData {
+            result: Some(coop_sample(Some("op_title.dtx"))),
+            ..MenuData::default()
+        };
+        let s = ResultScreen::new(&cat, &data);
+        assert!(s.sheet_window_shown(WINDOW_COOP) && !s.sheet_window_shown(WINDOW_TEAMS));
+        assert_eq!(s.image_shown(WINDOW_COOP, COOP_TITLE), Some(true));
+        match &s.sheet.part(WINDOW_COOP, COOP_TITLE, WidgetKind::Image).unwrap().look {
+            Look::Panel { tex, .. } => assert_eq!(tex, "op_title.dtx"),
+            o => panic!("{o:?}"),
+        }
+        let mut out = Vec::new();
+        s.draw_extra(&mut cat, &data, 0.0, &mut out);
+        let texts: Vec<String> = out
+            .iter()
+            .filter_map(|i| match i {
+                DrawItem::Label { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for t in ["Runner", "Walker", "00:02:05", "703", "700", "40"] {
+            assert!(texts.iter().any(|x| x == t), "{t} in {texts:?}");
+        }
+        let plain = MenuData {
+            result: Some(coop_sample(None)),
+            ..MenuData::default()
+        };
+        let s = ResultScreen::new(&cat, &plain);
+        assert_eq!(s.image_shown(WINDOW_COOP, COOP_TITLE), Some(false));
+        // CLI-1975: the mark follows the result code: three different pictures read from the user's binary
+        let mut seen = Vec::new();
+        for stage in [Some(2), Some(3), Some(4), Some(5), None] {
+            let mut r = coop_sample(None);
+            r.coop_stage = stage;
+            let d = MenuData {
+                result: Some(r),
+                ..MenuData::default()
+            };
+            let s = ResultScreen::new(&cat, &d);
+            match &s.sheet.part(WINDOW_COOP, COOP_MARK, WidgetKind::Image).unwrap().look {
+                Look::Panel { tex, .. } => seen.push(tex.clone()),
+                o => panic!("{o:?}"),
+            }
+        }
+        println!("co-op marks {seen:?}");
+        assert!(seen.iter().all(|t| t.to_ascii_lowercase().ends_with(".dtx")));
+        assert_eq!(seen[1], seen[2], "3 and 4: the failed picture");
+        assert_eq!(seen[3], seen[4], "5 and no value: the timed-out picture");
+        assert!(seen[0] != seen[1] && seen[1] != seen[3] && seen[0] != seen[3]);
     }
 
     #[test]

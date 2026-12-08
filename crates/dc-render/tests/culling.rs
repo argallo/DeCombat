@@ -7,6 +7,10 @@
 //! - ROM-gated (`CA_ROM`): every map of the user's ROM from its first spawn at nine view directions (sky and
 //!   translucent world models on, the viewer's defaults): on == off byte for byte; prints drawn / culled counts.
 //!   Nothing of the ROM is asserted by value; no image is written unless `DC_RENDER_OUT` is set.
+//! - The material layout (REN-63): in a two-sided scene interleaved materials of one bucket are recorded as one draw
+//!   per material with the layout on, one per batch with it off, and the frames are equal; a one-sided scene keeps one
+//!   draw per batch (synthetic). Every ROM map at the same nine views with the layout switch on and off: the same
+//!   world triangles and draws, the frames byte for byte equal (a ROM world is one-sided: its order is the file's).
 
 use dc_render::*;
 use glam::Vec3;
@@ -199,4 +203,159 @@ fn culling_keeps_every_rom_map_frame() {
     }
     viewer.renderer.set_world_culling(true);
     println!("{frames} frames equal; world draws {drawn}, culled batches {culled}");
+}
+
+#[test]
+fn material_layout_merges_interleaved_batches_and_keeps_the_frame() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let mut mesh = SceneMesh {
+        textures: vec![b"a".to_vec(), b"b".to_vec()],
+        ..SceneMesh::default()
+    };
+    // six quads side by side in one bucket, materials a b a b a b (block order): six draws without the layout
+    for k in 0..6 {
+        let x = -75.0 + 30.0 * k as f32;
+        quad(&mut mesh, [x, 0.0, 120.0], 12.0, [200, 120, 80, 255], k % 2);
+    }
+    let image = |n: &[u8]| {
+        Some(TextureImage::rgba(
+            2,
+            2,
+            if n == b"a" {
+                [255u8, 255, 255, 255]
+            } else {
+                [120, 200, 255, 255]
+            }
+            .repeat(4),
+        ))
+    };
+    let fx = 90f32.to_radians();
+    let cam = Camera::looking(Vec3::ZERO, 0.0, 0.0, fx, fov_y_for(fx, W, H));
+    let opts = FrameOptions::opaque_only();
+    let mut r = WorldRenderer::new(&ctx, OFFSCREEN_FORMAT, RenderSettings::default());
+    assert!(r.world_merge(), "the layout is on by default");
+    // one-sided (every ROM world): the file's order, a draw per batch
+    let one_sided = r.upload(&ctx, &mesh, &mut |n| image(n));
+    let (plain, rplain) = r
+        .render_frame_offscreen(&ctx, &one_sided, &cam, &opts, &[], W, H)
+        .expect("frame");
+    assert_eq!(rplain.world_draws, 6, "a one-sided scene keeps its order");
+    // two-sided (a map with ROM pieces): grouped by material; compared with the layout switched off, both two-sided
+    mesh.two_sided = true;
+    let on_scene = r.upload(&ctx, &mesh, &mut |n| image(n));
+    let (on, ron) = r
+        .render_frame_offscreen(&ctx, &on_scene, &cam, &opts, &[], W, H)
+        .expect("frame");
+    r.set_world_merge(false);
+    let off_scene = r.upload(&ctx, &mesh, &mut |n| image(n));
+    let (off, roff) = r
+        .render_frame_offscreen(&ctx, &off_scene, &cam, &opts, &[], W, H)
+        .expect("frame");
+    println!(
+        "layout on: draws {} binds {}; off: draws {} binds {}",
+        ron.world_draws, ron.bind_sets, roff.world_draws, roff.bind_sets
+    );
+    assert_eq!(roff.world_draws, 6);
+    assert_eq!(ron.world_draws, 2, "one draw per material");
+    assert_eq!(ron.world_tris, roff.world_tris);
+    assert!(on.rgba == off.rgba, "the material layout changed the frame");
+    // the quads face the camera, so their back faces add nothing: the one-sided frame is the same picture
+    assert!(
+        plain.rgba == on.rgba,
+        "two-sided frame of front-facing quads"
+    );
+    // culling still works per batch under the layout: look away from the middle quads
+    let cam = Camera::looking(
+        Vec3::new(-75.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        20f32.to_radians(),
+        0.2,
+    );
+    let (_, rc) = r
+        .render_frame_offscreen(&ctx, &on_scene, &cam, &opts, &[], W, H)
+        .expect("frame");
+    assert!(rc.world_culled > 0, "batches are still culled one by one");
+}
+
+#[test]
+fn material_layout_keeps_every_rom_map_frame() {
+    let rom = dc_rom::rom_or_skip!();
+    let mut viewer = match RomViewer::open(
+        dc_rez::RezVfs::new(&rom).into_vfs(),
+        AdapterChoice::Auto,
+        RenderSettings::default(),
+    ) {
+        Ok(v) => v,
+        Err(ViewError::Gpu(e)) => {
+            println!("skipped: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let maps = viewer.map_names();
+    assert!(!maps.is_empty());
+    let (mut frames, mut on_draws, mut off_draws) = (0u64, 0u64, 0u64);
+    for map in &maps {
+        let mut req = ViewRequest::new(map);
+        req.width = W;
+        req.height = H;
+        viewer.renderer.set_world_merge(false);
+        let mut p_off = viewer
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("{map}: {e}"));
+        viewer.renderer.set_world_merge(true);
+        let mut p_on = viewer
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("{map}: {e}"));
+        let base = p_on.camera;
+        let (mut md_on, mut md_off) = (0u64, 0u64);
+        for k in 0..9 {
+            let (yaw, pitch) = if k < 8 {
+                (k as f32 * 45f32.to_radians(), 0.0)
+            } else {
+                (0.0, 60f32.to_radians())
+            };
+            let cam = Camera {
+                rot: glam::Quat::from_rotation_y(yaw)
+                    * base.rot
+                    * glam::Quat::from_rotation_x(pitch),
+                ..base
+            };
+            p_on.camera = cam;
+            p_off.camera = cam;
+            let (on, ron) = viewer.render_prepared(&p_on, W, H).expect("frame");
+            let (off, roff) = viewer.render_prepared(&p_off, W, H).expect("frame");
+            assert_eq!(ron.world_tris, roff.world_tris, "{map} view {k}: triangles");
+            assert_eq!(
+                ron.world_culled, roff.world_culled,
+                "{map} view {k}: culled"
+            );
+            assert_eq!(ron.world_draws, roff.world_draws, "{map} view {k}: draws");
+            if on.rgba != off.rgba {
+                if let Ok(dir) = std::env::var("DC_RENDER_OUT") {
+                    let d = std::path::Path::new(&dir);
+                    let _ = on.save_png(&d.join(format!("layout_{map}_{k}_on.png")));
+                    let _ = off.save_png(&d.join(format!("layout_{map}_{k}_off.png")));
+                }
+                let n = on
+                    .rgba
+                    .chunks(4)
+                    .zip(off.rgba.chunks(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                panic!("{map} view {k}: the material layout changed {n} pixels");
+            }
+            md_on += ron.world_draws;
+            md_off += roff.world_draws;
+            frames += 1;
+        }
+        println!("{map}: 9 views equal; world draws {md_off} -> {md_on}");
+        on_draws += md_on;
+        off_draws += md_off;
+    }
+    viewer.renderer.set_world_merge(true);
+    println!("{frames} frames equal; world draws {off_draws} -> {on_draws}");
 }

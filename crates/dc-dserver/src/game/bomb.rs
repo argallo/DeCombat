@@ -12,6 +12,7 @@
 
 use super::combat::DamageSource;
 use super::projectile::blast_factor;
+use super::record::{act, Act};
 use super::{Game, GameOut, Life, RoundPhase};
 use crate::gs;
 use crate::world::{WorldInfo, ZoneKind};
@@ -65,6 +66,25 @@ pub const BOMB_SLOT: u8 = 9;
 /// The key of the spawn-point mode filter of the Search and Destroy sets (lower case).
 // OBSERVED: ROM world spawn points (see `Game::bomb_spawn_set`)
 pub const SND_SPAWN_FILTER: crate::chars::NameKey = ([64, 40, 185, 148, 151, 1, 17, 130], 6);
+/// The key of the spawn-point mode filter of the capture-the-flag sets (lower case, trimmed).
+// OBSERVED: ROM world spawn points: the flag worlds name their two team sets with one text whose capitals are not the
+// room's mode key, so the DSV-59 initials rule found no point and every team point of every mode was drawn
+// DC-DEFAULT: DSV-659 (proposed) classes 7 / 8 spawn on that set
+pub const CTF_SPAWN_FILTER: crate::chars::NameKey = ([163, 219, 196, 59, 220, 254, 49, 212], 14);
+/// The key of the spawn-point mode filter of the Spy Hunt sets (lower case, trimmed).
+// OBSERVED: ROM world spawn points: the Spy Hunt worlds name a team-less set with a text whose capitals are not the
+// room's mode key (audit `world_objects_rom::rom_every_mode_spawns_on_its_own_set`)
+// DC-DEFAULT: DSV-662 (proposed) class 9 spawns on that set
+pub const SPY_SPAWN_FILTER: crate::chars::NameKey = ([53, 214, 184, 237, 125, 111, 33, 54], 12);
+/// The key of the spawn-point mode filter of the Quarantine sets (lower case, trimmed).
+// OBSERVED: ROM world spawn points: the Quarantine worlds name a 20-point set (team 1, or no team) with a text whose
+// capitals are not the room's mode key (audit `world_objects_rom::rom_every_mode_spawns_on_its_own_set`)
+// DC-DEFAULT: DSV-663 (proposed) class 11 spawns on that set
+pub const INFECT_SPAWN_FILTER: crate::chars::NameKey = ([194, 214, 103, 85, 230, 208, 180, 47], 10);
+/// The mode key whose spawn set the clan team deathmatch room (class 4) uses: the plain team deathmatch set (the clan
+/// row's own key names no set).
+// DC-DEFAULT: DSV-661 (proposed)
+pub const CLAN_TDM_SET_KEY: &str = "TDM";
 /// The GMS keys that name the attackers' mode item: the offence team's name, then `<team>Weapon` of that team.
 // OBSERVED: ROM table key GMS (S&D rows, e.g. SnowValley_M) [Object0] OffenceTeam, <team>Weapon (the weapon row
 // name of the attackers' item, a Mission-class row with the time-bomb hand model and effects)
@@ -305,6 +325,18 @@ fn is_snd_filter(filter: Option<&[u8]>) -> bool {
     })
 }
 
+/// Whether a spawn point's mode filter is the capture-the-flag set (its pinned key, lower case, trimmed).
+fn is_ctf_filter(filter: Option<&[u8]>) -> bool {
+    filter_key_is(filter, CTF_SPAWN_FILTER)
+}
+
+/// Whether a spawn point's mode filter has the pinned key `key` (lower case, trimmed).
+fn filter_key_is(filter: Option<&[u8]>, key: crate::chars::NameKey) -> bool {
+    filter.is_some_and(|f| {
+        crate::chars::name_key(f.trim_ascii().to_ascii_lowercase().as_slice()) == key
+    })
+}
+
 /// Whether a mode filter's capital letters equal `key` (the DSV-50 initials rule for a fixed key).
 fn filter_initials_are(filter: Option<&[u8]>, key: &str) -> bool {
     filter.is_some_and(|f| {
@@ -363,6 +395,7 @@ impl Game {
     // DC-DEFAULT: MAP-21
     pub fn spawn_set(&self) -> Vec<bool> {
         let elim = self.is_elimination_pro();
+        let class = self.rules.mode_class;
         let has_snd = elim && self.spawn_modes.iter().any(|m| is_snd_filter(m.as_deref()));
         let room = self.dc_mode_name();
         let dc_of = |i: usize| self.spawn_dc.get(i).copied().unwrap_or(false);
@@ -390,6 +423,13 @@ impl Game {
                     None => {
                         self.mode_matches(m)
                             || self.bomb_spawn_set(m)
+                            // DSV-659: the flag worlds' own set (its text has other capitals)
+                            || (self.is_flag() && is_ctf_filter(m))
+                            // DSV-661..663: the clan TDM, Spy Hunt and Quarantine sets (other capitals too)
+                            || (class == super::modes::MODE_CLASS_TDM_CLAN
+                                && filter_initials_are(m, CLAN_TDM_SET_KEY))
+                            || (class == gs::MODE_CLASS_9 && filter_key_is(m, SPY_SPAWN_FILTER))
+                            || (class == gs::MODE_CLASS_11 && filter_key_is(m, INFECT_SPAWN_FILTER))
                             || (elim && has_snd && is_snd_filter(m))
                             || (elim && !has_snd && filter_initials_are(m, ELIM_FALLBACK_SET_KEY))
                     }
@@ -695,6 +735,21 @@ impl Game {
         }
         self.bomb.hold = None;
         self.release_hold_freeze(h.pid);
+        // DSV-672, DSV-720: the recorder's plant or defuse, with the player's team and place
+        let (team, place) = self
+            .players
+            .get(&h.pid)
+            .map_or((0, h.at), |p| (p.team, p.pos));
+        self.record_act(
+            Act {
+                word: if h.defuse { act::DEFUSE } else { act::PLANT },
+                by: Some(h.pid),
+                team,
+                at: Some(place),
+                ..Act::default()
+            },
+            now,
+        );
         if h.defuse {
             self.bomb.ended = Some(BombEnd::Defused);
             self.bomb.planted = None;
@@ -703,6 +758,7 @@ impl Game {
                 h.pid
             ));
             self.broadcast(&gs::defused_notice());
+            self.record_round_end(DEFENDERS, "defused", now);
             self.end_round(now, DEFENDERS);
         } else {
             let pos = self.players.get(&h.pid).map_or(h.at, |p| p.pos);
@@ -875,6 +931,17 @@ impl Game {
     fn bomb_explode(&mut self, pl: Planted, now: Millis) {
         self.bomb.planted = None;
         self.bomb.ended = Some(BombEnd::Exploded);
+        // DC-DEFAULT: DSV-720 (proposed) the recorder's blast: the planter, the bomb's place
+        self.record_act(
+            Act {
+                word: act::EXPLODED,
+                by: Some(pl.by),
+                team: ATTACKERS,
+                at: Some(pl.floor),
+                ..Act::default()
+            },
+            now,
+        );
         self.bomb.exploding = true;
         self.broadcast(&gs::exploded_notice());
         // DC-DEFAULT: DSV-221 (proposed) the blast effect at the bomb, on every client
@@ -923,6 +990,7 @@ impl Game {
             site_letter(pl.site)
         ));
         if matches!(self.phase, RoundPhase::Running { .. }) {
+            self.record_round_end(ATTACKERS, act::EXPLODED, now);
             self.end_round(now, ATTACKERS);
         }
     }

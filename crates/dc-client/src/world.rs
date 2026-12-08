@@ -961,6 +961,18 @@ pub struct MoverNote {
     pub hold: Option<HoldNote>,
     /// DSV-483: a Possession move: the end point and its length in ms (our shell 0xf2, no 0xa0 block).
     pub glide: Option<([f32; 3], u16)>,
+    /// CLI-1990: an infected own character was hit by a round whose row has a hit stop: the knockback window
+    /// (strength, length in seconds) along the hit's direction.
+    pub knock: Option<KnockNote>,
+}
+
+/// The knockback window a 0x74 starts on an infected own character (CLI-1990).
+// EVIDENCE: cshell+0x1fd670 (mover+0x308 start, +0x30c length, +0x314 set, +0x318 strength)
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct KnockNote {
+    pub dir: [f32; 3],
+    pub strength: i32,
+    pub secs: f32,
 }
 
 /// The own plant / defuse hold as the mover sees it (CLI-1250).
@@ -1342,7 +1354,11 @@ impl RomWorld {
         RomWorld {
             rom: rom.to_path_buf(),
             map: map.to_string(),
-            scene: SceneOptions::default(),
+            // CLI-1995: hidden world models are built (off) for the server to show
+            scene: SceneOptions {
+                hidden_models: true,
+                ..SceneOptions::default()
+            },
             filter: WorldFilter::default(),
             stand: None,
         }
@@ -1459,7 +1475,10 @@ impl WorldSource for SynthSource {
             crouch_dims: None,
             extra_spawns: &self.spawns,
             filter: &filter,
-            scene_opts: SceneOptions::default(),
+            scene_opts: SceneOptions {
+                hidden_models: true,
+                ..SceneOptions::default()
+            },
             top_map: false,
         };
         build(spec, gpu, &mut traits, &mut images)
@@ -1508,7 +1527,11 @@ impl ModWorld {
             assets,
             any_id: false,
             fallback_colours: false,
-            scene: SceneOptions::default(),
+            // CLI-1995: hidden world models are built (off) for the server to show
+            scene: SceneOptions {
+                hidden_models: true,
+                ..SceneOptions::default()
+            },
             filter: WorldFilter::default(),
             stand: None,
         }

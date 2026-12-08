@@ -33,6 +33,8 @@ fn info(pid: u8, uid: u32) -> PlayerInfo {
         kind: gs::INFO_UPDATE,
         mode_m1: 0,
         mode_m2: 0,
+        mode_m3: 0,
+        mode_m4: 0,
         mission: [0; 3],
         mark: PlayerMark::default(),
     }

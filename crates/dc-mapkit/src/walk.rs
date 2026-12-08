@@ -220,22 +220,7 @@ pub fn kill_volumes(w: &dc_world::World<'_>) -> Vec<KillVolume> {
         let Some(m) = w.brush_of(o) else {
             continue;
         };
-        let faces = m
-            .polygons
-            .iter()
-            .filter_map(|p| {
-                let pl = m.planes.get(p.plane as usize)?;
-                Some(KillFace {
-                    normal: V3::from_array(pl.normal),
-                    dist: pl.dist,
-                    corners: m
-                        .polygon_points(p)
-                        .iter()
-                        .filter_map(|&i| m.points.get(i as usize).map(|&q| V3::from_array(q)))
-                        .collect(),
-                })
-            })
-            .collect();
+        let faces = model_faces(m);
         let pending_s = o
             .prop_named(&dc_world::names::PROP_PENDING_SEC)
             .and_then(|p| match p.value {
@@ -254,11 +239,83 @@ pub fn kill_volumes(w: &dc_world::World<'_>) -> Vec<KillVolume> {
     out
 }
 
+/// One hazard volume that hurts: its closed model (tested as a kill volume's), the damage it does per second to a
+/// player inside and the kind of that damage. Not a kill plane: a player inside loses health over time (the game
+/// server's hazard rule, dc-dserver killvol.rs `hazard_shapes`), so the walk counts it apart from the kill volumes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HazardVolume {
+    pub volume: KillVolume,
+    /// The volume's damage property, read as damage per second.
+    pub damage_per_s: f32,
+    /// `poison` when the damage-kind text names it, `other` for any other text, `none` without one.
+    pub kind: &'static str,
+}
+
+/// The hazard volumes of a parsed world that hurt: every hazard-volume object whose brush model is there and whose
+/// damage property is finite and above 0 (the ones the game server acts on when its mode rule leaves them on).
+pub fn hazard_volumes(w: &dc_world::World<'_>) -> Vec<HazardVolume> {
+    let mut out = Vec::new();
+    for o in w.objects_with_role(dc_world::ObjectRole::HazardVolume) {
+        let Some(m) = w.brush_of(o) else {
+            continue;
+        };
+        let damage_per_s = match o.prop_named(&dc_world::names::PROP_DAMAGE).map(|p| p.value) {
+            Some(dc_world::FieldValue::Real(r)) if r.is_finite() && r > 0.0 => r,
+            _ => continue,
+        };
+        let kind = match o
+            .prop_named(&dc_world::names::PROP_DAMAGE_KIND)
+            .map(|p| p.value)
+        {
+            Some(dc_world::FieldValue::Text(t))
+                if dc_world::names::DAMAGE_KIND_POISON.matches(t) =>
+            {
+                "poison"
+            }
+            Some(dc_world::FieldValue::Text(_)) => "other",
+            _ => "none",
+        };
+        out.push(HazardVolume {
+            volume: KillVolume {
+                name: String::from_utf8_lossy(o.name().unwrap_or_default()).into_owned(),
+                lo: V3::from_array(m.box_min),
+                hi: V3::from_array(m.box_max),
+                pending_s: 0.0,
+                faces: model_faces(m),
+            },
+            damage_per_s,
+            kind,
+        });
+    }
+    out
+}
+
+/// The faces of a brush model, as the closed-model point test reads them.
+fn model_faces(m: &dc_world::BspModel<'_>) -> Vec<KillFace> {
+    m.polygons
+        .iter()
+        .filter_map(|p| {
+            let pl = m.planes.get(p.plane as usize)?;
+            Some(KillFace {
+                normal: V3::from_array(pl.normal),
+                dist: pl.dist,
+                corners: m
+                    .polygon_points(p)
+                    .iter()
+                    .filter_map(|&i| m.points.get(i as usize).map(|&q| V3::from_array(q)))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 /// What the walk and the survey run against.
 pub struct WalkWorld {
     pub collision: CollisionWorld,
     pub ladders: ContainerVolumes,
     pub kills: Vec<KillVolume>,
+    /// The hazard volumes that hurt ([`hazard_volumes`]).
+    pub hazards: Vec<HazardVolume>,
     /// What each collision model is, for the reports (`level`, `door <name>`, the object's name).
     models: Vec<String>,
     pub extent_min: V3,
@@ -339,6 +396,7 @@ impl WalkWorld {
             collision,
             ladders: ladder_volumes(w),
             kills,
+            hazards: hazard_volumes(w),
             models,
             extent_min,
             extent_max,
@@ -352,6 +410,11 @@ impl WalkWorld {
     /// The first kill volume holding `p`.
     pub fn kill_at(&self, p: V3) -> Option<usize> {
         self.kills.iter().position(|k| k.contains(p))
+    }
+
+    /// The first hurting hazard volume holding `p`.
+    pub fn hazard_at(&self, p: V3) -> Option<usize> {
+        self.hazards.iter().position(|h| h.volume.contains(p))
     }
 
     /// The first kill volume a point moving from `a` to `b` enters (sampled every [`KILL_SAMPLE`] units).

@@ -362,6 +362,8 @@ pub struct OverrideRow {
     pub face: Option<u32>,
     /// `MaxHitPoints` (`None`: missing or not above 0).
     pub max_hit_points: Option<u32>,
+    /// `MaxArmor` (`None`: missing or below 0), DSV-744.
+    pub max_armor: Option<u32>,
 }
 
 /// One `[Face<n>]` row.
@@ -505,6 +507,9 @@ impl CharTables {
                         face,
                         max_hit_points: num_f32(sec.get(KEY_MAX_HIT_POINTS))
                             .filter(|v| *v >= 1.0)
+                            .map(|v| v as u32),
+                        max_armor: num_f32(sec.get(KEY_MAX_ARMOR))
+                            .filter(|v| *v >= 0.0)
                             .map(|v| v as u32),
                     },
                 );

@@ -318,6 +318,27 @@ fn dc_world_model_blend_classifies_the_model() {
     assert_eq!(vis, ModelVisibility::Hidden);
     assert_eq!(mesh.stats.hidden_models_skipped, 1);
     assert_eq!(mesh.stats.world_models, 0);
+    // CLI-1995: with hidden models on, the invisible model is built and starts switched off
+    let data = world_with(vec![SynthObject::dc(
+        "dc.world_model",
+        "crate_1",
+        [0.0, 0.0, 150.0],
+        [0.0; 3],
+        &[("visible", SynthValue::Bool(false))],
+    )]);
+    let world = World::parse(&data).unwrap();
+    let opts = SceneOptions {
+        hidden_models: true,
+        ..SceneOptions::default()
+    };
+    let built = SceneMesh::build(&world, opts, &mut |_| TextureTraits {
+        present: true,
+        mode: 0,
+        hi: false,
+    });
+    assert_eq!(built.stats.world_models, 1);
+    assert_eq!(built.models.len(), 1);
+    assert_eq!(built.start_off, vec![0]);
     // the value is matched without ASCII case too
     let (vis, _) = model(&[("bLEND", text("tRANSLUCENT"))]);
     assert!(matches!(

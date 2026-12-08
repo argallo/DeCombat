@@ -463,6 +463,19 @@ pub fn validate(dir: &Path, p: &Project, h: &Heights) -> Diagnostics {
                 );
             }
         }
+        // DC-DEFAULT: MAP-127, MAP-128 a solid's own light: in range, and only where the bake is vertex colours
+        if let Some(e) = crate::solid_light::check(s.light) {
+            d.error(Code::SolidLight, format!("solids[{i}].light"), e);
+        } else if s.light.is_some() && p.build.bake.lightmap > 0.0 {
+            d.warn(
+                Code::LightIgnored,
+                format!("solids[{i}].light"),
+                format!(
+                    "{} has its own light, but the map bakes lightmaps (bake_lightmap), which light it",
+                    s.id
+                ),
+            );
+        }
         if s.size.iter().any(|c| !(*c > 0.0 && c.is_finite())) {
             d.error(
                 Code::SolidSize,

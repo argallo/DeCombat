@@ -141,6 +141,94 @@ fn a_group_is_checked_against_the_server_list() {
     );
 }
 
+/// LG-452: the play style is classic or human; a body without it is classic; anything else is refused.
+#[test]
+fn a_group_style_is_classic_or_human_and_nothing_else() {
+    let st = three_entries();
+    let e = crate::servers::entries(&st);
+    let with = |v: Option<Value>| {
+        let mut b = group_body("PlusBot", 3, 2, &[4]);
+        if let Some(v) = v {
+            b["style"] = v;
+        }
+        parse(&obj(b), &e)
+    };
+    assert_eq!(with(None).unwrap().style, Style::Classic, "an older client");
+    assert_eq!(with(Some(Value::Null)).unwrap().style, Style::Classic);
+    assert_eq!(with(Some(json!("classic"))).unwrap().style, Style::Classic);
+    assert_eq!(with(Some(json!("human"))).unwrap().style, Style::Human);
+    assert_eq!(with(Some(json!(" Human "))).unwrap().style, Style::Human);
+    for bad in [
+        json!(""),
+        json!("humane"),
+        json!("aggressive"),
+        json!("human,classic"),
+        json!(1),
+        json!(true),
+        json!(["human"]),
+    ] {
+        assert!(
+            with(Some(bad.clone())).unwrap_err().starts_with("style: "),
+            "{bad}"
+        );
+    }
+    let g = with(Some(json!("human"))).unwrap();
+    assert_eq!(g.json()["style"], "human");
+    assert_eq!(with(None).unwrap().json()["style"], "classic");
+    assert!(describe(&g).contains(", style human"));
+    assert!(!describe(&with(None).unwrap()).contains("style"));
+}
+
+/// LG-452: a database from before the option gains the column; its groups read as classic and keep every field.
+#[test]
+fn an_old_database_gains_the_style_column_and_its_groups_are_classic() {
+    let c = Connection::open_in_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE bot_groups (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            prefix    TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            count     INTEGER NOT NULL DEFAULT 1,
+            server_id INTEGER NOT NULL DEFAULT 1,
+            channels  TEXT NOT NULL DEFAULT '',
+            room_mode TEXT NOT NULL DEFAULT 'any',
+            room_arg  TEXT NOT NULL DEFAULT '',
+            skill     TEXT NOT NULL DEFAULT '30-65',
+            loadout   TEXT NOT NULL DEFAULT '',
+            enabled   INTEGER NOT NULL DEFAULT 0,
+            created   INTEGER NOT NULL DEFAULT 0,
+            updated   INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO bot_groups (prefix, count, server_id, channels, room_mode, room_arg, skill, loadout, enabled)
+            VALUES ('OldBot', 4, 2, '4,6', 'title', 'fun', '20-70', '0:27', 1);",
+    )
+    .unwrap();
+    crate::db::prepare(&c).unwrap();
+    crate::db::prepare(&c).unwrap();
+    let all = list(&c).unwrap();
+    assert_eq!(
+        all,
+        vec![Group {
+            id: 1,
+            prefix: "OldBot".into(),
+            count: 4,
+            server_id: 2,
+            channels: vec![4, 6],
+            room: RoomPick::Title("fun".into()),
+            skill: "20-70".into(),
+            style: Style::Classic,
+            loadout: "0:27".into(),
+            enabled: true,
+        }]
+    );
+    // and it stores a human group
+    let g = Group {
+        style: Style::Human,
+        ..all[0].clone()
+    };
+    save(&c, &g, 5).unwrap();
+    assert_eq!(get(&c, 1).unwrap().unwrap().style, Style::Human);
+}
+
 #[test]
 fn caps_and_prefixes_are_checked_across_groups() {
     let g = |id: i64, prefix: &str, count: u32, enabled: bool| Group {
@@ -151,6 +239,7 @@ fn caps_and_prefixes_are_checked_across_groups() {
         channels: vec![1],
         room: RoomPick::Any,
         skill: BOT_SKILL_RANGE.into(),
+        style: Style::Classic,
         loadout: String::new(),
         enabled,
     };
@@ -221,6 +310,16 @@ fn groups_are_stored_and_a_changed_server_list_is_noticed() {
     set_applied_loadout(&st.db, "PlusBot1", "0:27", 5).unwrap();
     set_applied_loadout(&st.db, "plusbot1", "random", 6).unwrap();
     assert_eq!(applied_loadout(&st.db, "PLUSBOT1").unwrap(), "random");
+    // LG-453: a spec that draws guns is recorded with the draw rule, so a kit of an older rule (or of none) is given
+    // again; a fixed spec and a vest-only draw are recorded as they are
+    assert_eq!(applied_key("random"), format!("random @{RANDOM_DRAW}"));
+    assert_eq!(
+        applied_key("random,8:random"),
+        format!("random,8:random @{RANDOM_DRAW}")
+    );
+    assert_ne!(applied_key("random"), "random");
+    assert_eq!(applied_key("0:27,8:random"), "0:27,8:random");
+    assert_eq!(applied_key("8:random"), "8:random");
 }
 
 /// A request through the loopback admin port's dashboard handler.
@@ -459,6 +558,59 @@ fn the_dashboard_adds_changes_starts_stops_and_deletes_a_group() {
             "{w} in {details:?}"
         );
     }
+}
+
+/// LG-452: the dashboard writes a style; an edit from a client that sends none keeps the group's style; a bad one is
+/// refused and changes nothing; the status and the ops event carry it.
+#[test]
+fn the_dashboard_writes_the_style_and_an_older_client_keeps_it() {
+    let sh = shared_of(three_entries());
+    let tok = page_token(&sh);
+    let mut body = group_body("PlusBot", 3, 2, &[4]);
+    body["style"] = json!("human");
+    let (s, v) = post(&sh, "/ops/bots/group", &tok, &body);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["group"]["style"], "human");
+    let id = v["group"]["id"].as_i64().unwrap();
+    // an older client's edit: no style in the body
+    let mut edit = group_body("PlusBot", 5, 2, &[4]);
+    edit["id"] = json!(id);
+    let (s, v) = post(&sh, "/ops/bots/group", &tok, &edit);
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["group"]["style"], "human", "kept");
+    edit["style"] = json!("sneaky");
+    let (s, v) = post(&sh, "/ops/bots/group", &tok, &edit);
+    assert_eq!(s, 400, "{v}");
+    assert!(v["message"].as_str().unwrap().starts_with("style: "), "{v}");
+    assert_eq!(
+        get(&crate::net::lock(&sh).db, id).unwrap().unwrap().style,
+        Style::Human,
+        "a refused write changes nothing"
+    );
+    edit["style"] = json!("classic");
+    assert_eq!(post(&sh, "/ops/bots/group", &tok, &edit).0, 200);
+    let (_, v) = request(&sh, "GET", "/ops/bots", &[], "");
+    assert_eq!(v["groups"][0]["style"], "classic");
+    // the Bots tab (the earlier page: the app sends Bots there) has the select and sends its value
+    let page = crate::opsweb::PAGE;
+    assert!(page.contains("field(\"Play style\", style)"));
+    assert!(page.contains("\"Human (new)\"") && page.contains("style: style.value"));
+    // a group made by an older client is classic
+    let (_, v) = post(
+        &sh,
+        "/ops/bots/group",
+        &tok,
+        &group_body("WestBot", 1, 2, &[5]),
+    );
+    assert_eq!(v["group"]["style"], "classic");
+    let g = crate::net::lock(&sh);
+    let ev = crate::opsmon::events_json(&g.db, false, 50)
+        .unwrap()
+        .to_json_string();
+    assert!(
+        ev.contains(&format!("group {id} added: PlusBot x3 on entry 2 channels 4, any room with a person, skill 30-65, style human")),
+        "{ev}"
+    );
 }
 
 fn playing_room(key: crate::room::RoomKey, host: u32) -> crate::room::Room {
@@ -936,4 +1088,376 @@ fn a_group_vest_is_given_and_shown_in_the_status() {
         )
         .unwrap();
     assert_eq!(vest, 3999);
+}
+
+// ------------------------------------------------------------------------------------------------- roaming (OPS-34)
+
+#[test]
+fn a_roaming_group_is_a_fourth_room_choice_with_a_per_room_number() {
+    let st = three_entries();
+    let e = crate::servers::entries(&st);
+    let body = |arg: &str| {
+        let mut b = group_body("RoamBot", 6, 1, &[1]);
+        b["room"] = json!("roam");
+        b["room_arg"] = json!(arg);
+        obj(b)
+    };
+    assert_eq!(parse(&body(""), &e).unwrap().room, RoomPick::Roam(0));
+    assert_eq!(parse(&body(" 4 "), &e).unwrap().room, RoomPick::Roam(4));
+    for bad in ["0", "16", "half"] {
+        let err = parse(&body(bad), &e).unwrap_err();
+        assert!(err.contains("roam takes the bots per room"), "{bad}: {err}");
+    }
+    // stored and read back; the per-room number travels in room_arg ("" = half the seats)
+    let mut g = parse(&body("3"), &e).unwrap();
+    g.id = save(&st.db, &g, 1).unwrap();
+    assert_eq!(get(&st.db, g.id).unwrap().unwrap().room, RoomPick::Roam(3));
+    assert_eq!(
+        (g.json()["room"].clone(), g.json()["room_arg"].clone()),
+        (json!("roam"), json!("3"))
+    );
+    assert_eq!(RoomPick::Roam(0).arg(), "");
+    assert!(
+        describe(&g).contains("roaming, up to 3 per room"),
+        "{}",
+        describe(&g)
+    );
+}
+
+fn roam_room(entry: u32, channel: u32, no: u32, people: u32, max: u32) -> RoamRoom {
+    RoamRoom {
+        entry,
+        channel,
+        no,
+        title: format!("Room {channel}-{no}"),
+        people,
+        members: people,
+        max_players: max,
+        ..RoamRoom::default()
+    }
+}
+
+fn roam_view(rooms: Vec<RoamRoom>, people: &[((u32, u32), u32)]) -> RoamView {
+    let mut people_on: BTreeMap<(u32, u32), u32> = [(1, 1), (1, 2), (1, 3), (2, 4), (2, 5), (2, 6)]
+        .iter()
+        .map(|k| (*k, 0))
+        .collect();
+    people_on.extend(people.iter().copied());
+    RoamView {
+        rooms,
+        people_on,
+        home: (1, 1),
+        entry_names: [(1, "US Central".to_string()), (2, "US West".to_string())].into(),
+    }
+}
+
+fn names(n: u32) -> Vec<String> {
+    (1..=n).map(|i| format!("RoamBot{i}")).collect()
+}
+
+fn counts(r: &Roam) -> BTreeMap<RoamAt, u32> {
+    let mut m = BTreeMap::new();
+    for b in r.bots.values() {
+        *m.entry(b.at).or_default() += 1;
+    }
+    m
+}
+
+const fn room_at(entry: u32, channel: u32, no: u32) -> RoamAt {
+    RoamAt::Room { entry, channel, no }
+}
+
+/// A view with this group's bots `here` seated in room `at`.
+fn seat(v: &mut RoamView, at: RoamAt, here: &[&str]) {
+    let r = v.rooms.iter_mut().find(|r| r.at() == at).unwrap();
+    r.here = here.iter().map(|s| s.to_string()).collect();
+    r.members = r.people + r.here.len() as u32;
+}
+
+#[test]
+fn roaming_bots_wait_without_a_player_and_fill_new_rooms_by_their_share() {
+    let t0 = std::time::Instant::now();
+    let s = std::time::Duration::from_secs;
+    let mut r = Roam::default();
+    let n = names(4);
+    // nobody plays: every bot starts waiting on the home channel (a first place is no move)
+    let v = roam_view(vec![], &[]);
+    let lines = r.step(0, &n, &v, &mut BTreeMap::new(), t0);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[0], "RoamBot1 starts: wait on US Central channel 1");
+    assert_eq!(
+        counts(&r),
+        [(
+            RoamAt::Wait {
+                entry: 1,
+                channel: 1
+            },
+            4
+        )]
+        .into()
+    );
+    assert_eq!(
+        r.bots["RoamBot1"].text,
+        "waiting: no room with a player (on US Central / channel 1)"
+    );
+    // a person opens room 4-1 on US West (8 seats): two bots move per round, the room takes up to half its seats
+    let v = roam_view(vec![roam_room(2, 4, 1, 1, 8)], &[((2, 4), 1)]);
+    let lines = r.step(0, &n, &v, &mut BTreeMap::new(), t0 + s(3));
+    assert_eq!(
+        lines,
+        vec![
+            "RoamBot1 to room 4-1 on US West channel 4",
+            "RoamBot2 to room 4-1 on US West channel 4"
+        ]
+    );
+    assert!(r.bots["RoamBot3"]
+        .text
+        .contains("moves when the group's next move is due"));
+    assert_eq!(
+        r.bots["RoamBot1"].text,
+        "roaming: room \"Room 4-1\" (4-1) on US West / channel 4, on its way"
+    );
+    let lines = r.step(0, &n, &v, &mut BTreeMap::new(), t0 + s(6));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(counts(&r), [(room_at(2, 4, 1), 4)].into());
+    // the bots got in: they stay while the person is there
+    let mut v = v;
+    seat(
+        &mut v,
+        room_at(2, 4, 1),
+        &["RoamBot1", "RoamBot2", "RoamBot3", "RoamBot4"],
+    );
+    assert!(r
+        .step(0, &n, &v, &mut BTreeMap::new(), t0 + s(9))
+        .is_empty());
+    assert!(r.bots["RoamBot1"].seated);
+    assert_eq!(
+        r.bots["RoamBot4"].text,
+        "roaming: room \"Room 4-1\" (4-1) on US West / channel 4"
+    );
+}
+
+#[test]
+fn two_rooms_opened_at_once_share_the_bots_by_seats_not_held_by_people() {
+    let t0 = std::time::Instant::now();
+    let mut r = Roam::default();
+    let mut taken = BTreeMap::new();
+    // 8 seats and 16 seats, one person each: the bigger room gets the larger part, each within half its seats
+    let v = roam_view(
+        vec![roam_room(1, 2, 1, 1, 8), roam_room(2, 5, 3, 1, 16)],
+        &[((1, 2), 1), ((2, 5), 1)],
+    );
+    r.step(0, &names(6), &v, &mut taken, t0);
+    assert_eq!(
+        counts(&r),
+        [(room_at(1, 2, 1), 2), (room_at(2, 5, 3), 4)].into()
+    );
+    // the seats they go to are noted for the next group: a second group sees them taken
+    assert_eq!(taken, [(room_at(1, 2, 1), 2), (room_at(2, 5, 3), 4)].into());
+}
+
+#[test]
+fn a_room_keeps_its_last_free_seat_and_rooms_with_a_password_or_a_failed_weapon_limit_get_no_bot() {
+    let t0 = std::time::Instant::now();
+    // 4 seats, a person and another group's bot in it: one seat for this group, the last one stays free
+    let mut small = roam_room(1, 1, 1, 1, 4);
+    small.members = 2;
+    let mut locked = roam_room(1, 2, 1, 3, 16);
+    locked.locked = true;
+    let mut limited = roam_room(2, 4, 2, 1, 16);
+    limited.refuses = vec!["RoamBot1".into()];
+    let v = roam_view(
+        vec![small, locked, limited],
+        &[((1, 1), 1), ((1, 2), 3), ((2, 4), 1)],
+    );
+    let mut r = Roam::default();
+    r.step(0, &names(3), &v, &mut BTreeMap::new(), t0);
+    let at = |n: &str| r.bots[n].at;
+    assert_eq!(
+        at("RoamBot1"),
+        room_at(1, 1, 1),
+        "the only room whose limit it passes"
+    );
+    assert_eq!(at("RoamBot2"), room_at(2, 4, 2));
+    assert_eq!(at("RoamBot3"), room_at(2, 4, 2));
+    // a per-room number of 1: the third bot has no room left and waits on the busiest channel (3 people on 1-2)
+    let mut r = Roam::default();
+    r.step(1, &names(3), &v, &mut BTreeMap::new(), t0);
+    assert_eq!(
+        r.bots["RoamBot3"].at,
+        RoamAt::Wait {
+            entry: 1,
+            channel: 2
+        }
+    );
+    assert_eq!(
+        r.bots["RoamBot3"].text,
+        "waiting: every room with a player is full or has its share of bots (on US Central / channel 2)"
+    );
+}
+
+#[test]
+fn a_roaming_bot_leaves_a_room_without_a_person_one_that_sent_it_away_and_one_over_its_share() {
+    let t0 = std::time::Instant::now();
+    let s = std::time::Duration::from_secs;
+    let a = room_at(1, 1, 1);
+    let b = room_at(2, 5, 2);
+    let mut v = roam_view(vec![roam_room(1, 1, 1, 1, 16)], &[((1, 1), 1)]);
+    let mut r = Roam::default();
+    r.step(0, &names(3), &v, &mut BTreeMap::new(), t0);
+    assert_eq!(counts(&r), [(a, 3)].into());
+    seat(&mut v, a, &["RoamBot1", "RoamBot2", "RoamBot3"]);
+    r.step(0, &names(3), &v, &mut BTreeMap::new(), t0 + s(3));
+    // the room sends RoamBot2 away (a seat for a person): it does not go back there for a while
+    seat(&mut v, a, &["RoamBot1", "RoamBot3"]);
+    let lines = r.step(0, &names(3), &v, &mut BTreeMap::new(), t0 + s(6));
+    assert_eq!(
+        lines,
+        vec!["RoamBot2 to wait on US Central channel 1 (the room sent it away)"]
+    );
+    assert_eq!(r.bots["RoamBot2"].barred.len(), 1);
+    // a per-room number of 1 now: the room gives up one bot
+    let lines = r.step(1, &names(3), &v, &mut BTreeMap::new(), t0 + s(9));
+    assert_eq!(
+        lines,
+        vec!["RoamBot3 to wait on US Central channel 1 (its room has more than its share of bots)"]
+    );
+    // the person leaves room 1-1 and opens 5-2 on US West: the last bot goes there, the waiting ones too
+    let mut v = roam_view(vec![roam_room(2, 5, 2, 1, 16)], &[((2, 5), 1)]);
+    let lines = r.step(0, &names(3), &v, &mut BTreeMap::new(), t0 + s(12));
+    assert_eq!(
+        lines,
+        vec![
+            "RoamBot1 to room 5-2 on US West channel 5 (its room closed)",
+            "RoamBot2 to room 5-2 on US West channel 5"
+        ]
+    );
+    r.step(0, &names(3), &v, &mut BTreeMap::new(), t0 + s(15));
+    assert_eq!(counts(&r), [(b, 3)].into());
+    // RoamBot3 never gets in: after the join wait it gives the room up and is not sent there again for a while
+    seat(&mut v, b, &["RoamBot1", "RoamBot2"]);
+    r.step(0, &names(3), &v, &mut BTreeMap::new(), t0 + s(30));
+    assert_eq!(r.bots["RoamBot3"].at, b);
+    let lines = r.step(
+        0,
+        &names(3),
+        &v,
+        &mut BTreeMap::new(),
+        t0 + s(15) + ROAM_JOIN_WAIT,
+    );
+    assert_eq!(
+        lines,
+        vec!["RoamBot3 to wait on US West channel 5 (it did not get into its room)"]
+    );
+    // a bot removed from the group is forgotten
+    r.step(0, &names(2), &v, &mut BTreeMap::new(), t0 + s(90));
+    assert_eq!(r.bots.len(), 2);
+}
+
+#[test]
+fn the_roam_view_counts_people_not_bots_and_finds_the_groups_bots() {
+    let mut st = three_entries();
+    let e = crate::servers::entries(&st);
+    // Zoe opens room 5-1 on US West; RoamBot1 (this group) and OtherBot1 (another group's bot) sit in it
+    let _z = player_at(&mut st, 5, "Zoe", Some(5), Some((1, "")));
+    let _w = player_at(&mut st, 6, "Walt", Some(7), None);
+    let zoe = crate::db::account_by_login(&st.db, "zoe")
+        .unwrap()
+        .unwrap()
+        .user_no;
+    let mine = crate::db::create_account(&st.db, "roambot1", 1).unwrap();
+    let other = crate::db::create_account(&st.db, "otherbot1", 1).unwrap();
+    let key = crate::room::RoomKey { channel: 5, no: 1 };
+    let r = st.rooms.get_mut(&key).unwrap();
+    for (i, a) in [zoe, mine, other].into_iter().enumerate() {
+        r.members.push(crate::room::Member {
+            account: a,
+            sid: 100 + i as u64,
+            team: 0,
+            state: 0,
+            sub: 0,
+            seq: i as u64,
+        });
+    }
+    let v = super::roam_view(&st, &e, &names(2), (1, 1));
+    assert_eq!(v.rooms.len(), 1);
+    let room = &v.rooms[0];
+    assert_eq!(
+        (
+            room.entry,
+            room.channel,
+            room.no,
+            room.people,
+            room.members,
+            room.here.clone()
+        ),
+        (2, 5, 1, 1, 3, vec!["RoamBot1".to_string()])
+    );
+    assert_eq!(v.people_on[&(2, 5)], 1);
+    assert_eq!(v.people_on[&(3, 7)], 1, "Walt on Vanilla++ channel 7");
+    assert_eq!(v.people_on[&(1, 1)], 0);
+    assert_eq!(
+        v.wait_spot(),
+        RoamAt::Wait {
+            entry: 2,
+            channel: 5
+        },
+        "ties go to the first entry and channel"
+    );
+    assert_eq!(v.entry_names[&3], "Vanilla++");
+}
+
+#[test]
+fn a_room_opened_while_every_bot_sits_elsewhere_gets_its_part_by_spreading() {
+    let t0 = std::time::Instant::now();
+    let s = std::time::Duration::from_secs;
+    let walt = room_at(1, 2, 0);
+    let zoe = room_at(1, 1, 0);
+    // six bots seated in Walt's room (16 seats, 1 person)
+    let mut v = roam_view(vec![roam_room(1, 2, 0, 1, 16)], &[((1, 2), 1)]);
+    let mut r = Roam::default();
+    r.step(0, &names(6), &v, &mut BTreeMap::new(), t0);
+    seat(
+        &mut v,
+        walt,
+        &[
+            "RoamBot1", "RoamBot2", "RoamBot3", "RoamBot4", "RoamBot5", "RoamBot6",
+        ],
+    );
+    assert!(r
+        .step(0, &names(6), &v, &mut BTreeMap::new(), t0 + s(3))
+        .is_empty());
+    // Zoe opens an 8-seat room: the last bots of Walt's room go over, two per round, while it spreads them better
+    // (6 per 15 seats against 1 per 7, then 5/15 against 2/7; 4/15 against 3/7 would not be better)
+    let mut v2 = roam_view(
+        vec![roam_room(1, 1, 0, 1, 8), roam_room(1, 2, 0, 1, 16)],
+        &[((1, 1), 1), ((1, 2), 1)],
+    );
+    seat(
+        &mut v2,
+        walt,
+        &[
+            "RoamBot1", "RoamBot2", "RoamBot3", "RoamBot4", "RoamBot5", "RoamBot6",
+        ],
+    );
+    let lines = r.step(0, &names(6), &v2, &mut BTreeMap::new(), t0 + s(6));
+    assert_eq!(
+        lines,
+        vec![
+            "RoamBot6 to room 1-0 on US Central channel 1 (spreading: its room has more of the group's bots per seat)",
+            "RoamBot5 to room 1-0 on US Central channel 1 (spreading: its room has more of the group's bots per seat)"
+        ]
+    );
+    assert_eq!(counts(&r), [(zoe, 2), (walt, 4)].into());
+    // settled: nothing moves back
+    seat(
+        &mut v2,
+        walt,
+        &["RoamBot1", "RoamBot2", "RoamBot3", "RoamBot4"],
+    );
+    seat(&mut v2, zoe, &["RoamBot5", "RoamBot6"]);
+    assert!(r
+        .step(0, &names(6), &v2, &mut BTreeMap::new(), t0 + s(9))
+        .is_empty());
+    assert_eq!(counts(&r), [(zoe, 2), (walt, 4)].into());
 }

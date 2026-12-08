@@ -53,6 +53,10 @@ pub const PROP_CLOSING_TIME: PropHash = ([0x99, 0xad, 0xab, 0x65, 0xb3, 0x85, 0x
 /// The door that moves together with this one (the other wing of a double door).
 // OBSERVED: the ROM world files' door objects (hashes only; Warhead's B-site pair names each other)
 pub const PROP_DOOR_LINK: PropHash = ([0x6f, 0x33, 0x50, 0x79, 0x81, 0xb1, 0x72, 0xea], 8);
+/// The objects attached to a door (names separated by `;`), DSV-743.
+// OBSERVED: the ROM world files' sliding doors (hashes only; the Quarantine world's first-elevator bar gates list
+// their bars and the bars' broken stages)
+pub const PROP_ATTACHMENTS: PropHash = ([0x63, 0x4d, 0xe1, 0x14, 0x77, 0x50, 0x82, 0xf0], 11);
 
 /// How near a living player must come to open a door (distance from its position to the door's box), and how long
 /// after the last player left the door closes.
@@ -310,6 +314,81 @@ fn secs_ms(s: Option<f32>) -> u32 {
     }
 }
 
+/// A sliding door's move direction in the world: the file's `MoveDir` is in the door's own frame, turned by the
+/// object's yaw. Pitch and roll are not applied: the Euler order with them is unproven (`worldobj::euler_quat`), and
+/// the only ROM doors that carry them (one elevator's inner pair on one world) would then rise into the doorway.
+// OBSERVED: ROM world spawn of the sliding doors: one world's second elevator is the first elevator's door prefab
+// turned a quarter about the vertical with the same move direction; unturned, its wings moved out of the wall
+// (player report 2026-11-17 "I dont remember it opening like this"); turned by the yaw they slide apart along it.
+// The other ROM sliding doors carry no rotation.
+// DC-DEFAULT: DSV-660 (proposed, amends DSV-46) the move direction turned by the object's yaw
+pub fn door_move_dir(rot: Option<[f32; 3]>, dir: [f32; 3]) -> [f32; 3] {
+    let yaw = rot.map_or(0.0, |r| r[1]);
+    if yaw == 0.0 || !yaw.is_finite() {
+        return dir;
+    }
+    quat_turn(crate::worldobj::euler_quat([0.0, yaw, 0.0]), dir)
+}
+
+/// A sliding door's move direction turned by the object's whole rotation (pitch, yaw and roll, in the order of
+/// `worldobj::euler_quat`): the direction of a door the world's statements move (DSV-740). The one ROM world whose
+/// doors carry pitch and roll is the Quarantine world's first elevator: its inner pair (the bar gates, sunk above the
+/// lintel and below the floor) then moves down and up into the doorway, which only this order gives.
+// OBSERVED: the ROM Quarantine world's first-elevator inner sliding doors (a quarter pitch, a half yaw and roll; the
+// upper one's model above the lintel, the lower one's below the floor; their own move directions along the door
+// plane's normal)
+// DC-DEFAULT: DSV-740 (proposed) the whole rotation for doors the statements move (amends DSV-660 for them)
+pub fn door_turned_dir(rot: Option<[f32; 3]>, dir: [f32; 3]) -> [f32; 3] {
+    match rot {
+        Some(r) if r.iter().all(|c| c.is_finite()) => {
+            quat_turn(crate::worldobj::euler_quat(r), dir)
+        }
+        _ => dir,
+    }
+}
+
+/// [`door_turned_dir`] of every sliding door of a parsed world, by name (unit directions).
+pub fn door_turned_dirs(w: &dc_world::World<'_>) -> Vec<(Vec<u8>, [f32; 3])> {
+    let mut out = Vec::new();
+    for o in &w.objects {
+        if (dc_world::hash16(o.class_name), o.class_name.len()) != CLASS_SLIDING_DOOR {
+            continue;
+        }
+        let Some(dc_world::FieldValue::Vec3(dir)) = prop(o, PROP_MOVE_DIR) else {
+            continue;
+        };
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        let name = o.name().map(<[u8]>::to_vec).unwrap_or_default();
+        out.push((name, door_turned_dir(o.rotation(), dir.map(|c| c / len))));
+    }
+    out
+}
+
+/// The objects each sliding door of a parsed world lists as attached, by door name (names as the file writes them;
+/// doors without attachments are left out).
+// DC-DEFAULT: DSV-743 (proposed) an attached model moves with its door
+pub fn door_attachments(w: &dc_world::World<'_>) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut out = Vec::new();
+    for o in &w.objects {
+        if (dc_world::hash16(o.class_name), o.class_name.len()) != CLASS_SLIDING_DOOR {
+            continue;
+        }
+        let list: Vec<Vec<u8>> = text(o, PROP_ATTACHMENTS)
+            .split(|&b| b == b';')
+            .map(|n| n.trim_ascii().to_vec())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if list.is_empty() {
+            continue;
+        }
+        out.push((o.name().map(<[u8]>::to_vec).unwrap_or_default(), list));
+    }
+    out
+}
+
 /// The sliding doors of a parsed world (the ones linked to a model, with a move direction and a distance).
 // SPEC: FMT_DAT85.md §6.4 (model link by name)
 pub fn door_infos(w: &dc_world::World<'_>) -> Vec<DoorInfo> {
@@ -345,7 +424,7 @@ pub fn door_infos(w: &dc_world::World<'_>) -> Vec<DoorInfo> {
             closed: m.origin,
             lo: m.box_min,
             hi: m.box_max,
-            dir: dir.map(|c| c / len),
+            dir: door_move_dir(o.rotation(), dir.map(|c| c / len)),
             dist,
             open_ms,
             close_ms,
@@ -1048,7 +1127,7 @@ fn word_key(w: &[u8]) -> PropHash {
 // OBSERVED: the ROM world files' command texts (hashes only)
 pub(crate) const WORD_TRIGGER: PropHash = ([0x68, 0x32, 0x59, 0xfe, 0xab, 0xbf, 0x5e, 0xb3], 7);
 const WORD_VISIBLE: PropHash = ([0xd4, 0x2e, 0xf1, 0x49, 0x79, 0x00, 0xbc, 0x6e], 7);
-const WORD_SOLID: PropHash = ([0x4b, 0x3d, 0x4a, 0x0d, 0xd7, 0x32, 0xf7, 0x91], 5);
+pub(crate) const WORD_SOLID: PropHash = ([0x4b, 0x3d, 0x4a, 0x0d, 0xd7, 0x32, 0xf7, 0x91], 5);
 
 /// A door statement: `msg <target> <word> [<value>]`, after `delay_ms`; `value` is the 0 / 1 after the word
 /// (`visible 0`).
@@ -1058,6 +1137,23 @@ pub struct DoorStatement {
     pub target: Vec<u8>,
     pub word: PropHash,
     pub value: Option<bool>,
+}
+
+/// The names the world triggers' commands switch `on` or `off` (lower case): the doors those statements move.
+// DC-DEFAULT: DSV-740 (proposed)
+pub fn trigger_switched(triggers: &[ScriptTrigger]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for t in triggers {
+        for c in &t.cmds {
+            for st in parse_statements(c) {
+                let n = st.target.to_ascii_lowercase();
+                if (st.word == WORD_ON || st.word == WORD_OFF) && !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The `msg` statements of a command text, each with its delay (`delay <secs> (<msg statement>)`); other statements
@@ -1180,6 +1276,8 @@ pub struct Triggers {
     pub list: Vec<ScriptTrigger>,
     pub fires: Vec<u32>,
     pub locked: Vec<bool>,
+    /// Removed by a `remove` statement (DSV-690): it never fires again, an `unlock` does not bring it back.
+    pub removed: Vec<bool>,
     pub inside: Vec<bool>,
     /// How many runs stopped at the statement budget ([`TRIGGER_STATEMENTS`]).
     pub over_budget: u32,
@@ -1189,6 +1287,10 @@ pub struct Triggers {
     /// The variables, counters, timers and activation boxes of the world's statements and what the statements ask
     /// of the game (DSV-570..DSV-574).
     pub net: crate::script::Network,
+    /// DSV-740: a player-triggerable trigger fires again every `refire_ms` while a player stays in its box (0: on the
+    /// entry only, DSV-563), and when it last fired.
+    pub refire_ms: u32,
+    pub touched_at: Vec<Option<dc_net_engine::Millis>>,
 }
 
 /// How far around its box a player's position still touches a trigger (the body's half width).
@@ -1210,11 +1312,14 @@ impl Triggers {
         let n = list.len();
         Triggers {
             locked: list.iter().map(|t| t.locked).collect(),
+            removed: vec![false; n],
             fires: vec![0; n],
             inside: vec![false; n],
             over_budget: 0,
             locks: Vec::new(),
             net: crate::script::Network::default(),
+            refire_ms: 0,
+            touched_at: vec![None; n],
             list,
         }
     }
@@ -1247,7 +1352,9 @@ impl Triggers {
     pub fn reset(&mut self) {
         let mut net = std::mem::take(&mut self.net);
         net.reset();
+        let refire_ms = self.refire_ms;
         *self = Triggers::with_network(std::mem::take(&mut self.list), net);
+        self.refire_ms = refire_ms;
     }
 
     /// Fires trigger `name` (names compare without case): its command texts, `None` when it is unknown, locked or
@@ -1263,7 +1370,7 @@ impl Triggers {
     /// [`Triggers::fire`] for the trigger at index `i` (a touched box fires itself, whatever its name).
     pub fn fire_at(&mut self, i: usize) -> Option<Vec<Vec<u8>>> {
         let t = self.list.get(i)?;
-        if self.locked[i] || (t.max > 0 && self.fires[i] >= t.max) {
+        if self.locked[i] || self.removed[i] || (t.max > 0 && self.fires[i] >= t.max) {
             return None;
         }
         self.fires[i] += 1;
@@ -1273,15 +1380,39 @@ impl Triggers {
     fn set_lock(&mut self, name: &[u8], locked: bool) {
         for (i, t) in self.list.iter().enumerate() {
             if t.name.eq_ignore_ascii_case(name) {
-                self.locked[i] = locked;
+                self.locked[i] = locked || self.removed[i];
             }
         }
+    }
+
+    /// `msg <trigger> remove`: the triggers of that name are gone for the rest of the round (locked for good). False
+    /// when no trigger has that name.
+    // DC-DEFAULT: DSV-690 (proposed) a removed trigger is an object that no longer exists: it never fires again
+    pub fn remove(&mut self, name: &[u8]) -> bool {
+        let mut hit = false;
+        for (i, t) in self.list.iter().enumerate() {
+            if t.name.eq_ignore_ascii_case(name) {
+                self.removed[i] = true;
+                self.locked[i] = true;
+                hit = true;
+            }
+        }
+        hit
     }
 
     /// The command texts of the player-triggerable triggers a living player (at `players`) entered since the last
     /// call: a trigger fires when a player is in its box and none was the tick before.
     // DC-DEFAULT: DSV-563 (proposed) fired on the entry into the box (grown by TRIGGER_TOUCH_MARGIN)
     pub fn touch(&mut self, players: &[[f32; 3]]) -> Vec<Vec<u8>> {
+        self.touch_at(players, 0)
+    }
+
+    /// [`Triggers::touch`] at time `now`: with [`Triggers::refire_ms`] set, a trigger a player stays in fires again
+    /// each time that much passed since it last fired.
+    // DC-DEFAULT: DSV-740 (proposed) the Quarantine elevator box opens its doors again while a player stands in it:
+    // its own commands first abort the close they scheduled the time before, so the file means it to fire again while
+    // occupied (how often the 2009 trigger did is not known: 1000 ms is ours)
+    pub fn touch_at(&mut self, players: &[[f32; 3]], now: dc_net_engine::Millis) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for i in 0..self.list.len() {
             let t = &self.list[i];
@@ -1293,9 +1424,14 @@ impl Triggers {
                 .iter()
                 .any(|p| (0..3).all(|k| (p[k] - t.pos[k]).abs() <= h[k]));
             let entered = now_in && !self.inside[i];
+            let again = now_in
+                && self.refire_ms > 0
+                && self.touched_at[i]
+                    .is_some_and(|t| dc_net_engine::time::since(now, t) >= self.refire_ms);
             self.inside[i] = now_in;
-            if entered {
+            if entered || again {
                 if let Some(c) = self.fire_at(i) {
+                    self.touched_at[i] = Some(now);
                     out.extend(c);
                 }
             }
@@ -1446,19 +1582,48 @@ impl Run<'_> {
                     self.exec(&options[i]);
                 }
                 Stmt::Other => {
-                    self.triggers.net.skipped = self.triggers.net.skipped.saturating_add(1)
+                    let net = &mut self.triggers.net;
+                    net.skipped = net.skipped.saturating_add(1);
+                    // DSV-680: a statement of no form this runner reads, kept with an empty target
+                    if let Some(t) = net.trace.as_mut().filter(|t| t.len() < 65_536) {
+                        t.push(crate::script::MsgTrace {
+                            target: Vec::new(),
+                            word: Vec::new(),
+                            arg: None,
+                            taken: crate::script::Taken::Unread,
+                        });
+                    }
                 }
+            }
+        }
+    }
+
+    /// One `msg <target> <words>` statement; kept in the network's trace when it keeps one (DSV-680).
+    fn msg(&mut self, target: &[u8], words: &[Vec<u8>]) {
+        let taken = self.msg_run(target, words);
+        if let Some(t) = self.triggers.net.trace.as_mut() {
+            // DC-DEFAULT: DSV-680 (proposed) bounded like the statements of a run
+            if t.len() < 65_536 {
+                t.push(crate::script::MsgTrace {
+                    target: target.to_vec(),
+                    word: words
+                        .first()
+                        .map(|w| w.to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    arg: words.get(1).cloned(),
+                    taken,
+                });
             }
         }
     }
 
     /// One `msg <target> <words>` statement: the mission words (DSV-571..DSV-574) or the doors', triggers' and models'
     /// words (DSV-270, DSV-562).
-    fn msg(&mut self, target: &[u8], words: &[Vec<u8>]) {
-        use crate::script::{self as sc, Cue, Effect, GoalOp};
+    fn msg_run(&mut self, target: &[u8], words: &[Vec<u8>]) -> crate::script::Taken {
+        use crate::script::{self as sc, Cue, Effect, GoalOp, Taken};
         let Some(w) = words.first().map(|w| word_key(w)) else {
             self.triggers.net.skipped = self.triggers.net.skipped.saturating_add(1);
-            return;
+            return Taken::Unread;
         };
         let arg = words.get(1).map(Vec::as_slice);
         let num = arg.and_then(|a| {
@@ -1467,26 +1632,31 @@ impl Run<'_> {
                 .and_then(|t| t.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite())
         });
+        // DSV-690: `remove` to a trigger (the vehicle's fire boxes once it is destroyed)
+        if w == sc::WORD_REMOVE && self.triggers.remove(target) {
+            return Taken::Removed;
+        }
         let net = &mut self.triggers.net;
         if w == sc::WORD_SPAWN {
             net.push_effect(Effect::Spawn {
                 spawner: target.to_vec(),
                 name: arg.map(<[u8]>::to_vec),
             });
-            return;
+            return Taken::Spawn;
         }
         if w == sc::WORD_INC || w == sc::WORD_DEC {
             let by = num.unwrap_or(1.0) as i32;
             let by = if w == sc::WORD_DEC { -by } else { by };
-            if !net.count(target, by) {
+            let hit = net.count(target, by);
+            if !hit {
                 net.skipped = net.skipped.saturating_add(1);
             }
-            return;
+            return Taken::Count(hit);
         }
         if (w == sc::WORD_START || w == sc::WORD_STOP || w == sc::WORD_TIMEAMOUNT)
             && net.timer(target, w, num, self.now)
         {
-            return;
+            return Taken::Timer;
         }
         let goal = if w == sc::WORD_ADD {
             Some(GoalOp::Add)
@@ -1501,31 +1671,31 @@ impl Run<'_> {
             if n >= 0.0 {
                 net.push_effect(Effect::Goal(op, n as u32));
             }
-            return;
+            return Taken::Goal;
         }
         if w == sc::WORD_INCLIFECOUNT {
             net.push_effect(Effect::Lives(num.unwrap_or(1.0) as i32));
-            return;
+            return Taken::Lives;
         }
         if w == sc::WORD_MISSIONCOMPLETE {
             if num.unwrap_or(1.0) != 0.0 {
                 net.push_effect(Effect::Complete);
             }
-            return;
+            return Taken::Complete;
         }
         if w == sc::WORD_AIFREEZE {
             net.push_effect(Effect::Freeze(arg.is_none_or(script_flag)));
-            return;
+            return Taken::Freeze;
         }
         if w == sc::WORD_HEALINPART {
             net.push_effect(Effect::HealInPart);
-            return;
+            return Taken::HealInPart;
         }
         if w == sc::WORD_PAUSE {
             // DC-DEFAULT: DSV-578 (proposed) `pause` to an effect object freezes a cut-scene effect on the clients;
             // this server sends no effect object state: taken, nothing sent
             net.client_only = net.client_only.saturating_add(1);
-            return;
+            return Taken::Pause;
         }
         // DC-DEFAULT: DSV-579..DSV-581 (proposed) what the clients are shown: the session and the co-op rules
         // resolve the names (captions, banners, cameras, music)
@@ -1535,9 +1705,12 @@ impl Run<'_> {
                     trigger: target.to_vec(),
                     key: key.to_vec(),
                 }),
-                None => net.skipped = net.skipped.saturating_add(1),
+                None => {
+                    net.skipped = net.skipped.saturating_add(1);
+                    return Taken::Unread;
+                }
             }
-            return;
+            return Taken::Cue;
         }
         if w == sc::WORD_MOVETO {
             match arg {
@@ -1545,9 +1718,12 @@ impl Run<'_> {
                     camera: target.to_vec(),
                     point: point.to_vec(),
                 }),
-                None => net.skipped = net.skipped.saturating_add(1),
+                None => {
+                    net.skipped = net.skipped.saturating_add(1);
+                    return Taken::Unread;
+                }
             }
-            return;
+            return Taken::Cue;
         }
         if w == sc::WORD_FOV {
             let n = |i: usize| {
@@ -1562,13 +1738,16 @@ impl Run<'_> {
                     camera: target.to_vec(),
                     fov: [x, y],
                 }),
-                None => net.skipped = net.skipped.saturating_add(1),
+                None => {
+                    net.skipped = net.skipped.saturating_add(1);
+                    return Taken::Unread;
+                }
             }
-            return;
+            return Taken::Cue;
         }
         if w == sc::WORD_HIDECHARACTER {
             net.push_cue(Cue::HideCharacters(arg.is_none_or(script_flag)));
-            return;
+            return Taken::Cue;
         }
         // DC-DEFAULT: DSV-582 (proposed) `enable` / `disable` to an AI volume: server state for the AI navigation,
         // nothing is sent
@@ -1579,7 +1758,11 @@ impl Run<'_> {
             } else {
                 net.ai_volumes_off.remove(&name);
             }
-            return;
+            return Taken::AiVolume;
+        }
+        // DSV-683: a light group's state (nothing is sent)
+        if (w == WORD_ON || w == WORD_OFF) && net.light(target, w == WORD_ON) {
+            return Taken::Light;
         }
         if w == WORD_ON || w == WORD_OFF {
             net.push_cue(Cue::Switch {
@@ -1591,7 +1774,7 @@ impl Run<'_> {
             net.push_effect(Effect::MissionTimer(
                 arg.is_some_and(|a| word_key(a) == WORD_ON),
             ));
-            return;
+            return Taken::MissionTimer;
         }
         if w == sc::WORD_REMOVE || w == sc::WORD_HIDDEN {
             // DC-DEFAULT: DSV-571 (proposed) a removed (or hidden) model is switched off: not visible, not solid
@@ -1601,7 +1784,7 @@ impl Run<'_> {
                 visible: Some(!off),
                 solid: Some(!off),
             });
-            return;
+            return Taken::ModelOff;
         }
         if w == WORD_LOCK || w == WORD_UNLOCK {
             net.set_activate_lock(target, w == WORD_LOCK);
@@ -1623,6 +1806,7 @@ impl Run<'_> {
             &mut self.pending,
             &mut self.models,
         );
+        Taken::Object
     }
 }
 
@@ -1817,6 +2001,33 @@ pub fn use_key(
 #[cfg(test)]
 mod use_tests {
     use super::*;
+
+    /// DSV-660 (player report "I dont remember it opening like this", a turned elevator's doors): a sliding door
+    /// turned a quarter about the vertical slides along its turned wall, not out of it; an unturned door and a door's
+    /// pitch / roll keep the file's direction.
+    #[test]
+    fn a_turned_sliding_door_slides_along_its_wall_not_out_of_it() {
+        let q = std::f32::consts::FRAC_PI_2;
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5);
+        // the prefab's wings move along +z / -z; turned yaw -90 they move along -x / +x
+        assert!(near(
+            door_move_dir(Some([0.0, -q, 0.0]), [0.0, 0.0, 1.0]),
+            [-1.0, 0.0, 0.0]
+        ));
+        assert!(near(
+            door_move_dir(Some([0.0, -q, 0.0]), [0.0, 0.0, -1.0]),
+            [1.0, 0.0, 0.0]
+        ));
+        assert!(near(door_move_dir(None, [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]));
+        assert!(near(
+            door_move_dir(Some([0.0; 3]), [0.0, 0.0, 1.0]),
+            [0.0, 0.0, 1.0]
+        ));
+        assert!(near(
+            door_move_dir(Some([-q, 0.0, 0.0]), [0.0, 0.0, 1.0]),
+            [0.0, 0.0, 1.0]
+        ));
+    }
 
     /// Two levers (each turning the other) and two shutters (message only), wired like a garage on a ROM world.
     fn garage() -> (Vec<Door>, Vec<TurnDoor>) {
@@ -2416,6 +2627,97 @@ mod script_tests {
         assert!(turns[1].want, "the unlocked gate opens");
     }
 
+    /// DSV-690: the hostage room's form: the use key opens a door whose opening command fires a trigger that stops
+    /// the running timer in time (its in-time command runs, the over-time one never); a trigger a statement removes
+    /// never fires again, not even after an `unlock`.
+    #[test]
+    fn a_use_door_stops_a_timer_in_time_and_a_removed_trigger_stays_gone() {
+        use crate::script::{Effect, GoalOp, MissionObjects, Network, TimerInfo};
+        let net = Network::new(
+            MissionObjects {
+                timers: vec![TimerInfo {
+                    name: b"Clock".to_vec(),
+                    secs: 60.0,
+                    in_time: b"set Saved 1; msg Goals (check 1);".to_vec(),
+                    over_time: b"msg Goals (fail 1);".to_vec(),
+                }],
+                ..MissionObjects::default()
+            },
+            7,
+        );
+        let mut trig = Triggers::with_network(
+            vec![
+                trigger("Saver", &["msg Clock stop;"], 1, None),
+                trigger("Gun", &["msg Ctl (aifreeze 1);"], 0, None),
+            ],
+            net,
+        );
+        let mut door = gate("Room", 0.0, false, "");
+        door.cmds.opening = b"msg Saver trigger;".to_vec();
+        let mut doors: Vec<Door> = Vec::new();
+        let mut turns = vec![TurnDoor::new(1, door)];
+        let mut dl = DelayedStatements::new();
+        let text = |t: &str| vec![t.as_bytes().to_vec()];
+        run_world(
+            &mut doors,
+            &mut turns,
+            &mut trig,
+            &mut dl,
+            text("msg Clock start;"),
+            0,
+        );
+        assert!(use_key(&mut doors, &mut turns, [10.0, 50.0, 30.0], 5_000));
+        run_world(
+            &mut doors,
+            &mut turns,
+            &mut trig,
+            &mut dl,
+            Vec::new(),
+            5_000,
+        );
+        assert_eq!(trig.net.var(b"Saved"), 1.0, "stopped in time");
+        assert_eq!(
+            std::mem::take(&mut trig.net.effects),
+            [Effect::Goal(GoalOp::Check, 1)]
+        );
+        run_world(
+            &mut doors,
+            &mut turns,
+            &mut trig,
+            &mut dl,
+            Vec::new(),
+            70_000,
+        );
+        assert!(
+            trig.net.effects.is_empty(),
+            "the over-time command never runs"
+        );
+        // the removed trigger: gone for good
+        assert!(trig.fire(b"Gun").is_some());
+        run_world(
+            &mut doors,
+            &mut turns,
+            &mut trig,
+            &mut dl,
+            text("msg Gun remove;"),
+            71_000,
+        );
+        assert!(trig.fire(b"Gun").is_none());
+        run_world(
+            &mut doors,
+            &mut turns,
+            &mut trig,
+            &mut dl,
+            text("msg Gun unlock;"),
+            72_000,
+        );
+        assert!(
+            trig.fire(b"Gun").is_none(),
+            "an unlock does not bring it back"
+        );
+        assert_eq!(trig.removed, [false, true]);
+    }
+
     /// DSV-561: a use switch has an enabled entry, turns on by the use key and runs its on command when on, its off
     /// command when off; a switch that starts on runs its on command at the start.
     #[test]
@@ -2586,6 +2888,10 @@ mod script_tests {
                     events: vec![(2, b"msg Final unlock;\r\nmsg Fence off;".to_vec())],
                     unset: Vec::new(),
                 }],
+                lights: Vec::new(),
+                door_dirs: Vec::new(),
+                door_attach: Vec::new(),
+                break_cmds: Vec::new(),
                 timers: vec![TimerInfo {
                     name: b"Clock".to_vec(),
                     secs: 60.0,
@@ -2827,6 +3133,45 @@ mod script_tests {
         let mut l = Triggers::new(vec![trigger("Box", &["x"], 0, Some([0.0; 3]))]);
         l.set_lock(b"box", true);
         assert!(l.touch(&[[0.0; 3]]).is_empty(), "locked");
+    }
+
+    /// DSV-740: with a refire time a trigger fires again while a player stays in its box, each time that much passed;
+    /// a reset keeps the refire time.
+    #[test]
+    fn touched_triggers_fire_again_while_occupied() {
+        let mut t = Triggers::new(vec![trigger("Box", &["msg Door on;"], 0, Some([0.0; 3]))]);
+        t.refire_ms = 1000;
+        let at = [[0.0; 3]];
+        assert_eq!(t.touch_at(&at, 0).len(), 1, "entry");
+        assert!(t.touch_at(&at, 999).is_empty(), "too soon");
+        assert_eq!(t.touch_at(&at, 1000).len(), 1, "again while staying");
+        assert!(t.touch_at(&at, 1500).is_empty());
+        assert!(t.touch_at(&[], 3000).is_empty(), "left");
+        t.reset();
+        assert_eq!(t.refire_ms, 1000);
+        // a trigger whose commands switch a door on and off names that door
+        let w = trigger(
+            "Box",
+            &["msg Wing on;", "delay 2 (msg Wing off); msg Gate lock;"],
+            0,
+            None,
+        );
+        assert_eq!(trigger_switched(&[w]), [b"wing".to_vec()]);
+    }
+
+    /// DSV-740: a door the statements move takes its direction turned by its whole rotation; a gate turned a quarter
+    /// in pitch and a half in yaw and roll moves straight down along its own back axis.
+    #[test]
+    fn turned_direction_uses_the_whole_rotation() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let d = door_turned_dir(Some([-FRAC_PI_2, -PI, PI]), [0.0, 0.0, -1.0]);
+        assert!(
+            d[1] < -0.999 && d[0].abs() < 1e-3 && d[2].abs() < 1e-3,
+            "{d:?}"
+        );
+        let u = door_turned_dir(Some([-FRAC_PI_2, -PI, PI]), [0.0, 0.0, 1.0]);
+        assert!(u[1] > 0.999, "{u:?}");
+        assert_eq!(door_turned_dir(None, [1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
     }
 }
 

@@ -1220,6 +1220,14 @@ pub struct DserverSection {
     /// DC-DEFAULT: DSV-35 (proposed), DSERVER_PIPE.md §12.B. After storing a `@result` the lobby sends
     /// `gain <uid> <exp> <gp>` lines to the game server.
     pub send_gain_lines: bool,
+    /// DC-DEFAULT: DSV-671 (proposed; OWNER REQUEST 2026-12-07). The game server's match recorder writes one file per
+    /// match into this absolute folder (made when missing); empty = off. Each game server reads it itself (the
+    /// lobby's environment reaches the servers it starts; a host agent's servers follow the host's own setting).
+    pub record_dir: String,
+    /// DC-DEFAULT: DSV-673 (proposed). All recordings of the folder together, in MiB (the oldest go first).
+    pub record_max_mb: u32,
+    /// DC-DEFAULT: DSV-673 (proposed). One recording, in MiB (the rest of a longer match is not recorded).
+    pub record_file_mb: u32,
 }
 
 impl Default for DserverSection {
@@ -1238,6 +1246,9 @@ impl Default for DserverSection {
             echo_own_rotation: false,
             loadout_tokens: true,
             send_gain_lines: true,
+            record_dir: String::new(),
+            record_max_mb: 1024,
+            record_file_mb: 64,
         }
     }
 }

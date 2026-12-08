@@ -146,6 +146,15 @@ Draw rule (cshell+0x8a420): an entry is drawn while its caption and icon element
 valid; the health-bar element is drawn only when `mode_class` = 5 **and** the entry team differs from the marker's
 own team (+0x2c). So AI enemies need a team value different from the players' team (GM-MODES §6.2, unchanged).
 
+- **What a 2009 client shows above an ordinary AI (feat-fireteam-client3):** exactly what the create's caption
+  allows (above): with an empty caption nothing (no caption, no rank icon, no bar); with any text the text, the
+  `npc_rank` icon and, in class 5 for another team, the bar. The client has no display-name lookup of its own for an
+  AI: it loads the `[AIModel<n>]` key `AIName` into its model table (3.3) but no use of it was found, and the values of
+  that key are internal row identifiers (OBSERVED: ROM, equal to the row's own `Name` on 11 of the 12 rows). The only
+  display texts for AI in the ROM's co-op data are the GMS name table's (3.1: a boss name, empty trigger-boss and extra
+  names, goal-set prefixes); which text, if any, a 2009 server sent for an ordinary AI is not known (no capture).
+  DeCombat sends a caption for the boss only (DSV-695).
+
 Radar and overview map: both are keyed by the engine object; a second add for the same object updates team and
 kind (cshell+0xb8870 when the key exists: entry +0x114 team, +0x04 kind, +0x128 the second object argument).
 
@@ -232,6 +241,11 @@ The S2C §8.3 table lists 0x1d and 0x22 as "nothing"; they read nothing but do a
   of tracker 1); two bodies with 43 and 71 nodes whose child models have 102 and 148 clips, no blend sets, none of
   the player stand / walk keys and another key at socket index 2 (`63ad83c0cd2ff3bf/5`, `a39e9d9816a99fc0/4`). For
   these a server must take clip indices from that body's own child model and cannot assume socket 2 is a hand.
+  Added 2026-12-07 (OBSERVED: ROM rig read, `coop_infected_rom` kinds test): those two body files themselves name the
+  upper- and lower-body weight sets at the player's indices (0 and 1), so the player's three-tracker form has its
+  weight sets there; the "no blend sets" above is their child models'. Their rows also name a special death clip
+  (`UseSpecialDeathAni`), a key the player child holds too. Which own clips a 2009 server streamed for them is not
+  known (V-FT-14, DSV-692).
 - **Model block:** the client renders what the create's model block names (SESSION_B §3.4, §3.5.1). The AI rows
   carry `ModelFile`, `Skin0`, `Skin1`, `RenderStyle0`, `RenderStyle1`, `AttachFace` and `AIFace` (an `[AIFace<n>]`
   row with its own model); the server builds the block from them and announces the files first (as for players).
@@ -301,6 +315,15 @@ then the formatter) and shows it on `hud_target_name`; the string is a "respawns
 to mode 1 (no count) when the stored `b - 1` is negative, else shows the count element. So `b` = the lives the
 player has including the current one, and the text shows the respawns left after it.
 
+**Correction (fireteam-hud, DISASM): the 2009 client never draws that count.** The text goes to the death
+panel's control +0x94 (element method table VA 0x3d9d34), and cshell+0xca6d0 sets the text only when +0x94 is not
+null; the panel's create cshell+0xc9830 makes +0x8c (the "no more respawns" picture), +0x90 (a bonus picture) and
++0xa0, but never +0x94, and its layout cshell+0xca9a0 reads the count's font, size, colour and place keys and drops
+them. What 2009 shows: while the own state is 2 in class 5 the draw cshell+0xcbb00 (cshell+0xcbdd4..0xcbe1d, also
+when the panel itself is skipped) draws +0x8c / +0x90; cshell+0xcbea0 selects mode 1 of cshell+0xca780 (the
+"no more respawns" picture) when the stored `b - 1` is negative, else hides +0x8c and +0x90. So with `b` = 0 the
+picture shows; with lives left nothing extra (DeCombat adds a count line, CLI-1964).
+
 **Re-arm:** cshell+0x5df50 (PROVEN) acts only when the own player state (`local_player`+0x30) is 2, 3, 5 or 6
 (the dead and observer states of S2C §4.1) **and** `a` equals the own record's +0x1f8 (just written as `b`, so
 `a == b`): it starts the 7000 ms respawn wait (+0x44c tick, +0x450 = 7000, +0x454 = 1), shows the 7.0 s countdown of
@@ -363,18 +386,143 @@ only: some look like paths, some like plain text). Slice 1 sends no goals and th
   0x76a60 -> +0xe8, 0x76aa0 -> +0xf4, 0x76a90 -> +0xec, 0x76a70 -> +0xf0, and cshell+0x76a80 -> +0xe4 with
   `c1 - c5 - c4`), and the panel counts them up (cshell+0x79350..0x796a3). The panel's labels are the layout keys
   of kills, mission score, survival score (with a remaining-life multiplier picture), time score (minutes and
-  seconds) and total; which field is which label is UNPROVEN (V-FT-11).
+  seconds) and total. **Which field fills which row (DISASM cshell+0x791e0, the panel's update, and the digit
+  setters cshell+0x783d0..0x78c70):** +0xe0 the kills row (3 digits), +0xe4 the mission score row, +0xe8 the one-digit
+  multiplier after the "x", +0xec the survival score row, +0xf0 the time in **milliseconds** (shown as minutes and
+  seconds after / 1000), +0xf4 the time score row, +0xf8 the total row (8 digits each, leading zeros hidden). So
+  `c1` = total, `c2` = kills, `c3` = lives multiplier, `c4` = time score, `c5` = survival score, `c6` = mission time
+  in ms, mission score = `c1 - c5 - c4` (V-FT-11 now DISASM; a capture would still confirm the look).
+- Timing (DISASM): class 5 arms the panel with cshell+0x76db0(1, `panel_ms`) (cshell+0x4a9bb); the update opens it
+  once `panel_ms` passed (cshell+0x76bb0(1): the banner). From the opening, after the layout's first time the mode
+  picture; then one layout step each: kills + mission score, multiplier + survival, time + time score, total; one
+  more step: the names (banner 0 only). Values count up over the step less 50 ms (cshell+0x79350..0x796a3).
+- Closing (DISASM): 0x48 calls cshell+0x76db0(0, 0) (cshell+0x4ab30..0x4ab38) and so cshell+0x76bb0(0), which hides
+  every part; 0x44 and 0x45 do the same (S2C §2.1.1). A server must send 0x48 only after the last row it wants seen.
+  No other code reads the panel's state (its global is referenced only by cshell+0x45c30 and cshell+0x49a40): the
+  rest of the HUD is not hidden while it is up.
 - 0x65 in class 5 adds `[c1:u32][n:u32] n x [bool1] [c2:u32][c3:u32][c4:u32]` to the record (S2C §3.4). The meaning of the `n x bool1` flags is unknown (gap G-8, no
-  evidence); slice 1 sends `n` = 0.
-- `win_team` of 0x46 in class 5 (gap G-7): the class-5 branch does not use it for a banner (S2C §2.1.2) and no visible effect of its value was found; slice 1 sends 1 on
-  success, 2 otherwise (FT-S8).
+  evidence); slice 1 sends `n` = 0. What the client shows of `c1` / `c3` / `c4` and what a server sends in them: 2.6.1.
+- `win_team` of 0x46 in class 5 (gap G-7): the class-5 branch does not use it for a banner (S2C §2.1.2) and no effect of its value inside the 0x46 handler was found (its use: the result screen's mark, 2.6.4); slice 1 sent 1 on
+  success, 2 otherwise (FT-S8); since DSV-694 the stage code (the result screen's mark, 2.6.4).
 - The final match result screen (screen 7, cshell+0x1326b0 / 0x130220) has a class-5 variant (a completion mark
-  picture and CRes string 0x1896 when the co-op data flags completion); not traced further (UNPROVEN).
+  picture and CRes string 0x1896 when the co-op data flags completion). Its co-op window, title and rows: 2.6.1; its
+  mark (complete, failed or timed out): 2.6.4.
+
+### 2.6.1 The result screen's co-op window (feat-fireteam-client2; PROVEN where cited as C, DISASM where noted)
+
+- **Window and list (PROVEN cshell+0x132b80):** in class 5 the result page's window 0 (the two team lists) is hidden
+  and window 1 shown; the one list is window 1 control 0xb (stored at screen +0x1294); window 1 control 1 takes the
+  picture whose path the client shell holds at +0x16e61.
+- **The title picture is the 0x45 mode caption (PROVEN cshell+0x49a40, cshell+0x47120, cshell+0x7b370):** the 0x45
+  intro's `mode_caption` (read for classes 5, 6, 9, 11; S2C §2.1.1 row a) is copied to +0x16e61 (260 bytes) and, in
+  class 5, drawn as a picture by `hud_coop_score` at the `[CooperativeMode]` keys `OperationNamePos` /
+  `OperationNameRect`. Nothing else writes +0x16e61 (the shell's reset clears it, cshell+0x41820). So the title of
+  the co-op result window is whatever picture the server named in its last 0x45; an empty caption leaves an empty
+  picture. Which ROM value a 2009 server sent is not shown (no capture); the co-op GMS objective rows carry a
+  `MapName` value naming a co-op score-board operation picture (OBSERVED: ROM, value kind only), the natural
+  candidate (PLAUSIBLE; DeCombat's choice is DSV-685).
+- **Where the in-match picture lives (feat-fireteam-client3):** cshell+0x7b370 makes the picture once (kept at
+  object +0x88; a later 0x45 only reloads its texture) and adds it to the container at object +0x80 (EVIDENCE
+  cshell+0x7b370). The same container receives the `[CooperativeMode]` `ScoreBoardBackTex` picture and the board's
+  row parts (EVIDENCE cshell+0x7d0d0, cshell+0x7ae70; its teardown cshell+0x7e730), and the row texts use the
+  `Player_*Pos` keys (EVIDENCE cshell+0x7b910). That these functions share one object is PLAUSIBLE (adjacent
+  functions, the same +0x80 / +0x88 fields; their `this` is not shown in the C). So the operation name is a part of
+  the co-op score board, not of the always-on HUD; when that board is on screen was not traced. DeCombat's client has
+  no class-5 score board yet (no `ScoreBoardBackTex` use), which is why the picture is never drawn in a match; the
+  next step is that board, not a HUD element.
+- **Rows (PROVEN cshell+0x137720, cshell+0x134b80):** the rows are filled from the live roster records at the focus;
+  team 1 goes to the list at +0x1294 (team 2 to +0x1298, which class 5 does not set up). Each row is built by
+  cshell+0x130220, which marks the row as a co-op row when the class is 5 (row +0x170; DISASM cshell+0x13161b reads
+  it) and then takes the co-op bar texture / rectangle keys for the own row. The sort (cshell+0x135dd0) is record
+  +0x68 greater, +0x6c greater, **+0x1f4 greater**, kills greater, deaths smaller, experience gain greater.
+- **The four co-op columns (DISASM cshell+0x1315c0, C cshell+0x130220, cshell+0x137720):** besides the name, kills,
+  deaths and mission (`v64`) texts of every row, the row has four more text controls (+0x138, +0x13c, +0x140,
+  +0x144), placed at the co-op offset keys of the result section in this order: total combo, kill record, lifetime
+  record, total score. Their values: +0x138 `%d` of record +0x208, +0x13c `%d` of record +0x200, +0x140 the record
+  +0x1fc milliseconds as hours : minutes : seconds in two digits each (a dashed form below 1), +0x144 `%d` of record
+  +0x1f4. The co-op row reads its other offsets (bar, level icon, name, clan, kills, deaths, mission, experience,
+  level-up, flag, clan mark) from co-op keys too, except the place number (the plain key).
+- **Writers of those record fields (PROVEN cshell+0x2c430 at cshell+0x2e388..0x2e495, S2C §3.2.1 row 21, §3.5):** +0x208 only the
+  0x65 co-op block `c1`; +0x200 only the 0x6b field 21 `m4:u16`; +0x1fc the 0x6b `m3` and the 0x65 `c4`; +0x1f4 the
+  0x6b `m2`, 0xd7 sub 1 `points` and the 0x65 `c3`. The 0x65 co-op block is read only in class 5 (the `n` flags
+  between `c1` and `c2` are read and dropped). So a server fills the columns with 0x65 `c1` = total combo, `c4` =
+  longest lifetime in ms, `c3` = total score, and 0x6b `m4` = kill score (`m3` / `m2` as the same values). The
+  header texts of the page name the columns (OBSERVED: the result page drawn from the user's ROM).
+
+### 2.6.2 What the client does during a cut scene (feat-fireteam-client2; PROVEN where cited as C, DISASM where noted)
+
+A co-op cut scene reaches the client as a live world camera (UDP_SESSION_2009_B §3.3; the client side is CLI-240 /
+CLI-610). What the 2009 client changes while that camera is live:
+
+- **The view and the weapon (PROVEN cshell+0x1f50b0):** the camera's kind byte sets the letterbox flag of the
+  interface (global +0x532c := byte == 1), the camera's field of view is applied, and the first time (+0x8c clear)
+  the view state is switched (cshell+0x1f3590 with 1, cshell+0x22d260 over the elements of the object at +0x18, the
+  model LOD offset console line); +0x8c is then set so this runs once per shot. The weapon being hidden during the
+  shot is CLI-240's reading of the same function.
+- **The letterbox, then the HUD (PROVEN cshell+0x1b7320, cshell+0x1b6120):** the interface's frame draw calls the
+  letterbox draw (cshell+0x1b6120: the bars fade in and out over two configured times, sized by
+  `LetterBoxPercent`) and, after it, in the playing state, the HUD draw and the cursor / crosshair pass
+  (cshell+0x1b5e40). Nothing on that path tests the letterbox flag or the camera, so **the HUD stays drawn, over
+  the bars**, during a cut scene (the HUD's own elements were not each read for a camera test; none was found by
+  a search of the flag's only reader). DeCombat's client already does this (CLI-1972).
+- **Characters:** the 0xc9 sub 7 `[flag:bool1]` (cshell+0x31490 case 7 -> cshell+0x1f0c20) sets the local player's
+  +0x268, which only the camera shot's smoothing branch reads (DISASM cshell+0x1f86bd, cshell+0x1f8972): it is a
+  camera flag, not a character switch. No client path that hides the characters for a cut scene was found, so the
+  `hidecharacter` statement's effect on a 2009 client stays unknown (DSV-582 stays: logged only).
+- **Mission timer:** the 0xc9 sub 4 `[on:bool1][secs:f32]` (cshell+0x31490 case 4) starts the mission timer with
+  `secs` or clears it. The world statement `cooptimer on|off` carries no seconds; which value a 2009 server put in
+  `secs` is not shown, so the statement is still logged only (DSV-688).
+
+### 2.6.3 How a light group is switched on a client (the blackout; feat-fireteam-client2)
+
+- **No engine message (PROVEN UDP_SESSION_2009_B §2.4):** none of the engine's server-to-client ids (4..23) carries a
+  light group; the render light groups' colours change only through the client engine.
+- **The engine's switch is a client-interface call (PROVEN engine+0xfe7b0, engine+0x10bb80, engine+0x17afb0; DISASM
+  engine+0xf6a90):** the client interface table filled by engine+0xfe7b0 has at +0x118 a function (engine+0xf6a90,
+  no C) that passes `(group id, colour pointer)` to engine+0x10bb80, which walks the render world and its nested
+  worlds and for each calls engine+0x17afb0: the light group whose id matches gets the three colour floats and the
+  world's lightmap-dirty flag (+0xf1) is set, so the next frame rebuilds the lightmaps with the group's new colour
+  (engine+0x17cd90 -> engine+0x17bd00 -> engine+0x17b6d0, RENDER_2009 §6.2). A colour of black switches the group's
+  light off.
+- **So the switch reaches the client as game data:** the client game code (CShell) makes that call when the server's
+  game code tells it to. Which game message (a shell message or an object's special-effect message) carried a light
+  group's state in 2009, and which CShell site calls the slot, was not found: a CShell call through the interface's
+  +0x118 slot exists (DISASM cshell+0x1a0cee, in a function without C, three arguments pushed), but what feeds it
+  is not traced. Until it is, no server message is proposed (DSV-683 stands; the client proposal is CLI-1973).
+
+### 2.6.4 The result screen's co-op mark (feat-fireteam-client3; PROVEN where cited as C, DISASM where noted)
+
+- **The pick (PROVEN cshell+0x1326b0):** the result screen's winner step, called at the screen's focus for every class
+  except 6, 9 and 0xb (cshell+0x137dd0, with three values from a getter of the client shell's result holder; the
+  third is stored at screen +0x12bc), has a class-5 branch: a switch over that value sets the mark picture of the
+  co-op window: 2 the complete picture (and, when a flag of the session information is set, CRes string 0x1896 is
+  formatted into the screen), 3 and 4 the failed picture, 5 the timed-out picture, **any other value the timed-out
+  picture**; the screen's entry sound is 0xf (win) for 2 and 0x10 (lose) for 3, 4 and 5 when none is set yet. The
+  three picture paths are pushed by the instructions at cshell+0x13274e, 0x1327b7 and 0x1327be (DISASM: `push imm32`
+  of each path's address; instruction addresses, the function is in C). The team classes compare the value with the own team (equal: the win picture and sound,
+  0: the draw picture, else the lose picture).
+- **The mark is window 1 control 0** of the result page (OBSERVED: the page drawn from the user's ROM: the co-op
+  window's control 0 is a 330 x 96 picture over the list, the layout giving it the complete picture), so a client that
+  never runs the pick shows the complete picture after every mission (DeCombat before CLI-1975).
+- **Where the value comes from is not traced:** the getter is a virtual call (shell slot +0xac, then slot +0x9c with
+  three out-arguments). The 0x46 case of the message dispatcher (EVIDENCE cshell+0x49a40) does not store `win_team`
+  in an object; it stores the next byte, `wins_team1` (GAME_MESSAGES_2009_S2C §2.1.2). DISASM: the three byte reads at
+  cshell+0x4a685, 0x4a692 and 0x4a69f go to the stack bytes +0xd (`win_team`, cshell+0x4a688), +0xe
+  (`wins_team1`, cshell+0x4a69b, written as `[esp+0x12]` while one push is on the stack) and a register
+  (`wins_team2`, stored at +0x6c, cshell+0x4a70a). Byte +0xd is passed to the
+  log call (cshell+0x4a6b3, `[esp+0x15]` with two pushes on the stack) and, on the branch of the classes other than 5,
+  to cshell+0xc1a50 and cshell+0x7caf0 (cshell+0x4a9c4..0x4a9da); nothing else reads it. Byte +0xe is the one stored:
+  in the shell object at +0x68 in every class (cshell+0x4a6f7..0x4a702), in the dispatcher's object at +0x9a78
+  (cshell+0x4a983..0x4a98f) and, outside class 5, at +0x138 of another object (cshell+0x4a8f8..0x4a903). In the C
+  the two bytes are both bytes of one stack variable `uStack_9b4`, which is why the C appears to store `win_team`
+  (C line `*(DAT_37560cbc + 0x68) = uStack_9b4._2_1_` is byte +0xe). The value set 2 / 3 / 4 / 5 is the co-op block's `stage` set (2.6), so a 2009 server
+  PLAUSIBLY sent the stage code as the winner value too. DeCombat's client takes the last 0x46 co-op `stage`
+  (CLI-1975) and its server sends the stage code in `win_team` as well (DSV-694).
 
 ### 2.7 Class-5 switches found (index)
 
-cshell+0x8a420 (NPC bar), 0x9d4a0 (no kill feed), 0xcbea0 (respawn-count text), 0x96b30 (`hud_health` extra
-elements), 0x7caf0 (co-op score banner), 0x1326b0 / 0x130220 (result screen), 0x5df50 and 0x60ac0 (respawn),
+cshell+0x8a420 (NPC bar), 0x9d4a0 (no kill feed), 0xcbea0 (no-more-respawns picture; the count text is never created, 2.2), 0x96b30 (`hud_health` extra
+elements), 0x7caf0 (the co-op score board's forced flag, 3.7), 0x1326b0 / 0x130220 (result screen), 0x5df50 and 0x60ac0 (respawn),
 0x2c430 and 0x49a40 (message layouts), 0x81930 (a co-op caption element). Consistent with GM-MODES §3, re-found
 by a search of both forms of the class field.
 
@@ -476,6 +624,131 @@ Map18 world; the placed AI character's body-row property `f406ea5ca130ffb5/13` e
 `c969c8aa86333373/9` (the same key as the weapon socket name) equals a `[Weapon<n>]` `Name` (260 / 260 and 8 / 12); a real health-maximum property `b6973b50181c00cf/12` is on
 all; a template bool `0575f29df888a27e/8` is set on 260 / 8. Slice 1 reads them by hash (`world::coop_objects`).
 
+**The basement door's dark back face (feat-fireteam-client2; OBSERVED: ROM render data, printed by a local probe, not
+kept).** The round-11 rotating door of the Cabin Fever basement is a nested render world of 12 triangles, all in the
+lightmap bucket (14) with one 64 x 16 lightmap: the face toward the cabin side (normal -z) reads texels of 29..71, the
+two narrow side faces 0..11, the top and bottom 0..5, and the face toward the basement (normal +z) **0 in every
+texel**. A moved world model is drawn by the section renderer under the object's transform (RENDER_2009 §5.1 step 6,
+EVIDENCE engine+0x1a9610) with its own lightmaps, so when the door has turned past a right angle toward the viewer
+that face is black in the 2009 renderer too; the black face of a moving door is the map's baked data, not a lighting
+fault of the client. DeCombat draws it the same way (REN-62); no change. Whether the 2009 lightmap baker ran with the
+door closed is not known.
+
+### 3.5 Statements to effect, explosion and sound objects (finding 2026-12-07)
+
+What the 2009 server sent when a world statement switched one of these on is not in any capture (the reference
+stack has no co-op; no co-op capture exists). What the specs do settle:
+
+- **The client does not run the statements itself.** It scans the world's objects for light classes only (3.3,
+  `FMT_DAT85.md`, engine+0xcea90), so effect, explosion and sound objects (and the commands that switch them) exist
+  on the client only as the server sends them. "Nothing sent, the client does it" is ruled out.
+- **Effects** reach the client only as shell object messages (`UDP_SESSION_2009_B.md` §7, §8: the engine has no
+  effect message). The one form a real client accepted for a world effect is the placed-effect object (kind 0, type
+  0x64 + its text, B §3.5.1, REFERENCE). DeCombat creates that object for `on` and takes it away for `off`, a hide
+  or a removal (DSV-693, the death-effect path of DSV-117 / DSV-118). PLAUSIBLE.
+- **Explosion objects** are never created on the client (B §3.5.1: never created). DeCombat sends the blast record
+  of a thrown round's blast (S2C §8.2, REFERENCE) with the area damage the object's properties give (DSV-119 /
+  DSV-693). PLAUSIBLE.
+- **Sound objects:** the switched-on ones of a world travel as tracked sounds of the world-load group
+  (`AUDIO_2009.md` §14.1, REFERENCE). How a sound object switched on (or killed) later by a statement reaches the
+  client is open there (§14.2 "Open"); DeCombat sends nothing for it. Desert Thunder has two such statements (the
+  vehicle engine's `kill`, the ending sound's `on`), the round world one per cut scene (rounds 11, 16, 20).
+- Still skipped and not decided by any spec: the target triggers (WP_ objects: AI target markers; server state, not
+  on the client), the props' `visible` / `remove` (the laptops of the sub-missions: whether the 2009 server created
+  props is open), the key framer of the ending camera, the world properties' `farz`.
+- **Drawn on DeCombat's own client (OBSERVED 2026-12-08, headless DeCombat client, Cabin Fever Hard from round 11):** the
+  round-11 cut-scene effect object reaches the client and its group exists in the client's effect library; the frames
+  at its creation show the cut scene (camera at the door, the door breaking open, the round's boss stepping out). Of
+  its keys the client draws the model, sprite and camera-shake keys; its trail keys (8 of 22 in the round-11 group, 14
+  of 31 in the Hard round-15 group) are skipped, as every trail key is (the client has no trail key type yet: a client
+  gap, not a server one). The Desert Thunder trap floors' explosion group has no trail keys.
+
+### 3.6 The way to the Desert Thunder hostage room (finding 2026-12-08; OBSERVED: ROM, the world's statements and objects read at run time)
+
+- **The stair doors.** The four pairs of rotating doors of the two stairwells up to the hostage floor start locked.
+  Four of their halves carry a locked command (run when a player presses use at the locked door, DSV-560): it fires a
+  logic trigger (a 16-unit cube under the level, no player can enter it) that unlocks the **other** stairwell's two
+  doors, enables that side's AI volumes and spawns its upper-floor AI. Nothing else in the world fires those triggers.
+  DeCombat runs the locked command on use (DSV-560); the test below shows the other side unlocked.
+- **The upper floors are traps.** Each upper floor between a stairwell and the hostage floor is a named world model,
+  solid at the start (not in the level model, so a navigation grid over the level model alone shows the hostage
+  floor as an island). A player box across each floor's only passage (a laser) drops that floor when entered: the
+  floor and its partner model are removed, a debris model under it becomes solid, a kill volume runs for 3 s, the
+  other floor's box is locked and its laser and sensor removed. A breakable sensor on one floor fires that floor's box
+  when shot. After a floor fell, its debris is a ramp from the ground floor up to the hostage floor.
+- **So a player finishes the map** by unlocking a stairwell (use at a locked stair door), dropping a floor (shooting
+  the sensor, or walking into a laser and falling with the floor) and climbing the debris, or by crossing the floor
+  whose laser the drop of the other one removed, then the double door and the hostage door (its opening statement
+  moves the goal list, DSV-690). Test `rom_desert_thunder_stair_doors_open_from_the_other_side_and_a_way_leads_to_the_hostage_door`
+  (`coop_mission_rom.rs`): the use at a locked stair door unlocks the other side's four doors; with the sensor broken
+  no trap box stays armed; a grid walk over the level model and the models solid at that moment, kept out of armed trap
+  boxes, leads from the first checkpoint to the hostage door through unlocked doors only, and the use key there moves
+  the goals. Since round 5 that grid also holds the world's player clips (blocker polygons, DSV-760). Not checked:
+  the client's own collision with the debris model.
+- **The wall before the first checkpoint (finding 2026-12-08, round 5; DSV-760).** The "invisible wall" a walking
+  client met at z about -5650 is not a stage gate: no door, turning object or switched model stands there. It is the
+  world's player clips, a fence of upright blocker polygons across the open ground with one opening, which every client
+  collides with (MOVEMENT_2009 §9.6; DeCombat's client too, `dc_sim::from_world::collision_world`). The server's own
+  trace model holds no clips, so a walk planned over it (the round-4 step file) ran into the fence beside the opening.
+  The first stage's goal is completed by entering the first checkpoint box behind the two use doors past the opening
+  (the box's statements complete goal 0 and add goal 1); no kill is needed, so the AI alive limit does not matter for
+  it. Nothing on the server changes. Test `rom_desert_thunder_first_wall_is_the_player_clips_and_their_opening_leads_to_the_checkpoint`
+  (`coop_mission_rom.rs`): upright clips stand in the open between the start and the checkpoint, no turning object or
+  gate stands at them, and a grid walk over level, gates and clips reaches the checkpoint, whose box completes stage 1.
+
+### 3.7 The co-op score board (finding 2026-12-08; built in DeCombat in round 5, CLI-1977..1979)
+
+- **It replaces the ordinary board in class 5 (EVIDENCE cshell+0x61e40):** the per-frame update reads input action
+  0x5e (the score key) and two dwords of one shell object at byte offsets +0x4c0 and +0x4f8 (the C indexes an `int`
+  pointer: `[0x130]`, `[0x13e]`; DISASM cshell+0x62898, 0x628a2; what they stand for was not traced). Key down and
+  both zero: in class 5 it calls the co-op board's show (cshell+0x7d530 with 1), in every other class the ordinary
+  board (cshell+0xc28e0 with 1); otherwise the same calls with 0.
+- **Show and hide (EVIDENCE cshell+0x7d530, cshell+0x7cac0):** with the board's forced flag (+0x10) clear, a press
+  that finds it not open (+0x50 clear) sets +0x50, shows the container (+0x80, its vtable +0x9c with 1), refreshes the
+  board's caption line (cshell+0x7b1f0) and plays the sound named by the client key `ScoreWndOnOffSound`; a release
+  that finds it open clears +0x50 and hides the container (no sound on the release). With the forced flag set the
+  board is shown whatever the key (no sound).
+- **The forced flag is never set (EVIDENCE cshell+0x7caf0, cshell+0x49a40):** cshell+0x7caf0 returns at once outside
+  class 5; with 0 it clears +0x50 and +0x10 and hides the board, with 1 it stores the tick count and sets +0x10. It has
+  four callers (the C of the whole client): the board's creation cshell+0x7d0d0 and the 0x44, 0x45 and 0x46 cases of
+  the message dispatcher cshell+0x49a40 (the dispatcher of the match messages, not a handler). Their pushes (DISASM):
+  the creation 0, 0 (cshell+0x7d4e0..0x7d4e4: `push ebp` twice, the register the C of cshell+0x7d0d0 shows as 0); 0x44 0, 0 (cshell+0x49d5c..0x49d60); 0x45 0, 0 (cshell+0x4a59a..0x4a59e);
+  0x46 1 and the `win_team` byte (cshell+0x4a9d7..0x4a9da), only on the branch of the classes other than 5 (cshell+0x4a98c
+  `cmp edi, 5`), where the function returns at once. So 0x44 and 0x45 close the board; the 0x48 case does not call
+  it (it calls cshell+0x76db0(0, 0), cshell+0x4ab30..0x4ab38). In class 5 the 0x46 case calls cshell+0x7cac0 with 0
+  (cshell+0x4a9b4..0x4a9b6), which hides the container and leaves +0x50 set (the key must go up and down again to
+  show it). Both 0x46 branches then call cshell+0x76db0 (the co-op result panel): with 1 and the panel time in class 5
+  (cshell+0x4a9bb..0x4a9c0), with 0, 0 otherwise (cshell+0x4a9df..0x4a9e9).
+- **Its parts (EVIDENCE cshell+0x7d0d0):** once per match: the container from cshell+0x7b650 with the
+  `[CooperativeMode]` `ScoreBoardBackTex` picture at the ordinary board window's place and size (the HUD set's
+  window keys, cshell+0x51f60 / 0x51fd0); the HUD set's score picture (cshell+0x521f0) at the result mark's place and
+  size (cshell+0x52180 / 0x52110); the column header (cshell+0x7ae70: for each column a `[CooperativeMode]` `Pos_*`
+  point and `StringID_*` string id, columns name, clan, kill, death, mission, best life time, best kill, play points,
+  in the header font of the HUD set); the own row's bar (the same texture, `Player_SelectMeRect`); a text control at
+  the HUD set's `MyServerInfo*` keys for the caption line. The caption line (cshell+0x7b1f0) is two client texts and a
+  number (a field +0x7c of a shell object, plus 1) joined (which texts: not traced; DeCombat does not draw it). The
+  operation picture is added to the same container (§2.6.1, cshell+0x7b370).
+- **The rows (EVIDENCE cshell+0x7b910, cshell+0x7d980, cshell+0x7e5d0, cshell+0x7ea90):** one row control per player
+  with the `[CooperativeMode]` `Player_*Pos` points (the same key texts the ordinary board reads in the HUD set):
+  place number, level icon (the HUD set's level size), name, clan mark, clan name, and centred kill, death, mission,
+  best life time (hours : minutes : seconds), best kill and play points (groups of three digits joined by a comma
+  the function writes itself). The rows are sorted by play points (greater first), then kills (greater), then deaths
+  (smaller). Each row has a state byte (+0x7dc, written by cshell+0x7ea90 from an argument cshell+0x2c430 passes):
+  rows with 1 get a place number and are placed, at most 12, at the HUD set's row origin (cshell+0x53100) plus the
+  row step (cshell+0x53170) per place, relative to the window (DISASM cshell+0x7da1c..0x7da31: x from the origin's
+  +0x28, y from its +0x2c plus the step times the place index); rows with 3 go to a second list at the origin held at
+  +0x40 / +0x44 (x / y, same step, at most 12, cshell+0x7da57..0x7da6b) with most of their texts hidden (cshell+0x7a280); a row with any other value is
+  hidden (cshell+0x7d980). What the values stand for was not traced. The own row gets the bar at (x - 2, y + 1)
+  (DISASM cshell+0x7dbfc..0x7dc47; width the word +0x9c, set to 286 at the creation, height 28.0), colour
+  0x4cffffff; a dead row draws every text in the dead colour.
+- **DeCombat (CLI-1977..1979):** `dc-client` `hud::coopboard` draws it in class 5 instead of the two-team board, with
+  these rules (open on the press with the board sound, closed on the release, hidden by 0x46, closed by 0x44 / 0x45,
+  left by 0x48); every roster row counts as state 1 (DeCombat's co-op roster holds only the match's players; CLI-1977);
+  the row values are the roster's kills and deaths, the 0x6b mission value and the result screen's total score, kill
+  score and longest lifetime (CLI-1977: the 0x6b handler's arguments to the board are not mapped one by one). Before:
+  the score key showed the ordinary two-team board (Alpha and Bravo halves) in a Fire Team match (OBSERVED on DeCombat's
+  own headless client 2026-12-08).
+
 ## 4. Validation items V-FT-n and grade summary
 
 ### 4.1 Capture items (none exists; the reference stack has no AI)
@@ -495,10 +768,10 @@ All need a DeCombat server sending the forms of this spec to the real client in 
 | V-FT-8 | type 0x06 shot effect with an AI shooter | muzzle flash and tracer from the AI (1.8) |
 | V-FT-9 | 0xd7 sub 2 with `b` = 3, 1, 0; die each time | respawn text `b - 1`; 0x89 after 7000 ms only while `b` > 0 at the death (2.2, 2.3) |
 | V-FT-10 | 0x6b `m1` = 2 and no sub 2; die | the 0x6b path arms (2.1) |
-| V-FT-11 | 0x46 class 5 with six distinct values and `stage` 2, 3, 5 | label of each value, banner per stage (2.6) |
+| V-FT-11 | 0x46 class 5 with six distinct values and `stage` 2, 3, 5 | the look of each row and banner (2.6; the field-to-row mapping is DISASM) |
 | V-FT-12 | 0xc9 sub 1 with `a` 1, 2; sub 2 / 3 texts | stage display; caption element source (2.4) |
 | V-FT-13 | 0x7d `goal` 0, 1, 2 | the mode / difficulty picture (2.1) |
-| V-FT-14 | one of the non-player bodies (43 or 71 nodes) with its own clips | animation with three trackers vs one (1.8) |
+| V-FT-14 | one of the non-player bodies (43 or 71 nodes) with its own clips | animation with three trackers vs one (1.8; the bodies' weight sets sit at the player's indices, DSV-692) |
 | V-FT-15 | AI with an empty name | no caption and no bar, radar icon still shown (1.4) |
 | V-FT-16 | 0xdb sub 3 to a dead player | the "everyone died" token prompt (2.5) |
 
@@ -519,10 +792,10 @@ All need a DeCombat server sending the forms of this spec to the real client in 
 | HUD entries removed only by 0x6c / 0x65 | PROVEN; effect of stale entries UNPROVEN |
 | no kill feed in class 5 | PROVEN |
 | class-5 respawn armed only while own +0x1f8 > 0; 0x6b `m1` and 0xd7 sub 2 `b` write it | DISASM / PROVEN |
-| `b - 1` shown as respawns remaining (CRes 0x5a0) | DISASM (call), OBSERVED (text meaning) |
+| `b - 1` formatted as respawns remaining (CRes 0x5a0) | DISASM (call), OBSERVED (text meaning); never drawn: no +0x94 control (DISASM, 2.2) |
 | re-arm needs `a == b` and a dead or observer state | PROVEN |
 | result `stage` 2 / 3-4 / 5 = complete / failed / time-out banner | PROVEN (key order) |
-| six result values: field targets | DISASM; labels UNPROVEN |
+| six result values: field targets and rows | DISASM (cshell+0x4a734..0x4a8f6, cshell+0x791e0) |
 | 0x7d `goal` = mode picture index; = difficulty | PROVEN / PLAUSIBLE |
 | client does not read the AI tables, the GMS beyond world and mission name, or non-light world objects | PROVEN |
 | AI body structure counts, class counts | OBSERVED: ROM |
@@ -575,7 +848,7 @@ DeCombat choice (FT-S rows of the dserver-fireteam section of `DC_DEFAULTS.md`, 
 | G-4 what "hidden" means for a character | 1.7 | none (UNPROVEN, V-FT-6) |
 | G-5 no AI death clip | 1.8 | none |
 | G-6 `MissionList<k>` value kinds | 2.4 | OBSERVED: ROM (value kinds only) |
-| G-7 `win_team` of 0x46 in class 5 | 2.6 | S2C §2.1.2 |
+| G-7 `win_team` of 0x46 in class 5 | 2.6, 2.6.4 (DSV-694: the stage code) | S2C §2.1.2; EVIDENCE cshell+0x1326b0 |
 | G-8 the `n x bool1` flags of 0x65 | 2.6 | none |
 | G-9 the co-op row's default map | 2.1 (paragraph under the table) | OBSERVED: live round 1 log |
 | G-10 `LifeCount` vs `MaxLifeCount` | 3.1 | names only |

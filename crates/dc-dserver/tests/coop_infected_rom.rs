@@ -679,3 +679,121 @@ round {:?} at {} s",
         "two kinds rush from farther: {done:?}"
     );
 }
+
+/// The infected kinds' special rows, one per kind (DSV-692): what its brain row sets off at its death (a blast, thrown
+/// growths, a cloud or nothing: DSV-598..DSV-600, one kind each) and which body it is drawn with. The growths kind
+/// and the cloud kind have a body model of their own: it does not share the player rig (its clip child is its own,
+/// without the player's stand and walk clips), though its upper- and lower-body weight sets sit at the player's
+/// indices and the death clip its row names is one the player rig has too; the server draws these two on a
+/// substitute row that shares the player rig (DSV-590). The blast and plain kinds wear their own row (player rig, no
+/// death clip named). Printed per kind: the death special, the clip count, the weight sets, whether it shares the
+/// player rig. No ROM value is written here.
+// OBSERVED: ROM CabinFever and AIBUTES.TXT / MODELBUTES.TXT / WEAPONS.TXT (read at run time)
+// DC-DEFAULT: DSV-590, DSV-598..DSV-600, DSV-692 (proposed)
+#[test]
+fn rom_cabin_fever_infected_kinds_specials_and_bodies() {
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let (_, Some(w), _) = coop_worlds(&rom) else {
+        println!("skipped: no co-op round world");
+        return;
+    };
+    let vfs = RezVfs::new(&rom);
+    let ai = AiTables::from_vfs(&vfs);
+    let (tables, _) = RomTables::load(&rom);
+    let models = dc_bute::ButeDoc::try_from_vfs(
+        &vfs,
+        dc_dserver::rom_tables::ATTRIBUTES_REZ,
+        dc_dserver::chars::MODELBUTES_ENTRY,
+    )
+    .expect("the model table")
+    .expect("the model table");
+    let mut rigs = dc_dserver::chars::RigCache::default();
+    let player_row = ServerTuning::default().game.character.model_row;
+    let player_model = tables.chars.bodies[&player_row].model.clone();
+    let player = rigs.rig(&vfs, &player_model).expect("the player rig");
+    let weapon_of = |n: &str| {
+        tables
+            .weapons
+            .weapons
+            .iter()
+            .find(|(_, w)| w.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(n)))
+            .map(|(id, _)| *id)
+    };
+    // one line per brain row (several templates may share one)
+    let mut kinds: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
+    for t in w.coop.templates.iter().filter(|t| t.template) {
+        let Some(brain) = t.brain.as_deref() else {
+            continue;
+        };
+        let b = ai.brain_named(brain).expect("the brain row");
+        let special = match (b.death_blast.as_deref(), b.death_throw.as_ref()) {
+            (Some(x), None) => {
+                let wid = weapon_of(x).expect("the death weapon row");
+                let ammo = tables.weapons.ammo_of(wid).expect("its ammunition");
+                if tables.weapons.area(wid, ammo).is_some() {
+                    "blast"
+                } else {
+                    assert!(
+                        tables.weapons.prog(wid, ammo).is_some(),
+                        "{brain}: a cloud row"
+                    );
+                    "cloud"
+                }
+            }
+            (None, Some((x, n))) => {
+                assert!(weapon_of(x).is_some() && *n > 0, "{brain}: the thrown row");
+                "growths"
+            }
+            (None, None) => "none",
+            other => panic!("{brain}: both death keys {other:?}"),
+        };
+        let row = ai
+            .body_named(t.body_row.as_deref().expect("a body row"))
+            .expect("the body row");
+        let rig = rigs.rig(&vfs, &row.model).expect("the body's rig");
+        let socket = dc_dserver::coop_rom::weapon_socket_present(&vfs, &row.model, rig.grip_socket);
+        let shares = dc_dserver::coop_rom::shares_player_rig(&rig, &player, socket);
+        let death_clip = models
+            .get_str(&format!("AIModel{}", row.index), "UseSpecialDeathAni")
+            .map(|n| dc_dserver::chars::name_key(n.trim().trim_matches('"').as_bytes()));
+        let first = !kinds.contains_key(&brain.to_ascii_uppercase());
+        first.then(|| println!(
+            "kind {}: death {special}; own body {} clips, weight sets {:?}, death clip {}, shares the player rig {shares}",
+            kinds.len(),
+            rig.clips.len(),
+            rig.tracker_masks,
+            death_clip.is_some()
+        ));
+        if shares {
+            assert!(
+                death_clip.is_none(),
+                "{brain}: a player-rig body has no own death clip"
+            );
+        } else {
+            // a body of its own: no player stand clip, the player's weight set indices, a death clip both rigs have
+            assert_eq!(rig.tracker_masks, player.tracker_masks, "{brain}");
+            assert!(
+                rig.clip(dc_dserver::chars::CLIP_LOWER_STAND).is_none(),
+                "{brain}"
+            );
+            let k = death_clip.expect("the row names its death clip");
+            assert!(
+                rig.clip(k).is_some() && player.clip(k).is_some(),
+                "{brain}: the death clip"
+            );
+        }
+        let prev = kinds.insert(brain.to_ascii_uppercase(), (special, shares));
+        assert!(prev.is_none_or(|p| p == (special, shares)), "{brain}");
+    }
+    let mut specials: Vec<_> = kinds.values().map(|k| k.0).collect();
+    specials.sort_unstable();
+    assert_eq!(
+        specials,
+        ["blast", "cloud", "growths", "none"],
+        "one kind each: {kinds:?}"
+    );
+    // the growths and the cloud come from the two kinds with bodies of their own
+    for (special, shares) in kinds.values() {
+        assert_eq!(*shares, matches!(*special, "blast" | "none"), "{kinds:?}");
+    }
+}

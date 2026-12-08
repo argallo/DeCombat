@@ -843,6 +843,7 @@ dependencies = [
  "dc-mod-lua",
  "dc-model",
  "dc-modkit",
+ "dc-nav",
  "dc-net-engine",
  "dc-render",
  "dc-rez",

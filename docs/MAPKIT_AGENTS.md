@@ -75,7 +75,8 @@ stderr. Exit codes: 0 ok (warnings keep 0), 1 error diagnostics (`ok: false`, `r
 | `render <dir> --view top\|iso\|spawn:<n>\|free:x,y,z,yaw,pitch [--size WxH] [--labels] [--grid] [--grid-step N] [-o out.png]` | `dc-mapkit render my_map --view iso --labels --json` | `{view, image, width, height, triangles, legend: [{key, color}], markers: [{id, class, key, x, y, visible}], grid_step, top_bounds}` (`image` is the PNG written, `<dir>/build/render/<view>.png` unless `-o`; section 12) |
 | `rom textures\|sounds\|sprites\|surfaces\|worlds\|modes [--filter F] [--thumbs DIR] [--rom DIR]` | `dc-mapkit rom textures --filter rock --json` | `{kind, rom: {path, source} \| null, count, thumbs, rows: [{path, size, width?, height?, thumb?, id?, world?}]}` (`world` on `worlds` rows: extent, play box, floor, spawn counts and a region to start a ROM piece from, section 19); every kind but `modes` needs a ROM (`--rom` > `CA_ROM` > `<profile>/mapkit.toml` > a sibling `Game/` folder; `rom.missing` otherwise); `modes` rows are `{id, path}` (section 14) |
 | `play <dir> [--rom DIR] [--binaries DIR] [--headless] [--seconds N] [--keep-profile] [--modded] [--steps FILE]` | `dc-mapkit play my_map --headless --seconds 20 --json` | `{shape, entry, entry_name, community_map_base, pilot_entry_flag, lobby_port, admin_port, game_port, map_index, map_key, mod_id, zip, sha256, profile, config, binaries, rom, headless, client_exit, stopped_by, launch_line, match_lines, client_world, textures_missing, frames, spawn, match_ended, logs}`: Vanilla++ on this machine (a vanilla lobby with the map on its featured entry + game server + client; section 16) |
-| `walk <dir> [--rom DIR] (--from x,y,z --to x,y,z \| --routes FILE \| --survey [--box x0,z0,x1,z1\|<piece id>] [--step N] \| --reach [--box ..] [--step N] [--seed x,y,z \| --seed-piece <piece id>] [--nodes FILE]) [--seconds N] [--sprint] [--open-doors] [--size WxH] [-o out.png]` | `dc-mapkit walk my_map --from -900,60,0 --to 900,60,0 --json` | routes: `{world, body, tick_hz, seconds_limit, sprint, summary: {routes, reached, died, stuck, timeout}, routes: [{name, from, to, start, start_floor, start_blocked, outcome, reached, end, left, seconds, distance, jumps, largest_fall, fall_damage, died, stuck, path, end_piece}], image}`; survey: `{world, box, step, grid, columns, floors, holes, kill_floors, hole_areas, kill_areas, hole_list, kill_list, truncated, image, width, height}`; reach: `{world, box, step, grid, columns, nodes, deadly_nodes, moves, simulation, seconds, components, main: {seed, nodes, spawns}, spawns, traps: {nodes, areas, list}, deadly: {moves, areas, list}, kill_nodes, islands, spawns_outside_count, spawns_outside, pieces, nodes_file, nodes_written, truncated, image, width, height}` (section 20) |
+| `light <dir> --at x,y,z [--normal x,y,z] [--rom DIR]` | `dc-mapkit light my_map --at 1200,0,300 --json` | `{at, normal, bake, piece: {id, dist, light, bytes, lightmap} \| null}`: the light `"match"` reads there and the bake's (section 4, MAP-129) |
+| `walk <dir> [--rom DIR] (--from x,y,z --to x,y,z \| --routes FILE \| --survey [--box x0,z0,x1,z1\|<piece id>] [--step N] \| --reach [--box ..] [--step N] [--seed x,y,z \| --seed-piece <piece id>] [--nodes FILE]) [--seconds N] [--sprint] [--open-doors] [--size WxH] [-o out.png]` | `dc-mapkit walk my_map --from -900,60,0 --to 900,60,0 --json` | routes: `{world, body, tick_hz, seconds_limit, sprint, summary: {routes, reached, died, stuck, timeout}, routes: [{name, from, to, start, start_floor, start_blocked, outcome, reached, end, left, seconds, distance, jumps, largest_fall, fall_damage, died, stuck, path, end_piece}], image}`; survey: `{world, box, step, grid, columns, floors, holes, kill_floors, hole_areas, kill_areas, hole_list, kill_list, truncated, image, width, height}`; reach: `{world, box, step, grid, columns, nodes, deadly_nodes, moves, simulation, seconds, components, main: {seed, nodes, spawns}, spawns, traps: {nodes, areas, list}, deadly: {moves, areas, list}, kill_nodes, islands, hazards: {nodes, entry_moves, walk_into_hazard, volumes, list}, spawns_in_hazard_count, spawns_in_hazard, spawns_outside_count, spawns_outside, pieces, nodes_file, nodes_written, truncated, image, width, height}` (section 20) |
 | `gui [<dir>]` | `dc-mapkit gui my_map` | `{binary, pid}`: starts the editor window (`dc-mapkit-gui`, section 17) as its own process and returns |
 | `mcp` | `dc-mapkit mcp` | no JSON envelope, with or without `--json`: stdout carries the MCP session's response lines only (section 7) and the verb exits 0 when stdin closes |
 
@@ -93,8 +94,8 @@ is `{applied: [{op, ids}], changed: [...], dry_run}`: `ids` echoes the new ids, 
 | `move` | `id`, `pos` or `delta`, `ground?` |
 | `set` | `id`, `prop` (`name`, `pos`, `rot` or a class property), `value` |
 | `rename` | `id`, `name` |
-| `solid.add` | `kind` (`"box"`, `"wedge"`, `{"cylinder": {"sides": 8}}`, `{"prism": {"points": [[x, z], ...]}}`), `pos`, `size`, `material`, `rot_y_deg?`, `faces?`, `group?`, `brush?`, `ground?`, `rises?` (wedge) |
-| `solid.set` | `id` + any of `pos`, `rot_y_deg`, `size`, `material`, `faces`, `group`, `brush`, `rises` (wedge) |
+| `solid.add` | `kind` (`"box"`, `"wedge"`, `{"cylinder": {"sides": 8}}`, `{"prism": {"points": [[x, z], ...]}}`), `pos`, `size`, `material`, `rot_y_deg?`, `faces?`, `group?`, `brush?`, `ground?`, `rises?` (wedge), `light?` (below) |
+| `solid.set` | `id` + any of `pos`, `rot_y_deg`, `size`, `material`, `faces`, `group`, `brush`, `rises` (wedge), `light` (`"bake"` clears it) |
 | `terrain.gen` | `preset` (`hills`, `valley`, `ridge`, `flat`), `seed?`, `amplitude?` (256; 0 is a level floor at `base`, as `flat` is), `base?` (0), `scale?` (1024), `octaves?` (5), `cells_x?`, `cells_z?`, `cell_size?` |
 | `terrain.raise` / `terrain.lower` | `x`, `z`, `radius`, `amount`, `falloff?` (`smooth`, `linear`, `flat`) |
 | `terrain.smooth` | `x?`, `z?`, `radius?` (all three, or none for the whole terrain), `passes?` |
@@ -136,6 +137,20 @@ goes once across each face of a solid: right way up and unmirrored from outside,
 top face. Use one material per region and name it in `faces`, for example `faces = {top = "bin_lid", north = "bin_front"}`.
 That is how an atlas texture goes on, and how a container side lands with its rails at the edges. A reversed region
 mirrors the picture. Terrain and imports ignore `fit`. (DC_DEFAULTS.md MAP-97)
+
+**A solid's own light.** The bake lights your solids from the map's sun and ambient alone, so a slab laid flush
+beside a ROM piece's ground (section 19), which carries its world's lightmaps, shows as a lighter or darker patch
+with a straight edge. `light` on a solid changes that: a number or `[r, g, b]` (0 to 2, 1 is neutral, the bake's
+units) lights every corner with it; `"match"` makes each corner take the light of the nearest piece surface facing
+the same way, whole within 24 units and blended into the bake by 256, so the slab meets the ground in its shade
+and fades into the map's own light further off. `"bake"` (the default) goes back. `dc-mapkit light <dir> --at x,y,z
+--json` tells the ground's light at a point (`piece.light`) next to the bake's (`bake`), to set a value by hand. A
+map that bakes lightmaps (`bake_lightmap`) ignores `light` (`light.ignored`); a matched solid with no piece surface
+near warns `light.unmatched`. (DC_DEFAULTS.md MAP-127 .. MAP-129)
+
+```json
+{"op": "solid.set", "id": "solid_476", "light": "match"}
+```
 
 ## 5. The vocabulary (MAPKIT_PLAN.md section 4, docs/MAPKIT_VOCAB.md)
 
@@ -195,9 +210,9 @@ error as in Lua; there is no `math.randomseed`). The same project and script que
 | `map.move(id, {x, y, z})` / `map.move(id, {delta = {x, y, z}})` / `map.move(id, {ground = true})` | the id |
 | `map.set(id, prop, value)` (value: text, number, bool, `{x, y, z}`, `{rgb = {r, g, b}}`) | the id |
 | `map.rename(id, name)` | the id |
-| `map.solid.box{pos, size, material, rot?, faces?, group?, brush?, ground?}` | the new id |
+| `map.solid.box{pos, size, material, rot?, faces?, group?, brush?, ground?, light?}` | the new id |
 | `map.solid.wedge{rises?, ...}` / `map.solid.cylinder{sides?, ...}` / `map.solid.prism{points = {{x, z}, ...}, ...}` | the new id |
-| `map.solid.set(id, {pos?, rot?, size?, material?, faces?, group?, brush?, rises?})` | the id |
+| `map.solid.set(id, {pos?, rot?, size?, material?, faces?, group?, brush?, rises?, light?})` | the id |
 | `map.prefab(name, {pos, rot?, scale?, ground?})` | the new id |
 | `map.asset{asset, pos, rot?, scale?, ground?, solid?, surface?}` (section 18) | the first new id |
 | `map.meta{name?, description?, author?, ...}` (the `meta.set` op) | nothing |
@@ -592,7 +607,9 @@ OWN coordinates so they move with the piece:
 
 - **What ships:** the map's own world plus a `dc.rom_piece` record per piece (path, digest, offset, boxes). Every
   game server, client and bot composes the full world from its own ROM when the map loads (`dc_world::compose`), so
-  the pack stays small and holds no ROM data. Such a project is still the mapper's own: it names ROM paths, so it is
+  the pack stays small and holds no ROM data. The game server and the bot never draw, so they compose it without
+  the render section (`ComposeOptions { render: false }`: the bytes before it are the client's, about a fifth of
+  the file), which keeps their load peak to a fraction of the composed size. Such a project is still the mapper's own: it names ROM paths, so it is
   never committed, and `export --no-rom-paths` refuses it.
 - **What a piece brings:** its world's geometry, lightmaps, collision, invisible walls, kill volumes, doors, lights,
   sounds and effects, kept to the region and outside the cuts; its player spawns as team-less spawns (`spawns:
@@ -674,7 +691,9 @@ OWN coordinates so they move with the piece:
   face on the same plane still wins, but a textured face's back wins over the flat grey filler the world put behind
   it. Flat-coloured filler and cut-out cards (fences, foliage, decals) keep their backs hidden, so inside each piece
   the world looks as it always did. The sky, characters, weapons, effects and translucent world models stay
-  one-sided; it costs a second pass over the visible world's draws (DC_DEFAULTS.md MAP-118).
+  one-sided; it costs a second pass over the visible world's draws (DC_DEFAULTS.md MAP-118). A two-sided world is also drawn grouped by material (REN-63): the
+  visible batches of one texture are one draw call, so the cost of a view follows the number of different textures and
+  lightmaps in view, not the number of pieces; every lightmapped surface is still a draw of its own.
 
 ## 20. Walking a map offline: `walk` (DC_DEFAULTS.md MAP-119, MAP-122)
 
@@ -736,11 +755,17 @@ the game server tests them: the body centre inside the volume's closed model, th
   counts, `falls`, `fall_max`, `fell_out`, `samples`), `kill_nodes` the floors inside kill volumes, `islands` the
   areas it does not reach (`reaches_main`: there is a way out of it into the main component; its `spawns`),
   `spawns_outside` every spawn of the box not in it (`class`, `reaches_main`; at most 200, all counted in
-  `spawns_outside_count`), `pieces` per piece the nodes, main, traps, islands, deadly nodes, deadly moves, spawns
+  `spawns_outside_count`), `hazards` the hurting hazard volumes apart from the kill volumes (a hazard volume whose
+  damage is above 0 hurts a player inside by that much per second, the game server's rule; its nodes stay in the
+  graph, never deadly): `nodes` the floors inside one, `entry_moves` the moves from a main node onto a node in a
+  volume that hurts more than where the move starts (outside every one, or in a milder one), `walk_into_hazard` those of kind `walk` / `run`, `volumes` per volume with floors in the box
+  its `name`, `damage_per_s`, `damage_kind` (`poison`, `other`, `none`), `nodes`, `entry_moves`, `walk_into`, and
+  `list` the first 200 entry moves (from / to / kind / volume / damage_per_s); `spawns_in_hazard` every player spawn
+  standing in one (`name`, `pos`, `volume`, `damage_per_s`, `piece`; counted in `spawns_in_hazard_count`). `pieces` per piece the nodes, main, traps, islands, deadly nodes, deadly moves, spawns
   and spawns in the main component; `simulation` and `seconds` say what ran. Warnings `walk.trap`,
   `walk.deadly`, `walk.spawn_outside` (20 each), never an error. `--nodes` writes the main component's nodes as
   `{"step": S, "nodes": [[x, floor, z], ...], "deadly": [{from, dir, kind, cause, detail, at}], "entries": [{from,
-  to, kind, fall}]}` (to 0.1 units): every deadly move from them (`dir` the neighbour step, `cause` `kill_volume`,
+  to, kind, fall}], "hazard_entries": [{from, to, kind, volume, damage_per_s}]}` (to 0.1 units): every deadly move from them (`dir` the neighbour step, `cause` `kill_volume`,
   `fall` or `fell_out`) and every move into a trap, for planners: with closed pieces, `--box piece_N --seed-piece
   piece_N --nodes piece_N.json` gives each world's playable floor under its own rules (where a corridor may end),
   and the whole map's file the moves to rail off (MAP-124). The

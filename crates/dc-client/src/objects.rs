@@ -30,7 +30,30 @@ use dc_render::GpuScene;
 use dc_sim::from_world::{coll_parts, selected_models, CollParts, ModelPose, WorldFilter};
 use dc_sim::V3;
 use dc_sim::{CollModel, CollisionWorld};
-use dc_world::{ObjectRole, World};
+use dc_world::{FieldValue, Key, ObjectRole, World};
+
+/// A mover's `Attachments` property: the names of the objects that move with it (`;` between names).
+// OBSERVED: property key of the ROM worlds' sliding doors (hash only; the same key as dc-dserver
+// `doors::PROP_ATTACHMENTS`)
+// DC-DEFAULT: CLI-1992 (proposed) the attached world models are drawn where the server's objects are, as movers
+pub const PROP_ATTACHMENTS: Key = Key::new("634de114775082f0", 11, "");
+
+/// The lower-case names a mover of `world` carries ([`PROP_ATTACHMENTS`]).
+pub fn attached_names(world: &World<'_>, filter: &WorldFilter) -> BTreeSet<Vec<u8>> {
+    let mut out = BTreeSet::new();
+    for o in world.objects.iter().filter(|o| filter.is_mover(o)) {
+        let Some(FieldValue::Text(t)) = o.prop_named(&PROP_ATTACHMENTS).map(|p| &p.value) else {
+            continue;
+        };
+        for n in t.split(|&b| b == b';') {
+            let n = n.trim_ascii();
+            if !n.is_empty() {
+                out.insert(n.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
 
 /// Flag bits of a named brush: visible and solid.
 // SPEC: UDP_SESSION_2009_B.md §4.2 item 3; OBSERVED: CAPTURE_rust3_RUSTSTACK_VALIDATION.md / UDP_SESSION_2009_B.md
@@ -79,6 +102,9 @@ pub struct ServerObjects {
     /// sent one).
     // SPEC: UDP_SESSION_2009_B.md §4.2 items 6, 7 (position, rotation of a change record)
     pub poses: BTreeMap<Vec<u8>, BrushPose>,
+    /// The world's light groups as the server last sent them (name, on; DSV-742); empty: none sent, every group is
+    /// drawn on (REN-9).
+    pub light_groups: Vec<(Vec<u8>, bool)>,
 }
 
 /// A named brush's latest position and, when the server sent one, its rotation (x, y, z, w).
@@ -168,6 +194,8 @@ pub struct WorldModels {
     shot_world: CollisionWorld,
     shot_models: Vec<usize>,
     shot_applied: Option<ShotKey>,
+    /// The light group states last applied to the render scene (DSV-742).
+    lights_applied: Vec<(Vec<u8>, bool)>,
     /// Movers (doors, switches) of the collision set: the model origin in the file, the collision parts to build
     /// them again at a new place, and the pose they have now (`None`: the file position).
     origin: Vec<[f32; 3]>,
@@ -223,6 +251,7 @@ impl WorldModels {
     /// hide it, solid when in the collision set).
     pub fn of(world: &World<'_>, filter: &WorldFilter, scene: Option<&[Vec<u8>]>) -> WorldModels {
         let coll = selected_models(world, filter);
+        let attached = attached_names(world, filter);
         let mut m = WorldModels::default();
         for (i, model) in world.models.iter().enumerate() {
             let Some(o) = world.object_named(model.name) else {
@@ -263,14 +292,24 @@ impl WorldModels {
             m.shot_only_surfaces.push(surfaces);
             m.flags.push(0);
             m.moved.push(false);
-            // DC-DEFAULT: CLI-420 (proposed, w1-doors) movers keep their parts to be built again where they move
+            // DC-DEFAULT: CLI-420 (proposed, w1-doors) movers keep their parts to be built again where they move;
+            // CLI-1992: a mover's attachments too (drawn where their object is even when they are not solid)
             m.origin.push(model.origin);
-            m.mover_parts
-                .push((collision.is_some() && filter.is_mover(o)).then(|| coll_parts(model)));
+            let mover = (collision.is_some() && filter.is_mover(o)) || attached.contains(&model.name.to_ascii_lowercase());
+            m.mover_parts.push(mover.then(|| coll_parts(model)));
             m.pose.push(None);
             m.file_box.push((model.box_min, model.box_max));
         }
         m
+    }
+
+    /// Whether the linked model of this name (ASCII case-insensitive) is drawn where its object is (a mover or a
+    /// mover's attachment, CLI-420 / CLI-1992).
+    pub fn moves_with_object(&self, name: &[u8]) -> bool {
+        self.names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .is_some_and(|i| self.mover_parts[i].is_some())
     }
 
     /// The file box (min, max) of the linked model of this name (ASCII case-insensitive).
@@ -366,6 +405,15 @@ impl WorldModels {
             }
             self.applied = Some(objs.brushes.clone());
         }
+        // DC-DEFAULT: DSV-742 (proposed) the server's light group states switch the scene's lightmap layers
+        if self.lights_applied != objs.light_groups {
+            if let Some(s) = scene.as_deref_mut() {
+                for (name, on) in &objs.light_groups {
+                    s.set_light_group(name, *on);
+                }
+                self.lights_applied = objs.light_groups.clone();
+            }
+        }
         self.apply_poses(objs, collision, scene);
         self.apply_shots(objs);
         let live: BTreeMap<u16, u64> = objs.effects.iter().map(|e| (e.obj, e.created)).collect();
@@ -416,6 +464,9 @@ impl WorldModels {
             if let Some(p) = &self.pose[i] {
                 scene.set_model_transform(r, Some(pose_affine(p)));
             }
+        }
+        for (name, on) in &self.lights_applied {
+            scene.set_light_group(name, *on);
         }
     }
 

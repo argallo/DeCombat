@@ -199,6 +199,7 @@ impl Game {
             self.log(format!(
                 "ffa: team value {w} reached the goal of {goal} kills"
             ));
+            self.record_round_end(w, "goal", now);
             self.end_round(now, w);
         }
     }
@@ -229,6 +230,7 @@ impl Game {
                 here[0]
             ));
             let hold = self.cfg.end_pause_ms.0;
+            self.record_round_end(here[0], "forfeit", now);
             self.end_round_with(now, here[0], hold, true);
         }
     }

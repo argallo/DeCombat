@@ -91,6 +91,13 @@ pub mod anchors {
     /// `shooter::FLICKER_MS` and aims at the chest or head when the line to its aim point is blocked
     /// (`shooter::PEEK_FRACTIONS`): from level 70.
     pub const KEEP_SIGHT: [(u8, f32); 3] = [(0, 0.0), (65, 0.0), (75, 1.0)];
+    /// BOT-217: the chance that a hit or a reload in the open sends a human-style bot to cover (`takecover`): never
+    /// under level 35, half of the time at 40, four in five at 70, nearly always from 90.
+    // DC-DEFAULT: BOT-217 (proposed) 0 to 34, 0.5 at 40, 0.8 at 70, 0.95 at 90, 1 at 100
+    pub const COVER_CHANCE: [(u8, f32); 6] = [(0, 0.0), (34, 0.0), (40, 0.5), (70, 0.8), (90, 0.95), (100, 1.0)];
+    /// BOT-218: at 0.5 or more a bot in cover peeks (steps out to fire a burst and back); below it waits and leaves.
+    // DC-DEFAULT: BOT-218 (proposed) from level 40
+    pub const PEEK: [(u8, f32); 3] = [(0, 0.0), (39, 0.0), (40, 1.0)];
     /// BOT-178: BOT-23's widening of the rifle aim error by level: the full `shooter::AIM_ERROR_SCALE` (1.7) up to 50
     /// (the average player hits about one shot in seven at 300..400 u), fading to 1.1 at 85 and to none at 100, so
     /// the error the good band shoots with (sigma x scale: 2.40 deg at 65, 1.33 at 80, 1.03 at 85) is clearly below
@@ -198,6 +205,10 @@ pub struct Skill {
     pub aim_lift: f32,
     /// BOT-170: keeps its reaction through a sight flicker and aims at what it sees ([`anchors::KEEP_SIGHT`]).
     pub keep_sight: bool,
+    /// BOT-217: the chance a hit or a reload in the open sends it to cover ([`anchors::COVER_CHANCE`]).
+    pub cover_chance: f32,
+    /// BOT-218: peeks from its cover ([`anchors::PEEK`]).
+    pub peeks: bool,
     /// BOT-170: how much farther a weakened enemy may be than the nearest and still be taken
     /// ([`anchors::WEAK_RATIO`]).
     pub weak_ratio: f32,
@@ -291,6 +302,8 @@ impl Skill {
             spray_step: at(&anchors::SPRAY_STEP),
             aim_lift: at(&anchors::AIM_LIFT),
             keep_sight: at(&anchors::KEEP_SIGHT) >= 0.5,
+            cover_chance: at(&anchors::COVER_CHANCE).clamp(0.0, 1.0),
+            peeks: at(&anchors::PEEK) >= 0.5,
             weak_ratio: at(&anchors::WEAK_RATIO),
             aim_scale: at(&anchors::AIM_SCALE),
             close_burst_mult: at(&anchors::CLOSE_BURST_MULT),

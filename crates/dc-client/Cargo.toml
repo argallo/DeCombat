@@ -27,6 +27,7 @@ path = "src/main.rs"
 # world reader (FMT_DAT85), UI data (FMT_CRES_UI font records and the font archive resolver), model reader
 # (FMT_LTB, for the stand box of MOVEMENT_2009 §9.2), archive and ROM access (read-only).
 dc-sim = { path = "../dc-sim" }
+dc-nav = { path = "../dc-nav" }
 dc-render = { path = "../dc-render" }
 dc-world = { path = "../dc-world" }
 dc-ui-data = { path = "../dc-ui-data" }

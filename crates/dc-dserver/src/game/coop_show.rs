@@ -425,4 +425,47 @@ mod tests {
         g.tick_drops(1_000 + 180_000);
         assert!(g.weapon_drops().is_empty());
     }
+
+    /// DSV-686: the result row's values: a life runs from its spawn set to its lethal hit, the life in play counts to
+    /// the mission's end; 0x65 `c1` combo kills, `c2` AI kills, `c3` points, `c4` the longest life; 0x6b `m3` the
+    /// longest finished life, `m4` the AI kills' points; a new stay starts them at 0.
+    #[test]
+    fn coop_result_row_values() {
+        let mut g = coop_game(RomTables::default());
+        g.coop_after_spawn(1, 1_000);
+        g.coop_on_human_death(1, 6_000);
+        g.coop_after_spawn(1, 7_000);
+        let k = g.player_key(1);
+        {
+            let c = g.coop.as_mut().unwrap();
+            c.combos.insert(k, 2);
+            c.kills.insert(k, 9);
+            c.points.insert(k, 300);
+            c.kill_points.insert(k, 70_000);
+        }
+        assert_eq!(g.coop_summary(1, 9_000), [2, 9, 300, 5_000]);
+        assert_eq!(g.coop_summary(1, 20_000), [2, 9, 300, 13_000]);
+        assert_eq!(g.coop_record_values(1), (5_000, u16::MAX));
+        let info = g.info_of(g.players.get(&1).unwrap(), gs::INFO_UPDATE);
+        assert_eq!(
+            (info.mode_m2, info.mode_m3, info.mode_m4),
+            (300, 5_000, u16::MAX)
+        );
+        g.coop_new_stay(k);
+        assert_eq!(g.coop_summary(1, 30_000), [0, 0, 0, 0]);
+    }
+
+    /// DSV-685: in class 5 the intro's mode caption is the room line's `map` picture; other classes send none.
+    #[test]
+    fn coop_intro_names_the_operation() {
+        let mut g = coop_game(RomTables::default());
+        let mut room = RoomSettings::default();
+        room.pairs.insert("type".into(), "5".into());
+        room.pairs.insert("map".into(), "op_score.dtx".into());
+        g.set_room(&room);
+        assert_eq!(g.match_intro().mode_caption, b"op_score.dtx".to_vec());
+        room.pairs.insert("type".into(), "1".into());
+        g.set_room(&room);
+        assert!(g.match_intro().mode_caption.is_empty());
+    }
 }

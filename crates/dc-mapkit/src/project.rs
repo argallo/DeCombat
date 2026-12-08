@@ -449,6 +449,49 @@ pub struct Solid {
     pub faces: BTreeMap<String, String>,
     pub group: Option<String>,
     pub brush: Option<BrushRole>,
+    /// The light of the solid's faces instead of the map's bake (MAP-127, MAP-128); absent = the bake, and an absent
+    /// field is not written, so a project without it keeps its bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<SolidLight>,
+}
+
+/// A solid's own light (DC-DEFAULT: MAP-127, MAP-128): one value for every channel, an RGB triple (1.0 is the
+/// neutral 0x80 of a vertex colour, as the bake's values, MAP-44), or a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SolidLight {
+    Value(f32),
+    Rgb([f32; 3]),
+    Mode(LightMode),
+}
+
+/// The modes of [`SolidLight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightMode {
+    /// Each corner takes the light of the nearest ROM piece surface facing the same way (MAP-128).
+    Match,
+    /// The map's bake, as without the field (`solid.set` with it clears the field).
+    Bake,
+}
+
+/// The highest value of a solid's own light (the byte 255 is 1.99).
+pub const MAX_SOLID_LIGHT: f32 = 2.0;
+
+impl SolidLight {
+    /// The fixed light per channel, `None` for a mode.
+    pub fn rgb(self) -> Option<[f32; 3]> {
+        match self {
+            SolidLight::Value(v) => Some([v; 3]),
+            SolidLight::Rgb(c) => Some(c),
+            SolidLight::Mode(_) => None,
+        }
+    }
+
+    /// The field as stored: `bake` is the same as no field.
+    pub fn stored(l: Option<SolidLight>) -> Option<SolidLight> {
+        l.filter(|l| *l != SolidLight::Mode(LightMode::Bake))
+    }
 }
 
 impl Default for Solid {
@@ -463,6 +506,7 @@ impl Default for Solid {
             faces: BTreeMap::new(),
             group: None,
             brush: None,
+            light: None,
         }
     }
 }

@@ -23,6 +23,10 @@ pub struct RosterEntry {
 /// `gm.flag_moderators_to_game` is on).
 // DC-DEFAULT: CD-64 (approved) remote console for moderators only; OPS-11 (proposed) the lobby's `mod=1` token
 pub const TOKEN_MODERATOR: &str = "mod";
+/// Trailing `user` line token: the account is a bot (`bot=1`, sent by the lobby for a declared or bot-named
+/// account); read only by the match recorder.
+// DC-DEFAULT: DSV-674 (proposed)
+pub const TOKEN_BOT: &str = "bot";
 /// Trailing `user` line token: the loadout as weapon table indices, the first one drawn (`loadout=4,0,7`).
 // DC-DEFAULT: DSV-15 (proposed)
 pub const TOKEN_LOADOUT: &str = "loadout";

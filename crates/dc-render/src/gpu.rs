@@ -358,6 +358,8 @@ pub struct WorldRenderer {
     models: std::sync::Arc<ModelPipelines>,
     /// Leave out opaque world batches whose bounds lie outside the view frustum (default on; pixel-neutral).
     world_culling: bool,
+    /// REN-63: lay the opaque world draws of a two-sided scene out grouped by material at upload (default on).
+    world_merge: bool,
     /// CLI-1624: the x-ray pass's pipelines, built by [`WorldRenderer::prewarm`] or on first use.
     xray: std::sync::OnceLock<crate::xray::XrayPipes>,
     /// MAP-118: the world shader and pipeline layout, kept for the two-sided pipelines.
@@ -811,6 +813,7 @@ impl WorldRenderer {
             clamp_sampler,
             models: std::sync::Arc::new(models),
             world_culling: true,
+            world_merge: true,
             xray: std::sync::OnceLock::new(),
             world_module: module,
             world_layout: layout,
@@ -879,6 +882,22 @@ impl WorldRenderer {
 
     pub fn world_culling(&self) -> bool {
         self.world_culling
+    }
+
+    /// REN-63: switches the material layout of the opaque world draws (on by default) for the scenes uploaded from
+    /// now on. On, [`WorldRenderer::upload`] orders the opaque world batches of a two-sided scene
+    /// ([`SceneMesh::two_sided`]: a map with ROM pieces; never a ROM world, whose order stays the file's) by material
+    /// inside each bucket and lays their indices out in that order, so the frame records a run of visible batches of
+    /// one material as one draw; off keeps the file's block order (for A/B tests). The same triangles are drawn under
+    /// the same states either way; only batches of one bucket that cover the same pixels at the same depth can swap
+    /// which one shows (a ROM map has such pairs: 2 pixels of one of 189 views, `tests/culling.rs`, which is why the
+    /// ROM worlds keep their order).
+    pub fn set_world_merge(&mut self, on: bool) {
+        self.world_merge = on;
+    }
+
+    pub fn world_merge(&self) -> bool {
+        self.world_merge
     }
 
     /// gpu-prewarm: makes, on the calling (frame) thread, every pipeline this renderer makes on demand: the model
@@ -975,6 +994,7 @@ impl WorldRenderer {
             textures.push((upload_image(ctx, &img, "world texture"), info));
             flush(ctx, bytes, &mut pending);
         }
+        let n_textures = textures.len();
         let mut lightmaps = Vec::with_capacity(mesh.lightmaps.len());
         for lm in &mesh.lightmaps {
             let img = TextureImage::rgba(lm.width, lm.height, lm.rgba.clone());
@@ -994,18 +1014,6 @@ impl WorldRenderer {
                 }),
                 // COPY_DST: a world model moved by its object rewrites its own vertex range (set_model_transform)
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            },
-        );
-        let index_buffer = crate::perf::buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("world indices"),
-                contents: bytemuck::cast_slice(if mesh.indices.is_empty() {
-                    &[0u32, 0, 0][..]
-                } else {
-                    &mesh.indices
-                }),
-                usage: wgpu::BufferUsages::INDEX,
             },
         );
         let white_view = white.create_view(&Default::default());
@@ -1170,6 +1178,32 @@ impl WorldRenderer {
                 model,
             });
         }
+        // REN-63: the opaque world draws of a two-sided world (a map with ROM pieces, never a ROM world) grouped by
+        // material inside each bucket, their indices laid out in that order; a one-sided world keeps the file's order
+        // DC-DEFAULT: REN-63
+        let indices: std::borrow::Cow<'_, [u32]> = if self.world_merge && mesh.two_sided {
+            std::borrow::Cow::Owned(merge_layout(
+                &mesh.indices,
+                &mut draws,
+                &mut draw_model,
+                &mut sky_draws,
+                &mut blended,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(&mesh.indices)
+        };
+        let index_buffer = crate::perf::buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("world indices"),
+                contents: bytemuck::cast_slice(if indices.is_empty() {
+                    &[0u32, 0, 0][..]
+                } else {
+                    &indices
+                }),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
         // world-space bounds of every opaque draw, from the vertices its index range uses (an index outside the
         // vertex list makes the bounds infinite: never culled)
         let draw_bounds: Vec<(Vec3, Vec3)> = draws
@@ -1177,7 +1211,7 @@ impl WorldRenderer {
             .map(|(b, _)| {
                 let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
                 let r = b.first_index as usize..(b.first_index + b.index_count) as usize;
-                for &i in mesh.indices.get(r).unwrap_or(&[]) {
+                for &i in indices.get(r).unwrap_or(&[]) {
                     match mesh.vertices.get(i as usize) {
                         Some(v) if Vec3::from(v.pos).is_finite() => {
                             lo = lo.min(Vec3::from(v.pos));
@@ -1218,10 +1252,21 @@ impl WorldRenderer {
             model_posed: vec![Vec::new(); mesh.models.len()],
             model_base,
             model_pending: std::sync::Mutex::new(Vec::new()),
+            light_layers: mesh
+                .lightmaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| Some((i, l.width, l.height, (**l.layers.as_ref()?).clone())))
+                .collect(),
+            lightmap_first: n_textures,
+            lights_off: Default::default(),
+            light_pending: std::sync::Mutex::new(Vec::new()),
             sky_draws,
             blended,
             model_names: mesh.models.iter().map(|m| m.name.clone()).collect(),
-            model_off: vec![false; mesh.models.len()],
+            model_off: (0..mesh.models.len())
+                .map(|i| mesh.start_off.contains(&i))
+                .collect(),
             groups,
             _textures: textures
                 .into_iter()
@@ -1346,6 +1391,7 @@ impl WorldRenderer {
             ..frame
         };
         scene.upload_model_poses(&ctx.queue);
+        scene.upload_light_groups(&ctx.queue);
         // the G0 mutation knob (tests only; unset: no change), docs/RENDER_DETERMINISM_CONTRACT.md
         let mutate = crate::determinism::mutation();
         let mut vp = camera.view_projection();
@@ -1469,8 +1515,10 @@ impl WorldRenderer {
         // - consecutive surviving batches with the same recipe and material whose index ranges touch are one draw
         //   (the same triangles in the same order under the same state);
         // - the pipeline and the material bind group are set only when they change.
-        // The order of the batches that are drawn is untouched (RENDER_2009.md §5.1, buckets 0..22).
+        // The bucket order is untouched (RENDER_2009.md §5.1, buckets 0..22); inside a bucket the upload grouped the
+        // batches by material and laid their indices out in that order (REN-63), so the run merge joins them.
         // DC-DEFAULT: REN-23 (proposed), see the staged rows (pixel-neutral: the frame is byte-identical, tests/culling.rs)
+        // DC-DEFAULT: REN-63 (the material layout of a two-sided world; a ROM world keeps its order, tests/culling.rs)
         let planes = frustum_planes(vp);
         // (recipe, filler pipeline)
         let mut current: Option<(PassKind, bool)> = None;
@@ -2422,6 +2470,12 @@ pub struct GpuScene {
     model_transform: Vec<Option<Affine3A>>,
     model_posed: Vec<Vec<GpuVertex>>,
     model_pending: std::sync::Mutex<Vec<usize>>,
+    /// DSV-742: the lightmaps that carry light groups (lightmap index, size, layers), the index of the first lightmap
+    /// in `_textures`, the groups switched off (lower case) and the lightmaps still to be written to the GPU.
+    light_layers: Vec<(usize, u32, u32, crate::LightLayers)>,
+    lightmap_first: usize,
+    lights_off: std::collections::BTreeSet<Vec<u8>>,
+    light_pending: std::sync::Mutex<Vec<usize>>,
     sky_draws: Vec<(Batch, usize)>,
     blended: Vec<GpuBlended>,
     /// Names of the world models of the scene ([`SceneMesh::models`] order) and which of them are switched off.
@@ -2548,6 +2602,68 @@ impl GpuScene {
         }
     }
 
+    /// Switches the world's light group `name` (compared without case) on or off: the lightmaps that carry it are
+    /// composed again (their base plus the groups on) and written to the GPU at the next frame. Every group starts
+    /// on (REN-9). Returns whether any lightmap carries the group.
+    // DC-DEFAULT: DSV-742 (proposed) the server's light group states switch the lightmap layers
+    pub fn set_light_group(&mut self, name: &[u8], on: bool) -> bool {
+        let key = name.to_ascii_lowercase();
+        let changed = if on {
+            self.lights_off.remove(&key)
+        } else {
+            self.lights_off.insert(key.clone())
+        };
+        let mut hit = false;
+        let mut p = self.light_pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, (_, _, _, l)) in self.light_layers.iter().enumerate() {
+            if l.groups.iter().any(|(n, _)| *n == key) {
+                hit = true;
+                if changed && !p.contains(&k) {
+                    p.push(k);
+                }
+            }
+        }
+        hit
+    }
+
+    /// Whether the light group `name` is drawn (every group starts on).
+    pub fn light_group_on(&self, name: &[u8]) -> bool {
+        !self.lights_off.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Writes the lightmaps whose light groups changed since the last frame.
+    fn upload_light_groups(&self, queue: &wgpu::Queue) {
+        let mut p = self.light_pending.lock().unwrap_or_else(|e| e.into_inner());
+        for &k in p.iter() {
+            let (i, w, h, l) = &self.light_layers[k];
+            let Some(tex) = self._textures.get(self.lightmap_first + i) else {
+                continue;
+            };
+            let rgba = l.compose(|n| !self.lights_off.contains(n));
+            crate::perf::write_texture(
+                queue,
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * w.max(&1)),
+                    rows_per_image: Some(*h.max(&1)),
+                },
+                wgpu::Extent3d {
+                    width: *w.max(&1),
+                    height: *h.max(&1),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        p.clear();
+    }
+
     /// The current transform of world model `i` (`None`: the file position).
     pub fn model_transform(&self, i: usize) -> Option<Affine3A> {
         self.model_transform.get(i).copied().flatten()
@@ -2574,6 +2690,43 @@ impl GpuScene {
 
 /// The vertex range of each world model of `mesh` (from the lowest to the highest vertex its indices use: the scene
 /// builder appends a model's vertices together with its indices) and a copy of those vertices.
+/// REN-63: orders the opaque world draws by (bucket, material bind group), keeping their order inside each pair, and
+/// returns an index list in which every draw's triangles follow those of the draw before it (the opaque draws first,
+/// then the sky draws and the translucent models' draws in their own order); every `first_index` is moved to its new
+/// place. Consecutive drawn batches of one material then have touching index ranges, so the frame records them as
+/// one draw: a whole material of a bucket when nothing of it is culled. A range outside `indices` is kept empty.
+fn merge_layout(
+    indices: &[u32],
+    draws: &mut Vec<(Batch, usize)>,
+    draw_model: &mut Vec<Option<usize>>,
+    sky_draws: &mut [(Batch, usize)],
+    blended: &mut [GpuBlended],
+) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..draws.len()).collect();
+    // stable: the bucket order of RENDER_2009.md §5.1 step 5 stays, and inside a material the block order
+    order.sort_by_key(|&i| (draws[i].0.bucket, draws[i].1));
+    let (old_draws, old_model) = (std::mem::take(draws), std::mem::take(draw_model));
+    draws.extend(order.iter().map(|&i| old_draws[i]));
+    draw_model.extend(order.iter().map(|&i| old_model[i]));
+    let mut out = Vec::with_capacity(indices.len());
+    let mut place = |b: &mut Batch| {
+        let r = b.first_index as usize..(b.first_index as usize + b.index_count as usize);
+        let src = indices.get(r).unwrap_or(&[]);
+        b.first_index = out.len() as u32;
+        b.index_count = src.len() as u32;
+        out.extend_from_slice(src);
+    };
+    for (b, _) in draws.iter_mut().chain(sky_draws.iter_mut()) {
+        place(b);
+    }
+    for m in blended.iter_mut() {
+        for (b, _) in m.draws.iter_mut() {
+            place(b);
+        }
+    }
+    out
+}
+
 fn model_vertex_ranges(mesh: &SceneMesh) -> Vec<(u32, Vec<GpuVertex>)> {
     mesh.models
         .iter()

@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS bot_groups (
     loadout   TEXT NOT NULL DEFAULT '',
     enabled   INTEGER NOT NULL DEFAULT 0,
     created   INTEGER NOT NULL DEFAULT 0,
-    updated   INTEGER NOT NULL DEFAULT 0
+    updated   INTEGER NOT NULL DEFAULT 0,
+    style     TEXT NOT NULL DEFAULT 'classic'
 );
 CREATE TABLE IF NOT EXISTS bot_loadouts (
     login TEXT PRIMARY KEY COLLATE NOCASE,
@@ -60,6 +61,9 @@ pub enum RoomPick {
     Follow(String),
     /// The first listed room with a person whose title holds this text (`--room-title`).
     Title(String),
+    /// OPS-34: the bots go to the rooms with a person on every entry and channel of this lobby, up to this many per
+    /// room (0: half the room's seats); the group's entry and first channel are where they wait while nobody plays.
+    Roam(u32),
 }
 
 impl RoomPick {
@@ -68,13 +72,15 @@ impl RoomPick {
             RoomPick::Any => "any",
             RoomPick::Follow(_) => "follow",
             RoomPick::Title(_) => "title",
+            RoomPick::Roam(_) => "roam",
         }
     }
 
-    pub fn arg(&self) -> &str {
+    pub fn arg(&self) -> String {
         match self {
-            RoomPick::Any => "",
-            RoomPick::Follow(s) | RoomPick::Title(s) => s,
+            RoomPick::Any | RoomPick::Roam(0) => String::new(),
+            RoomPick::Follow(s) | RoomPick::Title(s) => s.clone(),
+            RoomPick::Roam(n) => n.to_string(),
         }
     }
 
@@ -101,7 +107,52 @@ impl RoomPick {
                 }
                 Ok(RoomPick::Title(arg.to_string()))
             }
-            other => Err(format!("room: {other:?} is not any, follow or title")),
+            "roam" if arg.is_empty() => Ok(RoomPick::Roam(0)),
+            "roam" => match arg.parse::<u32>() {
+                Ok(n) if (1..=MAX_PER_GROUP).contains(&n) => Ok(RoomPick::Roam(n)),
+                _ => Err(format!(
+                    "room: roam takes the bots per room, 1..{MAX_PER_GROUP}, or nothing for half the room's seats"
+                )),
+            },
+            other => Err(format!("room: {other:?} is not any, follow, title or roam")),
+        }
+    }
+}
+
+/// LG-452: how a group's bots aim and fight. `Classic` is the bots' behaviour before the option and passes nothing;
+/// `Human` passes `--style human` to dc-botclient.
+// DC-DEFAULT: LG-452 (proposed; OWNER REQUEST 2026-12-07)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Style {
+    #[default]
+    Classic,
+    Human,
+}
+
+impl Style {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Style::Classic => "classic",
+            Style::Human => "human",
+        }
+    }
+
+    /// A stored value; anything but `human` reads as classic (a row from before the column is classic).
+    fn stored(s: &str) -> Style {
+        if s.trim().eq_ignore_ascii_case("human") {
+            Style::Human
+        } else {
+            Style::Classic
+        }
+    }
+
+    /// The `style` of a write: `classic` or `human` (any ASCII case), nothing else.
+    fn from_json(v: &Value) -> Result<Style, String> {
+        let bad = || format!("style: {v} is not classic or human");
+        match v.as_str().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("classic") => Ok(Style::Classic),
+            Some(s) if s.eq_ignore_ascii_case("human") => Ok(Style::Human),
+            _ => Err(bad()),
         }
     }
 }
@@ -116,6 +167,8 @@ pub struct Group {
     pub channels: Vec<u32>,
     pub room: RoomPick,
     pub skill: String,
+    /// LG-452: `--style human` for `Human`, nothing for `Classic`.
+    pub style: Style,
     /// `account loadout` spec given to each bot before its next start (LG-251); "" = leave the kit alone.
     pub loadout: String,
     pub enabled: bool,
@@ -141,7 +194,7 @@ impl Group {
         json!({
             "id": self.id, "prefix": self.prefix, "count": self.count, "server_id": self.server_id,
             "channels": self.channels, "room": self.room.mode(), "room_arg": self.room.arg(),
-            "skill": self.skill, "loadout": self.loadout, "enabled": self.enabled,
+            "skill": self.skill, "style": self.style.as_str(), "loadout": self.loadout, "enabled": self.enabled,
         })
     }
 }
@@ -165,13 +218,14 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Group> {
             .collect(),
         room: RoomPick::from_parts(&mode, &arg).unwrap_or(RoomPick::Any),
         skill: r.get(7)?,
+        style: Style::stored(&r.get::<_, String>(10)?),
         loadout: r.get(8)?,
         enabled: r.get::<_, i64>(9)? != 0,
     })
 }
 
 const COLS: &str =
-    "id, prefix, count, server_id, channels, room_mode, room_arg, skill, loadout, enabled";
+    "id, prefix, count, server_id, channels, room_mode, room_arg, skill, loadout, enabled, style";
 
 /// Every group, by id.
 pub fn list(c: &Connection) -> rusqlite::Result<Vec<Group>> {
@@ -202,12 +256,13 @@ pub fn save(c: &Connection, g: &Group, now: i64) -> rusqlite::Result<i64> {
         g.skill,
         g.loadout,
         g.enabled as i64,
-        now
+        now,
+        g.style.as_str()
     ];
     if g.id == 0 {
         c.execute(
             "INSERT INTO bot_groups (prefix, count, server_id, channels, room_mode, room_arg, skill, loadout, enabled, \
-             created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+             created, updated, style) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
             p,
         )?;
         Ok(c.last_insert_rowid())
@@ -215,7 +270,7 @@ pub fn save(c: &Connection, g: &Group, now: i64) -> rusqlite::Result<i64> {
         c.execute(
             &format!(
                 "UPDATE bot_groups SET prefix = ?1, count = ?2, server_id = ?3, channels = ?4, room_mode = ?5, \
-                 room_arg = ?6, skill = ?7, loadout = ?8, enabled = ?9, updated = ?10 WHERE id = {}",
+                 room_arg = ?6, skill = ?7, loadout = ?8, enabled = ?9, updated = ?10, style = ?11 WHERE id = {}",
                 g.id
             ),
             p,
@@ -237,6 +292,25 @@ pub fn applied_loadout(c: &Connection, login: &str) -> rusqlite::Result<String> 
     )
     .optional()?
     .unwrap_or_default())
+}
+
+/// The draw rule of a random kit's guns (LG-453). A new value makes every bot account whose loadout spec draws guns
+/// (`random`) draw again once, at its next check: what an older rule gave (a specialist's item) is replaced.
+pub const RANDOM_DRAW: &str = "gp-classes-1";
+
+/// What `bot_loadouts` records for a spec: the spec itself, with ` @<RANDOM_DRAW>` after a spec that draws guns
+/// (`random`; `8:random` alone draws only a vest). A spec recorded under an older draw rule, or before it had one,
+/// differs and is given again.
+// DC-DEFAULT: LG-453 (proposed)
+pub fn applied_key(spec: &str) -> String {
+    let draws = spec
+        .split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("random"));
+    if draws {
+        format!("{spec} @{RANDOM_DRAW}")
+    } else {
+        spec.to_string()
+    }
 }
 
 pub fn set_applied_loadout(
@@ -401,6 +475,11 @@ pub fn parse(m: &Map<String, Value>, entries: &[Entry]) -> Result<Group, String>
         channels,
         room: RoomPick::from_parts(&text("room"), &text("room_arg"))?,
         skill: clean_skill(&text("skill"))?,
+        // LG-452: a body without `style` (an older client) is classic; `write` keeps an edited group's own style
+        style: match m.get("style").filter(|v| !v.is_null()) {
+            Some(v) => Style::from_json(v)?,
+            None => Style::Classic,
+        },
         loadout: clean_loadout(&text("loadout"))?,
         enabled,
     })
@@ -653,6 +732,539 @@ pub fn follow_text(
     }
 }
 
+// ------------------------------------------------------------------------------------------------- roaming
+
+/// OPS-34: how often the supervisor decides again where a roaming group's bots go.
+// DC-DEFAULT: OPS-34 (proposed; OWNER REQUEST 2026-12-07 "bots started by the admin tool can freely move between
+// servers and channels, filling whichever rooms become available")
+pub const ROAM_PLAN_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// OPS-34: the most bots of one group that move in one round (each move restarts a bot), so a burst of room changes
+/// does not restart the whole group at once.
+pub const ROAM_MOVES_PER_ROUND: usize = 2;
+/// OPS-34: the time a bot has to be seen in the room it was sent to; then that room is barred to it for `ROAM_BAR`.
+pub const ROAM_JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// OPS-34: how long a room that sent a bot away (a seat for a person, a refused join, its weapon limit) is not
+/// offered to that bot again.
+pub const ROAM_BAR: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Where one roaming bot goes: into room `no` of `channel`, or onto `channel` in no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RoamAt {
+    Room { entry: u32, channel: u32, no: u32 },
+    Wait { entry: u32, channel: u32 },
+}
+
+impl RoamAt {
+    pub fn entry(&self) -> u32 {
+        match *self {
+            RoamAt::Room { entry, .. } | RoamAt::Wait { entry, .. } => entry,
+        }
+    }
+
+    pub fn channel(&self) -> u32 {
+        match *self {
+            RoamAt::Room { channel, .. } | RoamAt::Wait { channel, .. } => channel,
+        }
+    }
+}
+
+/// A room of this lobby as a roaming group sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoamRoom {
+    pub entry: u32,
+    pub channel: u32,
+    pub no: u32,
+    pub title: String,
+    /// Members who are people (bots of any group, pool seats and declared bots do not count).
+    pub people: u32,
+    pub members: u32,
+    pub max_players: u32,
+    /// It has a password (the bots know none).
+    pub locked: bool,
+    /// This group's bots in it.
+    pub here: Vec<String>,
+    /// This group's bots whose equipped weapons fail its weapon limit.
+    pub refuses: Vec<String>,
+}
+
+impl RoamRoom {
+    pub fn at(&self) -> RoamAt {
+        RoamAt::Room {
+            entry: self.entry,
+            channel: self.channel,
+            no: self.no,
+        }
+    }
+
+    /// The most bots of one group in this room: the group's per-room number, else half the seats.
+    pub fn share(&self, per_room: u32) -> u32 {
+        if per_room > 0 {
+            per_room
+        } else {
+            self.max_players / 2
+        }
+    }
+}
+
+/// What a roaming group's round looks at: the rooms of every entry of this lobby (in entry, channel, room order), the
+/// people on each channel, the group's home (its entry and first channel) and the entries' names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoamView {
+    pub rooms: Vec<RoamRoom>,
+    pub people_on: BTreeMap<(u32, u32), u32>,
+    pub home: (u32, u32),
+    pub entry_names: BTreeMap<u32, String>,
+}
+
+impl RoamView {
+    fn entry_name(&self, id: u32) -> String {
+        self.entry_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("entry {id}"))
+    }
+
+    /// Where a bot without a room waits: the channel with the most people, else the group's home.
+    pub fn wait_spot(&self) -> RoamAt {
+        let busiest = self
+            .people_on
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .max_by_key(|((e, c), n)| (**n, std::cmp::Reverse((*e, *c))))
+            .map(|(k, _)| *k);
+        let (entry, channel) = busiest.unwrap_or(self.home);
+        RoamAt::Wait { entry, channel }
+    }
+
+    /// The dashboard's line for a bot at `at`.
+    pub fn text(&self, at: RoamAt, seated: bool) -> String {
+        match at {
+            RoamAt::Room { entry, channel, no } => {
+                let title = self
+                    .rooms
+                    .iter()
+                    .find(|r| r.at() == at)
+                    .map_or_else(String::new, |r| r.title.clone());
+                format!(
+                    "roaming: room \"{title}\" ({channel}-{no}) on {} / channel {channel}{}",
+                    self.entry_name(entry),
+                    if seated { "" } else { ", on its way" }
+                )
+            }
+            RoamAt::Wait { entry, channel } => format!(
+                "waiting: {} (on {} / channel {channel})",
+                if self.rooms.iter().any(|r| r.people > 0 && !r.locked) {
+                    "every room with a player is full or has its share of bots"
+                } else {
+                    "no room with a player"
+                },
+                self.entry_name(entry)
+            ),
+        }
+    }
+}
+
+/// One roaming bot's place and its history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoamBot {
+    pub at: RoamAt,
+    /// When it was sent there.
+    pub since: std::time::Instant,
+    /// It was seen in its room since it was sent there.
+    pub seated: bool,
+    /// Rooms not offered to it again before the time.
+    pub barred: Vec<(RoamAt, std::time::Instant)>,
+    /// The dashboard's line.
+    pub text: String,
+}
+
+/// OPS-34: the places of one roaming group's bots, kept by the supervisor thread between its rounds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Roam {
+    pub bots: BTreeMap<String, RoamBot>,
+}
+
+impl Roam {
+    /// One round over `view` for the bots `names` with `per_room` bots per room (0: half its seats). `taken` holds the
+    /// seats the groups planned before this one sent bots to and that are not in yet; this group's are added. A bot
+    /// stays in its room while a person is in it; it moves when no person is left, when the room sent it away (a seat
+    /// for a person, a refused join, its weapon limit, a password) or when the room has more than its share; free
+    /// bots go to the room with the fewest of the group's bots per seat not held by a person, never taking its last
+    /// free seat, else wait on the channel with the most people; then, while it spreads them better, a bot of the
+    /// fullest room goes to the emptiest one. At most `ROAM_MOVES_PER_ROUND` running bots move; a new bot's first
+    /// place is no move. Returns a log line per move.
+    pub fn step(
+        &mut self,
+        per_room: u32,
+        names: &[String],
+        view: &RoamView,
+        taken: &mut BTreeMap<RoamAt, u32>,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        let wait = view.wait_spot();
+        self.bots.retain(|n, _| names.contains(n));
+        let mut fresh = std::collections::BTreeSet::new();
+        for n in names {
+            if !self.bots.contains_key(n) {
+                fresh.insert(n.clone());
+                self.bots.insert(
+                    n.clone(),
+                    RoamBot {
+                        at: wait,
+                        since: now,
+                        seated: false,
+                        barred: Vec::new(),
+                        text: String::new(),
+                    },
+                );
+            }
+        }
+        let room = |at: RoamAt| view.rooms.iter().find(|r| r.at() == at);
+        // 1. who stays, who must go (and why)
+        let mut kept: BTreeMap<RoamAt, Vec<String>> = BTreeMap::new();
+        let mut leave: BTreeMap<String, &'static str> = BTreeMap::new();
+        for (n, b) in self.bots.iter_mut() {
+            b.barred.retain(|(_, until)| now < *until);
+            if fresh.contains(n) {
+                continue;
+            }
+            let RoamAt::Room { .. } = b.at else { continue };
+            let bar = |b: &mut RoamBot| b.barred.push((b.at, now + ROAM_BAR));
+            let why = match room(b.at) {
+                None => Some("its room closed"),
+                Some(r) if r.people == 0 => Some("no player left in its room"),
+                Some(r) if r.locked => Some("its room has a password"),
+                Some(r) if r.refuses.contains(n) => {
+                    bar(b);
+                    Some("its kit fails the room's weapon limit")
+                }
+                Some(r) if r.here.contains(n) => {
+                    b.seated = true;
+                    None
+                }
+                Some(_) if b.seated => {
+                    bar(b);
+                    Some("the room sent it away")
+                }
+                Some(_) if now >= b.since + ROAM_JOIN_WAIT => {
+                    bar(b);
+                    Some("it did not get into its room")
+                }
+                Some(_) => None,
+            };
+            match why {
+                Some(w) => {
+                    leave.insert(n.clone(), w);
+                }
+                None => kept.entry(b.at).or_default().push(n.clone()),
+            }
+        }
+        // 2. a room over its share gives up its last bots (one on its way before one seated)
+        for (at, bots) in kept.iter_mut() {
+            let share = room(*at).map_or(0, |r| r.share(per_room)) as usize;
+            if bots.len() > share {
+                bots.sort_by_key(|n| (self.bots[n].seated, std::cmp::Reverse(n.clone())));
+                for n in bots.drain(..bots.len() - share) {
+                    leave.insert(n, "its room has more than its share of bots");
+                }
+            }
+        }
+        let mut assigned: BTreeMap<RoamAt, u32> =
+            kept.iter().map(|(at, v)| (*at, v.len() as u32)).collect();
+        let mut pending: BTreeMap<RoamAt, u32> = BTreeMap::new();
+        for (at, v) in &kept {
+            let r = room(*at);
+            let n = v
+                .iter()
+                .filter(|n| !r.is_some_and(|r| r.here.contains(n)))
+                .count() as u32;
+            pending.insert(*at, n);
+        }
+        // 3. the free bots: those that must leave first, then the waiting and the new ones
+        let mut order: Vec<String> = leave.keys().cloned().collect();
+        order.extend(
+            self.bots
+                .iter()
+                .filter(|(n, b)| {
+                    !leave.contains_key(*n)
+                        && (fresh.contains(*n) || matches!(b.at, RoamAt::Wait { .. }))
+                })
+                .map(|(n, _)| n.clone()),
+        );
+        let mut moves = 0usize;
+        let mut lines = Vec::new();
+        for n in order {
+            let b = self.bots.get_mut(&n).expect("listed");
+            let left = |r: &RoamRoom| {
+                let at = r.at();
+                let mine = assigned.get(&at).copied().unwrap_or(0);
+                let coming =
+                    pending.get(&at).copied().unwrap_or(0) + taken.get(&at).copied().unwrap_or(0);
+                let seats = r
+                    .max_players
+                    .saturating_sub(r.members)
+                    .saturating_sub(1)
+                    .saturating_sub(coming);
+                r.share(per_room).saturating_sub(mine).min(seats)
+            };
+            let pick = view
+                .rooms
+                .iter()
+                .filter(|r| r.people > 0 && !r.locked && !r.refuses.contains(&n))
+                .filter(|r| !b.barred.iter().any(|(at, _)| *at == r.at()))
+                .filter(|r| left(r) > 0)
+                .min_by_key(|r| {
+                    let mine = assigned.get(&r.at()).copied().unwrap_or(0);
+                    (
+                        mine * 1000 / r.max_players.saturating_sub(r.people).max(1),
+                        r.at(),
+                    )
+                })
+                .map(RoamRoom::at);
+            let to = match (pick, b.at) {
+                (Some(at), _) => at,
+                // a waiting bot stays where it waits unless nobody is on that channel and somebody is elsewhere
+                (None, RoamAt::Wait { entry, channel })
+                    if !fresh.contains(&n)
+                        && (view.people_on.get(&(entry, channel)).copied().unwrap_or(0) > 0
+                            || !view.people_on.values().any(|p| *p > 0)) =>
+                {
+                    b.at
+                }
+                (None, _) => wait,
+            };
+            let why = leave.get(&n).copied();
+            if to == b.at && !fresh.contains(&n) {
+                b.text = view.text(b.at, b.seated);
+                continue;
+            }
+            if !fresh.contains(&n) {
+                if moves >= ROAM_MOVES_PER_ROUND {
+                    b.text = format!(
+                        "{}; moves when the group's next move is due",
+                        why.unwrap_or("a room wants it")
+                    );
+                    continue;
+                }
+                moves += 1;
+            }
+            b.at = to;
+            b.since = now;
+            b.seated = false;
+            b.text = view.text(to, false);
+            if let RoamAt::Room { .. } = to {
+                *assigned.entry(to).or_default() += 1;
+                *pending.entry(to).or_default() += 1;
+            }
+            let place = match to {
+                RoamAt::Room { entry, channel, no } => format!(
+                    "room {channel}-{no} on {} channel {channel}",
+                    view.entry_name(entry)
+                ),
+                RoamAt::Wait { entry, channel } => {
+                    format!("wait on {} channel {channel}", view.entry_name(entry))
+                }
+            };
+            lines.push(match why {
+                Some(w) => format!("{n} to {place} ({w})"),
+                None if fresh.contains(&n) => format!("{n} starts: {place}"),
+                None => format!("{n} to {place}"),
+            });
+        }
+        // 4. spreading: while a move leaves the group's bots better spread (the room left has more of them per seat not
+        // held by a person than the room gone to has after the move), a bot of the fullest room goes to the emptiest
+        // room with room for it; so a room opened while every bot sits elsewhere still gets its part
+        let free_seats = |r: &RoamRoom| u64::from(r.max_players.saturating_sub(r.people).max(1));
+        while moves < ROAM_MOVES_PER_ROUND {
+            let count = |at: RoamAt| u64::from(assigned.get(&at).copied().unwrap_or(0));
+            let mut best: Option<(String, RoamAt, RoamAt, u64, u64)> = None;
+            for (from, v) in &kept {
+                let Some(a) = room(*from) else { continue };
+                let (na, sa) = (count(*from), free_seats(a));
+                for b in view
+                    .rooms
+                    .iter()
+                    .filter(|r| r.at() != *from && r.people > 0 && !r.locked)
+                {
+                    let at = b.at();
+                    let coming = pending.get(&at).copied().unwrap_or(0)
+                        + taken.get(&at).copied().unwrap_or(0);
+                    let seats = b
+                        .max_players
+                        .saturating_sub(b.members)
+                        .saturating_sub(1)
+                        .saturating_sub(coming);
+                    let (nb, sb) = (count(at), free_seats(b));
+                    if seats == 0 || u64::from(b.share(per_room)) <= nb || na * sb <= (nb + 1) * sa
+                    {
+                        continue;
+                    }
+                    let Some(n) = v.iter().rev().find(|n| {
+                        !b.refuses.contains(*n)
+                            && !self.bots[*n].barred.iter().any(|(x, _)| *x == at)
+                    }) else {
+                        continue;
+                    };
+                    // the largest gap first
+                    let better = best
+                        .as_ref()
+                        .is_none_or(|(_, _, _, x, y)| na * sb * y > x * (nb + 1) * sa);
+                    if better {
+                        best = Some((n.clone(), *from, at, na * sb, (nb + 1) * sa));
+                    }
+                }
+            }
+            let Some((n, from, to, _, _)) = best else {
+                break;
+            };
+            moves += 1;
+            kept.get_mut(&from).expect("listed").retain(|x| *x != n);
+            *assigned.entry(from).or_default() -= 1;
+            let b = self.bots.get_mut(&n).expect("listed");
+            if !b.seated {
+                *pending.entry(from).or_default() -= 1;
+            }
+            *assigned.entry(to).or_default() += 1;
+            *pending.entry(to).or_default() += 1;
+            b.at = to;
+            b.since = now;
+            b.seated = false;
+            b.text = view.text(to, false);
+            if let RoamAt::Room { entry, channel, no } = to {
+                lines.push(format!(
+                    "{n} to room {channel}-{no} on {} channel {channel} (spreading: its room has more of the group's \
+                     bots per seat)",
+                    view.entry_name(entry)
+                ));
+            }
+        }
+        // the kept bots' lines
+        for v in kept.values() {
+            for n in v {
+                let b = self.bots.get_mut(n).expect("listed");
+                b.text = view.text(b.at, b.seated);
+            }
+        }
+        for (at, n) in pending {
+            if n > 0 {
+                *taken.entry(at).or_default() += n;
+            }
+        }
+        lines
+    }
+}
+
+/// OPS-34: the rooms and channels of this lobby's entries as roaming group bots `names` see them (clan channels and
+/// other lobbies' entries are out of reach); `home` is the group's entry and first channel.
+pub fn roam_view(st: &Core, entries: &[Entry], names: &[String], home: (u32, u32)) -> RoamView {
+    let mut human: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut is_human = |a: u32| {
+        *human
+            .entry(a)
+            .or_insert_with(|| crate::lifecycle::is_human(st, a))
+    };
+    let mut mine: BTreeMap<u32, String> = BTreeMap::new();
+    for n in names {
+        let acc: Option<i64> = st
+            .db
+            .query_row(
+                "SELECT user_no FROM accounts WHERE login = ?1",
+                [n.to_ascii_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(a) = acc {
+            mine.insert(a as u32, n.clone());
+        }
+    }
+    let entry_of = |ch: u32| {
+        (!crate::clan::is_clan_channel(ch))
+            .then(|| entries.iter().find(|e| e.owns(ch)).map(|e| e.id))
+            .flatten()
+    };
+    let mut people_on = BTreeMap::new();
+    for e in entries {
+        for ch in e.channel_ids() {
+            people_on.insert((e.id, ch), 0u32);
+        }
+    }
+    for s in st.sessions.values().filter(|s| s.in_lobby && !s.closing) {
+        let (Some(a), Some(ch)) = (s.account, s.channel) else {
+            continue;
+        };
+        if let Some(e) = entry_of(ch) {
+            if is_human(a) {
+                *people_on.entry((e, ch)).or_default() += 1;
+            }
+        }
+    }
+    let mut rooms = Vec::new();
+    for r in st.rooms.values() {
+        let Some(entry) = entry_of(r.key.channel) else {
+            continue;
+        };
+        let mut room = RoamRoom {
+            entry,
+            channel: r.key.channel,
+            no: r.key.no,
+            title: r.title.clone(),
+            members: r.members.len() as u32,
+            max_players: r.max_players,
+            locked: !r.password.is_empty(),
+            ..RoamRoom::default()
+        };
+        for m in &r.members {
+            if let Some(n) = mine.get(&m.account) {
+                room.here.push(n.clone());
+            } else if is_human(m.account) {
+                room.people += 1;
+            }
+        }
+        if r.weapon_limit != 0 {
+            room.refuses = mine
+                .iter()
+                .filter(|(a, _)| !crate::room::arms_ok(st, r.key, **a))
+                .map(|(_, n)| n.clone())
+                .collect();
+        }
+        rooms.push(room);
+    }
+    rooms.sort_by_key(|r| r.at());
+    RoamView {
+        rooms,
+        people_on,
+        home,
+        entry_names: entries.iter().map(|e| (e.id, e.name.clone())).collect(),
+    }
+}
+
+/// OPS-34: the card's line of a roaming group.
+pub fn roam_text(per_room: u32, entries: &[Entry], others: &[String]) -> String {
+    let names = entries
+        .iter()
+        .map(|e| e.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let share = if per_room == 0 {
+        "half a room's seats".to_string()
+    } else {
+        format!("{per_room} bot{}", if per_room == 1 { "" } else { "s" })
+    };
+    let mut t = format!(
+        "Roams every channel of {names}: rooms with a person, no password and a free seat left, up to {share} per room.          With no such room the bots wait on the channel with the most people, else on the group's entry and first channel."
+    );
+    if !others.is_empty() {
+        t.push_str(&format!(
+            " {} belong{} to another lobby: out of this group's reach (make a group in that instance's Bots tab).",
+            others.join(", "),
+            if others.len() == 1 { "s" } else { "" }
+        ));
+    }
+    t
+}
+
 // ------------------------------------------------------------------------------------------------- HTTP
 
 type Reply = (u16, &'static str, String);
@@ -746,14 +1358,20 @@ fn describe(g: &Group) -> String {
         RoomPick::Any => "any room with a person".to_string(),
         RoomPick::Follow(n) => format!("following {n}"),
         RoomPick::Title(t) => format!("rooms titled *{t}*"),
+        RoomPick::Roam(0) => "roaming, up to half a room's seats per room".to_string(),
+        RoomPick::Roam(n) => format!("roaming, up to {n} per room"),
     };
     format!(
-        "{} x{} on entry {} channels {}, {room}, skill {}{}{}",
+        "{} x{} on entry {} channels {}, {room}, skill {}{}{}{}",
         g.prefix,
         g.count,
         g.server_id,
         channels_text(&g.channels),
         g.skill,
+        match g.style {
+            Style::Classic => "",
+            Style::Human => ", style human",
+        },
         if g.loadout.is_empty() {
             String::new()
         } else {
@@ -789,6 +1407,10 @@ pub fn write(st: &mut Core, path: &str, m: &Map<String, Value>, now: i64) -> Rep
             // an edit that does not say keeps the group running or stopped
             if !m.contains_key("enabled") {
                 g.enabled = old.enabled;
+            }
+            // LG-452: nor one that does not name a style (a client from before the option) its style
+            if m.get("style").is_none_or(Value::is_null) {
+                g.style = old.style;
             }
         }
         if let Err(e) = check_against(&g, &all, max_total) {
@@ -954,6 +1576,8 @@ pub fn status_json(shared: &Shared) -> Value {
                         "uptime_secs": p.map_or(0, |p| p.uptime_secs), "retry_in_secs": p.map_or(0, |p| p.retry_in_secs),
                         "last_exit": p.map_or(String::new(), |p| p.last_exit.clone()),
                         "note": p.map_or(String::new(), |p| p.note.clone()),
+                        // OPS-34: a roaming bot's room or wait
+                        "roam": p.map_or(String::new(), |p| p.roam.clone()),
                         "lobby": lobby_place(&g, name),
                     })
                 })
@@ -970,6 +1594,10 @@ pub fn status_json(shared: &Shared) -> Value {
                 let place = place_of_player(&g, &entries, nick);
                 let (level, text) = follow_text(nick, &place, &entries, &others);
                 v["follow"] = json!({"level": level, "text": text});
+            }
+            // OPS-34: what a roaming group covers
+            if let RoomPick::Roam(per_room) = &grp.room {
+                v["roam"] = json!({"text": roam_text(*per_room, &entries, &others)});
             }
             v["bots"] = json!(bots);
             v

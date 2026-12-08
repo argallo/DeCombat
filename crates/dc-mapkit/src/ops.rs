@@ -18,7 +18,7 @@ use crate::diag::{Code, Diagnostic, Diagnostics};
 use crate::geom::{self, unit_circle, V3};
 use crate::project::{
     BoxF, BrushRole, Heights, Import, MapObject, Material, MaterialFlags, PrefabInstance, Project,
-    PropValue, RomPiece, Solid, SolidKind, Terrain, TextureRef, Vec3f, STAND_OFFSET,
+    PropValue, RomPiece, Solid, SolidKind, SolidLight, Terrain, TextureRef, Vec3f, STAND_OFFSET,
 };
 use crate::vocab_names as v;
 use serde::{Deserialize, Serialize};
@@ -200,6 +200,9 @@ pub enum Op {
         /// A wedge only: which way it climbs, instead of a `rot_y_deg`.
         #[serde(default)]
         rises: Option<WedgeRise>,
+        /// The solid's own light (MAP-127, MAP-128): a value, `[r, g, b]`, `"match"` or `"bake"` (the default).
+        #[serde(default)]
+        light: Option<SolidLight>,
     },
     #[serde(rename = "solid.set")]
     SolidSet {
@@ -221,6 +224,9 @@ pub enum Op {
         /// A wedge only: which way it climbs, instead of a `rot_y_deg`.
         #[serde(default)]
         rises: Option<WedgeRise>,
+        /// The solid's own light (MAP-127, MAP-128); `"bake"` clears it.
+        #[serde(default)]
+        light: Option<SolidLight>,
     },
     #[serde(rename = "terrain.gen")]
     TerrainGen {
@@ -595,6 +601,7 @@ pub fn example_ops() -> Vec<Op> {
             brush: None,
             ground: true,
             rises: None,
+            light: None,
         },
         Op::SolidSet {
             id: "solid_1".into(),
@@ -606,6 +613,7 @@ pub fn example_ops() -> Vec<Op> {
             group: Some("cover".into()),
             brush: Some(BrushRole::WorldModel),
             rises: None,
+            light: None,
         },
         Op::TerrainGen {
             preset: Preset::Valley,
@@ -1122,6 +1130,7 @@ fn apply_one(
             brush,
             ground,
             rises,
+            light,
         } => {
             finite3("pos", *pos)?;
             finite3("size", *size)?;
@@ -1149,6 +1158,7 @@ fn apply_one(
                 faces: faces.clone(),
                 group: group.clone(),
                 brush: *brush,
+                light: SolidLight::stored(*light),
             };
             check_solid(p, &s, diags)?;
             if *ground {
@@ -1167,6 +1177,7 @@ fn apply_one(
             group,
             brush,
             rises,
+            light,
         } => {
             let Some(mut s) = p.solid(id).cloned() else {
                 return Err(unknown_id(id));
@@ -1205,6 +1216,9 @@ fn apply_one(
             }
             if let Some(b) = brush {
                 s.brush = Some(*b);
+            }
+            if let Some(l) = light {
+                s.light = SolidLight::stored(Some(*l));
             }
             check_solid(p, &s, diags)?;
             *p.solid_mut(id).expect("checked") = s;
@@ -1968,6 +1982,9 @@ fn check_solid(p: &Project, s: &Solid, _diags: &mut Diagnostics) -> Result<(), D
             return Err(d);
         }
     }
+    if let Some(e) = crate::solid_light::check(s.light) {
+        return Err(Diagnostic::new(Code::SolidLight, "light", e));
+    }
     Ok(())
 }
 
@@ -2647,6 +2664,7 @@ mod tests {
                     group,
                     brush,
                     rises,
+                    light,
                 } => Op::SolidSet {
                     id: "solid_2".into(),
                     pos,
@@ -2657,6 +2675,7 @@ mod tests {
                     group,
                     brush,
                     rises,
+                    light,
                 },
                 Op::Remove { .. } => Op::Remove {
                     id: "player_spawn_1".into(),
@@ -2861,6 +2880,7 @@ mod tests {
                     brush: None,
                     ground: true,
                     rises: None,
+                    light: None,
                 },
                 Op::Add {
                     class: v::CLASS_PLAYER_SPAWN.into(),
@@ -3166,6 +3186,7 @@ mod tests {
                 brush: None,
                 ground: false,
                 rises: None,
+                light: None,
             }],
         )
         .unwrap_err();

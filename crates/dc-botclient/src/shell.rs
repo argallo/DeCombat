@@ -434,6 +434,17 @@ pub struct MoveReport {
     pub trailer: MoveTrailer,
 }
 
+impl MoveReport {
+    /// BOT-206: the view the update shows: the body angles (pitch, yaw, 0) and the view pitch in the first aux word,
+    /// where the client sends it and the match server reads it for every other client's picture of this player's aim
+    /// (its aim note). Without it the word is 0 and the bot is drawn looking level.
+    // DC-DEFAULT: BOT-206 (proposed) sent with `--style human`
+    pub fn set_view(&mut self, yaw: f32, pitch: f32) {
+        self.angles = [pitch, yaw, 0.0];
+        self.aux[0] = pitch.to_bits();
+    }
+}
+
 /// `UP_PLAYER_UPDATE` (0x64) unreliable body: `[pu_flags][yaw8c][body_angles][aux][control][trailer]`.
 // SPEC: GAME_MESSAGES_2009_C2S.md §2.1 (layout, DISASM cshell+0x5fc0a..0x5ff80); UDP_SESSION_2009_B_addendum_disasm.md B16
 pub fn player_update_body(u: &MoveReport) -> BitWriter {
@@ -562,6 +573,17 @@ pub struct RosterRecord {
     // DISASM: cshell+0x2c97c..0x2c97f (read into edi), cshell+0x2ccaf (passed to the board row); EVIDENCE:
     // cshell+0xcbea0 (the death panel's name colour)
     pub name_colour: u32,
+    /// Field 21 `m1` (record +0x1f8): in the co-op class the player's lives counting the current one, the field 0xd7
+    /// sub 2 `b` also writes (the own value decides the class-5 respawn wait).
+    // SPEC: GAME_MESSAGES_2009_S2C.md §3.2.1 row 21; FIRETEAM_2009.md §2.1 row 0x6b, §2.3
+    pub mode_m1: u8,
+    /// Field 21 `m2`, `m3`, `m4` (record +0x1f4, +0x1fc, +0x200): in the co-op class the result row's total score,
+    /// longest lifetime (ms) and kill score.
+    // SPEC: GAME_MESSAGES_2009_S2C.md §3.2.1 row 21; EVIDENCE: cshell+0x137720 (the result row copies +0x1f4, +0x1fc,
+    // +0x200); DISASM: cshell+0x1315c0 (the co-op row's controls)
+    pub mode_m2: u32,
+    pub mode_m3: u32,
+    pub mode_m4: u16,
     /// Fields 15-16: the clan block (`None` when `has_group` is clear).
     pub clan: Option<RosterClan>,
 }
@@ -619,11 +641,11 @@ pub fn read_player_info(r: &mut BitReader<'_>) -> RosterRecord {
     r.read_bit();
     r.read_bit();
     r.read_u8();
-    r.read_u8();
-    r.read_u32();
-    r.read_u32();
+    p.mode_m1 = r.read_u8();
+    p.mode_m2 = r.read_u32();
+    p.mode_m3 = r.read_u32();
     if r.remaining_bits() >= 16 {
-        r.read_u16();
+        p.mode_m4 = r.read_u16();
         p.complete = true;
     }
     p
@@ -963,7 +985,7 @@ pub fn read_team_pair(r: &mut BitReader<'_>) -> [u8; 2] {
     [r.read_u8(), r.read_u8()]
 }
 
-/// One `GS_PLAYER_SUMMARY` (0x65) row (head; the co-op block of mode class 5 is not read).
+/// One `GS_PLAYER_SUMMARY` (0x65) row: the head and, in mode class 5, the co-op block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SummaryRow {
     pub pid: u8,
@@ -973,15 +995,27 @@ pub struct SummaryRow {
     pub gp_gain: u32,
     pub gp_bonus: u32,
     pub flag: bool,
+    /// The co-op block `c1`, `c2`, `c3`, `c4` (record +0x208, +0x204, +0x1f4, +0x1fc); `None` outside class 5.
+    pub coop: Option<[u32; 4]>,
 }
 
 /// Reads `GS_PLAYER_SUMMARY` (0x65): `[pid:u8][unused:objref16][exp_before:u32][exp_gain:u32][exp_bonus:u32]
 /// [gp_gain:u32][gp_bonus:u32][flag:bool1]`.
 // SPEC: GAME_MESSAGES_2009_S2C.md §3.4 (cshell+0x2e2fd..0x2e4c6)
 pub fn read_player_summary(r: &mut BitReader<'_>) -> SummaryRow {
+    read_player_summary_in(r, None)
+}
+
+/// [`read_player_summary`] in mode class `mode_class`: in class 5 also the co-op block `[c1:u32][n:u32] n x [bool1]
+/// [c2:u32][c3:u32][c4:u32]` (the `n` flags are read and dropped).
+// SPEC: GAME_MESSAGES_2009_S2C.md §3.4 row 0x65 (co-op block: record +0x208 `c1`, +0x204 `c2`, +0x1f4 `c3`, +0x1fc
+// `c4`)
+// EVIDENCE: cshell+0x2c430 (cshell+0x2e388..0x2e3f5: the block read only when the class is 5;
+// cshell+0x2e470..0x2e495: the stores)
+pub fn read_player_summary_in(r: &mut BitReader<'_>, mode_class: Option<u8>) -> SummaryRow {
     let pid = r.read_u8();
     let _unused = r.read_u16();
-    SummaryRow {
+    let mut s = SummaryRow {
         pid,
         exp_before: r.read_u32(),
         exp_gain: r.read_u32(),
@@ -989,7 +1023,17 @@ pub fn read_player_summary(r: &mut BitReader<'_>) -> SummaryRow {
         gp_gain: r.read_u32(),
         gp_bonus: r.read_u32(),
         flag: r.read_bit(),
+        coop: None,
+    };
+    if mode_class == Some(5) {
+        let c1 = r.read_u32();
+        let n = r.read_u32() as i32;
+        for _ in 0..n.clamp(0, 4096) {
+            r.read_bit();
+        }
+        s.coop = Some([c1, r.read_u32(), r.read_u32(), r.read_u32()]);
     }
+    s
 }
 
 /// Reads a quaternion (for logs of the stream).
@@ -1069,6 +1113,39 @@ mod tests {
         let b = hello_blob("Ä€x", "");
         assert_eq!(&b[..4], &[0xC4, b'?', b'x', 0]);
         assert_eq!(&b[0x82..0x88], &[0xC4, 0x00, 0xAC, 0x20, b'x', 0]);
+    }
+
+    /// BOT-206: the view pitch a human-style bot aims with is the first aux word of its update (after the flag word,
+    /// the yaw byte and the three body angles), as the client writes it; the body angles carry it too.
+    #[test]
+    fn the_update_carries_the_view_pitch_in_the_first_aux_word() {
+        let mut u = MoveReport {
+            angles: [0.0; 3],
+            aux: [0; 6],
+            aim: None,
+            control: 0,
+            trailer: MoveTrailer {
+                move_seq: 0,
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                time: 0.0,
+                on_ground: 1,
+                surface: 0,
+                standing: u64::MAX,
+            },
+        };
+        let level = player_update_body(&u);
+        u.set_view(1.25, -0.4);
+        let w = player_update_body(&u);
+        let mut r = w.reader();
+        let _flags = r.read_u16();
+        let _yaw8 = r.read_u8();
+        let angles = [r.read_f32(), r.read_f32(), r.read_f32()];
+        let aux0 = f32::from_bits(r.read_u32());
+        assert_eq!(angles, [-0.4, 1.25, 0.0]);
+        assert_eq!(aux0, -0.4, "looking up 0.4 rad");
+        // the same size as an update without it (the word is always there)
+        assert_eq!(w.bit_len(), level.bit_len());
     }
 
     #[test]

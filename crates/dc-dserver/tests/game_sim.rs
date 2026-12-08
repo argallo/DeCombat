@@ -2122,7 +2122,7 @@ fn coop_ai_created_hit_killed_hidden_and_reused() {
             (false, true, 0xff, 0, 2, 1)
         );
         assert_eq!((health as f64 * 100.0) as u32, 100, "full bar");
-        assert_eq!(caption, b"AI".to_vec());
+        assert!(caption.is_empty(), "DSV-695: no caption for an ordinary AI");
         assert_eq!(o.flags, Some(0x3803), "visible");
         assert_eq!(o.dims, Some([15.0, 50.0, 15.0]));
         assert_eq!(o.attached.len(), 1);
@@ -2193,11 +2193,17 @@ fn coop_ai_created_hit_killed_hidden_and_reused() {
     assert!(s.errors.is_empty(), "{:?}", s.errors);
     let (stage, values, names) = s.coop_result.clone().expect("mission over");
     assert_eq!(stage, 2, "complete banner");
-    assert_eq!(values[1], 1, "waves cleared");
+    // DSV-670: c2 = the kills row
     assert_eq!(
-        values[2], 6,
+        values[1], 6,
         "AIs killed (wave 1 of the synthetic plan: 4 + 2)"
     );
+    assert_eq!(
+        values[2..5],
+        [0, 0, 0],
+        "no multiplier, survival or time score"
+    );
+    assert!(values[5] >= 1000, "mission time in ms: {}", values[5]);
     assert_eq!(names.len(), 2);
     let ai_objs: Vec<u16> = s
         .objects
@@ -2234,8 +2240,9 @@ fn coop_ai_created_hit_killed_hidden_and_reused() {
     );
     // each kill emptied the bar
     assert!(s.npc_health.iter().filter(|h| h.2 == 0.0).count() >= 6);
-    // the summary's co-op block: points, kills, points, deaths
-    net.run_for(4_000);
+    // the summary's co-op block: combo kills, kills, points, the longest life in ms (after the result panel's hold,
+    // DSV-670; DSV-686)
+    net.run_for(6_000);
     let row = net
         .c(0)
         .seen
@@ -2244,9 +2251,10 @@ fn coop_ai_created_hit_killed_hidden_and_reused() {
         .find(|r| r.0 == p0 as u8)
         .copied();
     let (_, c) = row.expect("co-op summary block");
-    assert_eq!((c[1], c[3]), (6, 0));
-    assert_eq!(c[0], c[2]);
-    assert!(c[0] >= kills.last().unwrap().4);
+    assert_eq!(c[1], 6);
+    assert!(c[0] <= 6, "combo kills are kills");
+    assert!(c[3] > 0, "the life in play counts to the end");
+    assert!(c[2] >= kills.last().unwrap().4);
     assert!(
         net.c(0).seen.errors.is_empty(),
         "{:?}",
@@ -2276,7 +2284,21 @@ fn coop_lives_arrive_before_the_death_and_end_the_respawns() {
     coop_add(&mut net, 1, "Dave");
     coop_add(&mut net, 2, "Big Erin");
     assert!(net.run_until(60_000, |n| n.c(0).seen.coop_result.is_some()));
-    net.run_for(500);
+    // DSV-670: 0x48 closes the 2009 client's result panel, so it comes only after the panel opened (1000 ms, the
+    // client's default for stage 3) and showed its rows; 0x3f the second pause later
+    let result_at = net.now;
+    let limit = net.now + 20_000;
+    assert!(net.run_until(limit, |n| n.c(0).seen.result_screen.is_some()));
+    let (close_at, _) = net.c(0).seen.round_close.expect("0x48");
+    let screen_at = net.c(0).seen.result_screen.unwrap();
+    let open = dc_dserver::game::coop::DEFAULT_PANEL_MS;
+    let span = dc_dserver::game::coop::COOP_PANEL_SPAN_MS;
+    assert!(
+        close_at + 50 >= result_at + open + span,
+        "0x48 at {} ms after 0x46",
+        close_at - result_at
+    );
+    assert!(screen_at >= close_at + 2_900, "0x3f after the second pause");
     for i in 0..2 {
         let s = &net.c(i).seen;
         assert!(s.errors.is_empty(), "client {i}: {:?}", s.errors);
@@ -2312,7 +2334,8 @@ fn coop_lives_arrive_before_the_death_and_end_the_respawns() {
         );
         let (stage, values, _) = s.coop_result.clone().unwrap();
         assert_eq!(stage, 3, "failed banner");
-        assert_eq!(values[3], 4, "four human deaths");
+        assert_eq!(values[3], 0, "DSV-670: c4 is the time score");
+        assert!(values[5] >= 1000, "mission time in ms");
     }
     assert!(net
         .logs

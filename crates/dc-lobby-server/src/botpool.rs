@@ -128,15 +128,18 @@ pub fn kit_spec(st: &Core) -> Option<String> {
 // DC-DEFAULT: LG-438 (proposed, OWNER REQUEST 2026-11-09 "allow bots to buy things like light vests so that they move
 // faster in the game")
 fn give_kit(st: &Core, accounts: &[u32]) -> Result<String, rusqlite::Error> {
+    let redrawn = redraw_old_kits(st, accounts)?;
     let Some(spec) = kit_spec(st) else {
-        return Ok(String::new());
+        return Ok(redrawn);
     };
     let (mut given, mut refused) = (0usize, None);
     for &a in accounts {
         let Some(acc) = db::account_by_no(&st.db, a)? else {
             continue;
         };
-        if crate::botgroups::applied_loadout(&st.db, &acc.login)? == spec {
+        if crate::botgroups::applied_loadout(&st.db, &acc.login)?
+            == crate::botgroups::applied_key(&spec)
+        {
             continue;
         }
         st.db.execute_batch("SAVEPOINT pool_kit")?;
@@ -146,7 +149,7 @@ fn give_kit(st: &Core, accounts: &[u32]) -> Result<String, rusqlite::Error> {
                 crate::botgroups::set_applied_loadout(
                     &st.db,
                     &acc.login,
-                    &spec,
+                    &crate::botgroups::applied_key(&spec),
                     crate::clock::unix_now(),
                 )?;
                 given += 1;
@@ -158,7 +161,7 @@ fn give_kit(st: &Core, accounts: &[u32]) -> Result<String, rusqlite::Error> {
             }
         }
     }
-    let mut tail = format!(", kit {spec}{}", st.rom.vest_note(&spec));
+    let mut tail = format!("{redrawn}, kit {spec}{}", st.rom.vest_note(&spec));
     if given > 0 {
         tail.push_str(&format!(" given to {given} now"));
     }
@@ -166,6 +169,33 @@ fn give_kit(st: &Core, accounts: &[u32]) -> Result<String, rusqlite::Error> {
         tail.push_str(&format!(" (refused: {e})"));
     }
     Ok(tail)
+}
+
+/// LG-453: a seat whose guns came from an older random draw that today's would not give (a specialist's item, a
+/// launcher) gets a new random kit (`accounts::repair_bot_kit`). Returns the note's part (empty when none).
+fn redraw_old_kits(st: &Core, accounts: &[u32]) -> Result<String, rusqlite::Error> {
+    let mut n = 0usize;
+    for &a in accounts {
+        let Some(acc) = db::account_by_no(&st.db, a)? else {
+            continue;
+        };
+        st.db.execute_batch("SAVEPOINT pool_redraw")?;
+        match crate::accounts::repair_bot_kit(&st.db, &st.rom, &acc.login) {
+            Ok(Some(_)) => {
+                st.db.execute_batch("RELEASE pool_redraw")?;
+                n += 1;
+            }
+            Ok(None) => st.db.execute_batch("RELEASE pool_redraw")?,
+            Err(_) => st
+                .db
+                .execute_batch("ROLLBACK TO pool_redraw; RELEASE pool_redraw")?,
+        }
+    }
+    Ok(if n > 0 {
+        format!(", {n} old random kit(s) drawn again (LG-453)")
+    } else {
+        String::new()
+    })
 }
 
 fn sweep(st: &mut Core) {

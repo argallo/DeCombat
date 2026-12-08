@@ -526,8 +526,10 @@ local function build_link(a, b, along_x, c, a_in, ha, b_in, hb)
   end
   local pa, pb = point(a_in - 40, ha), point(b_in + 40, hb)
   links[#links + 1] = { a = a.id, b = b.id, pa = pa, pb = pb, ha = ha, hb = hb, len = b_in - a_in }
-  spots[#spots + 1] = pa
-  spots[#spots + 1] = pb
+  -- a spawn's position is the body's centre, 53 over the feet (as the map.piece_spawns points are): a spot on the
+  -- floor itself would stand every corridor spawn 52 deep in its floor (build: spawn.clear)
+  spots[#spots + 1] = { pa[1], pa[2] + 53, pa[3] }
+  spots[#spots + 1] = { pb[1], pb[2] + 53, pb[3] }
   print(string.format("link %s %s %s c %.0f floor %.0f/%.0f length %.0f from (%.0f,%.0f,%.0f) to (%.0f,%.0f,%.0f)",
     a.id, b.id, along_x and "x" or "z", c, ha, hb, b_in - a_in, pa[1], pa[2], pa[3], pb[1], pb[2], pb[3]))
 end
@@ -661,8 +663,10 @@ print(string.format("%d spawn spots, %d team-less spawns", n, free))
 
 -- both faces: a world shows its surfaces only towards its own play area (MAP-118)
 -- a brighter ambient for the worlds' own geometry: the corridors' walls away from the sun read as black blocks otherwise
+-- sky_inner 0 (MAP-126c): the default 0.9 moves the sky eye across the sky box as a player crosses a world this
+-- wide, so the painted sky swims and stretches; 0 keeps the sky at infinity
 map.settings{ fog_enable = true, fog_near = 3000, fog_far = 11500, fog_color = { 196, 182, 152 }, far_z = 14000, two_sided = true,
-  ambient = { 120, 116, 108 } }
+  ambient = { 120, 116, 108 }, sky_inner = 0 }
 map.meta{
   name = "ROM Atlas",
   description = "Every world of your ROM in one map, joined by corridors, composed from your own ROM when the map loads.",

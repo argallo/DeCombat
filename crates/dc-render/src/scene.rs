@@ -28,6 +28,11 @@ pub struct SceneOptions {
     /// Take the world's linear fog (and the sky pass's) from its world-settings object ([`crate::world_fog`]);
     /// off draws without fog (differential screenshots).
     pub fog: bool,
+    /// Also build the world models whose object starts hidden ([`ModelVisibility::Hidden`]), switched off
+    /// ([`SceneMesh::start_off`]), so the object set can show them later (a client of a server that shows them by a
+    /// statement); off leaves them out of the scene.
+    // DC-DEFAULT: CLI-1995 (proposed)
+    pub hidden_models: bool,
 }
 
 impl Default for SceneOptions {
@@ -40,6 +45,7 @@ impl Default for SceneOptions {
             sky: true,
             translucent: true,
             fog: true,
+            hidden_models: false,
         }
     }
 }
@@ -77,8 +83,24 @@ pub fn apply_light_groups(
     section: usize,
     intensity: f32,
 ) -> u64 {
+    apply_light_groups_named(rgba, w, h, block, section, intensity, |_| true)
+}
+
+/// [`apply_light_groups`] for the groups whose name `keep` accepts (DSV-742: one group's layer at a time).
+pub fn apply_light_groups_named(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    block: &RenderBlock<'_>,
+    section: usize,
+    intensity: f32,
+    keep: impl Fn(&[u8]) -> bool,
+) -> u64 {
     let mut applied = 0;
     for g in &block.light_groups {
+        if !keep(g.name) {
+            continue;
+        }
         let Some(slot) = g.slots.get(section) else {
             continue;
         };
@@ -135,6 +157,34 @@ pub struct LightmapImage {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// The light groups this lightmap carries (DSV-742), kept so that a group can be switched at run time; `None`
+    /// when no group has patches here.
+    pub layers: Option<Box<LightLayers>>,
+}
+
+/// A lightmap without its light groups and each group's own additive layer (RGBA8, alpha 0), in the block's order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightLayers {
+    pub base: Vec<u8>,
+    /// (group name in lower case, layer).
+    pub groups: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl LightLayers {
+    /// The lightmap with the groups `on` accepts added (saturating, group by group as [`apply_light_groups`] adds
+    /// them).
+    pub fn compose(&self, on: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        let mut out = self.base.clone();
+        for (name, layer) in &self.groups {
+            if !on(name) {
+                continue;
+            }
+            for (o, l) in out.iter_mut().zip(layer) {
+                *o = o.saturating_add(*l);
+            }
+        }
+        out
+    }
 }
 
 /// One indexed draw: a section's triangles with its bucket and bindings.
@@ -217,6 +267,8 @@ pub struct SceneMesh {
     /// The world models built into the main view and the translucent pass, by name, with the index range of their
     /// triangles (in build order, ranges ascending and disjoint): the object set switches them on and off.
     pub models: Vec<SceneModel>,
+    /// The entries of [`SceneMesh::models`] that start switched off (built for [`SceneOptions::hidden_models`]).
+    pub start_off: Vec<usize>,
     /// The sky world models built into [`SceneMesh::sky_batches`], by name, with the index range of their triangles
     /// (build order): the server's sky table picks which of them the sky pass draws ([`crate::GpuScene`]).
     // EVIDENCE: engine+0x188c0 (the scene's sky-object list is the sky table's ids resolved to objects)
@@ -329,6 +381,15 @@ pub enum ModelVisibility {
 /// `blend` `translucent` / `additive` sends it to the translucent pass with its `alpha`.
 // DC-DEFAULT: MAP-26
 pub fn model_visibility(obj: Option<&dc_world::Object<'_>>) -> ModelVisibility {
+    visibility_of(obj, false)
+}
+
+/// [`model_visibility`] of an object as it is drawn once shown: its hidden properties ignored.
+pub fn shown_visibility(obj: Option<&dc_world::Object<'_>>) -> ModelVisibility {
+    visibility_of(obj, true)
+}
+
+fn visibility_of(obj: Option<&dc_world::Object<'_>>, shown: bool) -> ModelVisibility {
     let Some(o) = obj else {
         return ModelVisibility::Drawn;
     };
@@ -339,11 +400,11 @@ pub fn model_visibility(obj: Option<&dc_world::Object<'_>>) -> ModelVisibility {
     let mut alpha = 1.0f32;
     for p in &o.props {
         match p.value {
-            dc_world::FieldValue::Bool(false) if named(p.name, &PROP_VISIBLE) => {
+            dc_world::FieldValue::Bool(false) if !shown && named(p.name, &PROP_VISIBLE) => {
                 return ModelVisibility::Hidden;
             }
             dc_world::FieldValue::Bool(true)
-                if named(p.name, &PROP_HIDDEN) || named(p.name, &PROP_START_HIDDEN) =>
+                if !shown && (named(p.name, &PROP_HIDDEN) || named(p.name, &PROP_START_HIDDEN)) =>
             {
                 return ModelVisibility::Hidden;
             }
@@ -480,14 +541,37 @@ impl Builder<'_> {
                     Some(t) => {
                         let i = self.mesh.lightmaps.len() as u32;
                         let mut rgba = lightmap_rgba(&t, self.opts.lightmap_order);
+                        let mut layers = None;
                         if let Some(k) = self.opts.light_groups {
-                            self.mesh.stats.light_group_patches +=
-                                apply_light_groups(&mut rgba, s.lightmap_w, s.lightmap_h, b, si, k);
+                            // DC-DEFAULT: DSV-742 (proposed) each group's layer kept for the run-time switch
+                            let mut groups = Vec::new();
+                            for g in &b.light_groups {
+                                let mut layer = vec![0u8; rgba.len()];
+                                let n = apply_light_groups_named(
+                                    &mut layer,
+                                    s.lightmap_w,
+                                    s.lightmap_h,
+                                    b,
+                                    si,
+                                    k,
+                                    |n| std::ptr::eq(n, g.name),
+                                );
+                                if n > 0 {
+                                    self.mesh.stats.light_group_patches += n;
+                                    groups.push((g.name.to_ascii_lowercase(), layer));
+                                }
+                            }
+                            if !groups.is_empty() {
+                                let l = LightLayers { base: rgba, groups };
+                                rgba = l.compose(|_| true);
+                                layers = Some(Box::new(l));
+                            }
                         }
                         self.mesh.lightmaps.push(LightmapImage {
                             width: s.lightmap_w,
                             height: s.lightmap_h,
                             rgba,
+                            layers,
                         });
                         self.mesh.stats.lightmaps += 1;
                         Some(i)
@@ -598,9 +682,27 @@ impl SceneMesh {
                 }
             }
             b.mesh.stats.sky_portals = b.mesh.sky_portals.len() as u64;
+            // CLI-1995: the model built last that starts off (pushed once it is in the model list)
+            let mut off_at: Option<usize> = None;
             for m in &r.world.models {
+                if let Some(i) = off_at.take().filter(|&i| b.mesh.models.len() > i) {
+                    b.mesh.start_off.push(i);
+                }
                 let obj = world.objects.iter().find(|o| o.name() == Some(m.name));
-                match model_visibility(obj) {
+                let mut vis = model_visibility(obj);
+                // CLI-1995: a hidden model is built as it looks when shown, and starts off
+                if vis == ModelVisibility::Hidden && opts.hidden_models {
+                    let shown = shown_visibility(obj);
+                    if matches!(
+                        shown,
+                        ModelVisibility::Drawn | ModelVisibility::Translucent { .. }
+                    ) {
+                        b.mesh.stats.hidden_models_skipped += 1;
+                        off_at = Some(b.mesh.models.len());
+                        vis = shown;
+                    }
+                }
+                match vis {
                     ModelVisibility::Drawn if opts.world_models => {
                         b.mesh.stats.world_models += 1;
                         let first_index = b.mesh.indices.len() as u32;
@@ -669,6 +771,9 @@ impl SceneMesh {
                     }
                     ModelVisibility::Translucent { .. } => b.mesh.stats.blended_models_skipped += 1,
                 }
+            }
+            if let Some(i) = off_at.filter(|&i| b.mesh.models.len() > i) {
+                b.mesh.start_off.push(i);
             }
             b.mesh.sky_bounds = None;
             b.target = Target::Sky;

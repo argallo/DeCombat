@@ -792,6 +792,8 @@ pub fn run_headless(
         );
     }
     crate::watchdog::phase(crate::watchdog::Phase::Headless);
+    // the steps' `go_to` plans over the match world
+    crate::steps::set_nav_world(|| Some(std::sync::Arc::new(world.collision.clone())));
     for f in 0..opts.frames {
         let frame_began = Instant::now();
         crate::watchdog::frame();
@@ -800,6 +802,8 @@ pub fn run_headless(
             prof_rec.begin(gpu.as_ref().map(|g| &g.ctx.device));
         }
         let mut laps = crate::prof::Laps::start();
+        // the steps' `walk_to` steers by the own body's place
+        crate::steps::set_own_position(Some(player.state.pos.to_array()));
         input.frame(&mut view);
         laps.lap(PS::Input);
         for c in source.poll_corrections() {
@@ -877,7 +881,7 @@ pub fn run_headless(
                 local_ms,
                 view.yaw,
                 player.state.crouch_held,
-                opts.show_board,
+                opts.show_board || crate::steps::board_held(),
             );
             // CLI-1953: a step file's map key presses toggle the world map as the key would
             if crate::steps::take_map_presses() % 2 == 1 {
@@ -1121,6 +1125,8 @@ pub fn run_headless(
                 jumped: moves.iter().any(|m| m.notice_codes().any(|c| c == 1)),
                 speed: player.state.vel.len(),
                 life_state: fs.life_state,
+                figure: player.own_figure(),
+                infected: player.loadout.body_override.is_some(),
             };
             d.frame(&crate::sound::AudioFrame {
                 now_ms: fs.clock_ms.unwrap_or(local_ms),
@@ -1381,6 +1387,7 @@ pub fn run_headless(
         .map(<[u8]>::to_vec)
         .collect();
     report.end = player.state.pos;
+    crate::steps::set_own_position(None);
     report.final_digest = player.state.digest();
     report.nan_ticks = nan;
     report.tunnel_ticks = tunnel;

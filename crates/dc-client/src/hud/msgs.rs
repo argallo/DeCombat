@@ -105,11 +105,12 @@ pub enum ObjectNote {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellRead {
     MatchBegin(Box<MatchBegin>),
-    /// 0x46 head: `round_secs`, `win_team`, round wins.
+    /// 0x46 head: `round_secs`, `win_team`, round wins; in class 5 the result block (CLI-1965).
     RoundResult {
         round_secs: u32,
         win_team: i8,
         wins: [u8; 2],
+        coop: Option<Box<super::coopresult::CoopResultMsg>>,
     },
     /// 0x48 `round_secs`.
     RoundClose(u32),
@@ -157,6 +158,13 @@ pub enum ShellRead {
         total: u32,
         record: bool,
     },
+    /// 0xd7 sub 2 `[a][b]`: `b` = the own lives counting the current one (record +0x1f8); with `a == b` a dead player's
+    /// respawn wait is armed again.
+    // SPEC: FIRETEAM_2009.md §2.2 row 2, §2.3
+    CoopLives {
+        a: u8,
+        b: u8,
+    },
     Note(ObjectNote),
     /// 0x68 `GS_CHAT`.
     Chat(super::chat::GsChat),
@@ -202,6 +210,44 @@ fn vec3(r: &mut BitReader<'_>) -> Vec3 {
 /// rather than read in a guessed form, the head fields stand.
 // SPEC: GAME_MESSAGES_2009_S2C.md §2.1.1 (DISASM widths cshell+0x49e41 .. 0x4a576); the intro block is read only
 // when `show_intro` is set (a normally installed client has both interface images, step 5)
+/// The class-5 block of 0x46 after its head: `[stage:u8][c1..c6:u32]`, for stage 2 then `[n:u32] n x [name:zstr8]
+/// [title:zstr8][text:zstr8][panel_ms:u32]`; the panel time is 1000 ms when not sent. A cut block is none.
+// SPEC: GAME_MESSAGES_2009_S2C.md §2.1.2; DISASM: cshell+0x4a72e..0x4a8f6 (reads), cshell+0x4a7ff (default 0x3e8)
+pub fn read_coop_result(r: &mut BitReader<'_>) -> Option<super::coopresult::CoopResultMsg> {
+    if r.remaining_bits() < 8 + 6 * 32 {
+        return None;
+    }
+    let stage = r.read_u8();
+    let mut values = [0u32; 6];
+    for v in &mut values {
+        *v = r.read_u32();
+    }
+    let latin = |b: Vec<u8>| b.into_iter().map(char::from).collect::<String>();
+    let mut m = super::coopresult::CoopResultMsg {
+        stage,
+        values,
+        panel_ms: super::coopresult::DEFAULT_PANEL_MS,
+        ..Default::default()
+    };
+    if stage == 2 {
+        if r.remaining_bits() < 32 {
+            return None;
+        }
+        // DC-DEFAULT: CLI-1965 (proposed) at most 64 names are kept (the 2009 list grows without a cap)
+        let n = r.read_u32();
+        for _ in 0..n.min(64) {
+            m.names.push(latin(r.read_zstr8()));
+        }
+        m.title = latin(r.read_zstr8());
+        m.text = latin(r.read_zstr8());
+        if r.remaining_bits() < 32 {
+            return None;
+        }
+        m.panel_ms = r.read_u32();
+    }
+    Some(m)
+}
+
 pub fn read_match_begin(r: &mut BitReader<'_>, mode_class: Option<u8>) -> MatchBegin {
     let mut m = MatchBegin {
         round_secs: r.read_u32(),
@@ -269,10 +315,18 @@ pub fn read_shell(
             if !need(56, &r) {
                 return None;
             }
+            let (round_secs, win_team) = (r.read_u32(), r.read_s8());
+            let wins = [r.read_u8(), r.read_u8()];
+            let coop = if mode_class == Some(5) {
+                read_coop_result(&mut r).map(Box::new)
+            } else {
+                None
+            };
             ShellRead::RoundResult {
-                round_secs: r.read_u32(),
-                win_team: r.read_s8(),
-                wins: [r.read_u8(), r.read_u8()],
+                round_secs,
+                win_team,
+                wins,
+                coop,
             }
         }
         0x48 => {
@@ -605,6 +659,13 @@ pub fn read_shell(
                     gained: r.read_u32(),
                     total: r.read_u32(),
                     record: true,
+                },
+                // sub 2 `[a:u8][b:u8]`: the own lives count (`b`) and the re-arm key (`a`)
+                // SPEC: FIRETEAM_2009.md §2.2 row 2 (own record +0x1f8 := b; cshell+0x5df50(a, b))
+                // DISASM: cshell+0x2d3a9..0x2d41a (two read(8), b stored to the own record)
+                2 if need(16, &r) => ShellRead::CoopLives {
+                    a: r.read_u8(),
+                    b: r.read_u8(),
                 },
                 // sub 3 `[pid:u32][x:u8][points:u32]`
                 3 if need(72, &r) => ShellRead::CoopPoints {
@@ -1122,6 +1183,78 @@ mod tests {
         }
     }
 
+    /// CLI-1964: 0xd7 sub 2 from the server's encoder (`coop_lives`) reads as the lives pair; a cut one is dropped.
+    #[test]
+    fn coop_lives_from_the_servers_encoder() {
+        let w = dc_dserver::gs::coop_lives(2, 3);
+        let mut r = w.reader();
+        assert_eq!((r.read_u8(), r.read_u8()), (13, 0xd7));
+        let rest = w.bit_len() - 16;
+        let body: Vec<u8> = w.as_bytes()[2..].to_vec();
+        assert_eq!(
+            read_shell(0xd7, &body, rest, Some(5)),
+            Some(ShellRead::CoopLives { a: 2, b: 3 })
+        );
+        assert_eq!(read_shell(0xd7, &body, 16, Some(5)), None, "short");
+    }
+
+    /// CLI-1965: 0x46 from the server's co-op encoder: in class 5 the block (stage 2 with names, title, text and
+    /// panel time; stage 3 without, panel time 1000); in another class only the head; a cut block is dropped.
+    #[test]
+    fn coop_round_result_from_the_servers_encoder() {
+        use super::super::coopresult::CoopResultMsg;
+        use dc_dserver::gs::{round_result_coop, CoopResult};
+        let c = CoopResult {
+            stage: 2,
+            values: [900, 12, 3, 40, 60, 95_000],
+            names: vec![b"alpha".to_vec(), b"beta".to_vec()],
+            title: b"t".to_vec(),
+            text: Vec::new(),
+            panel_ms: 1500,
+        };
+        let w = round_result_coop(95, 1, [0, 0], &c);
+        let (body, bits) = (&w.as_bytes()[2..], w.bit_len() - 16);
+        let want = CoopResultMsg {
+            stage: 2,
+            values: [900, 12, 3, 40, 60, 95_000],
+            names: vec!["alpha".into(), "beta".into()],
+            title: "t".into(),
+            text: String::new(),
+            panel_ms: 1500,
+        };
+        assert_eq!(
+            read_shell(0x46, body, bits, Some(5)),
+            Some(ShellRead::RoundResult {
+                round_secs: 95,
+                win_team: 1,
+                wins: [0, 0],
+                coop: Some(Box::new(want.clone())),
+            })
+        );
+        assert_eq!(want.mission(), 800, "c1 - c5 - c4");
+        match read_shell(0x46, body, bits, Some(1)) {
+            Some(ShellRead::RoundResult { coop: None, .. }) => {}
+            other => panic!("{other:?}"),
+        }
+        let c3 = CoopResult {
+            stage: 3,
+            ..c.clone()
+        };
+        let w = round_result_coop(95, 2, [0, 0], &c3);
+        let (body, bits) = (&w.as_bytes()[2..], w.bit_len() - 16);
+        match read_shell(0x46, body, bits, Some(5)) {
+            Some(ShellRead::RoundResult { coop: Some(m), .. }) => {
+                assert_eq!((m.stage, m.panel_ms), (3, 1000));
+                assert!(m.names.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match read_shell(0x46, body, 56 + 40, Some(5)) {
+            Some(ShellRead::RoundResult { coop: None, .. }) => {}
+            other => panic!("cut: {other:?}"),
+        }
+    }
+
     #[test]
     fn hisec_coop_notes_and_round_messages() {
         let mut w = BitWriter::new();
@@ -1244,7 +1377,8 @@ mod tests {
             Some(ShellRead::RoundResult {
                 round_secs: 3,
                 win_team: -1,
-                wins: [0, 2]
+                wins: [0, 2],
+                coop: None,
             })
         );
         let mut w = BitWriter::new();

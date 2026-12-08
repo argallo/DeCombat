@@ -169,11 +169,36 @@ struct CoopNav {
 /// The navigation world of a room and, once the first AI walks, its grid.
 pub struct NavSlot {
     trace: Option<Arc<CollisionWorld>>,
-    kill: Vec<ConvexVolume>,
+    /// The world's kill volumes, index-aligned with its kill shapes (`None`: a shape without a region).
+    kill: Vec<Option<ConvexVolume>>,
+    /// The world's navigation gates (DSV-681) and its AI volumes as regions an AI keeps out of while disabled
+    /// (DSV-682).
+    gates: Vec<Arc<dc_sim::CollModel>>,
+    volumes: Vec<(Vec<u8>, ConvexVolume)>,
+    /// What closes a way now: the gates that are shut, the kill volumes switched off, the AI volumes disabled.
+    state: NavState,
     nav: Option<CoopNav>,
+    /// The counters of the grids made before (the grid is made again when a way opens or closes).
+    carry: NavStats,
     /// The grid could not be made (no world): no more tries.
     none: bool,
 }
+
+/// What closes a way for the AI now (DSV-681 / DSV-682), as the session sees it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NavState {
+    /// Per navigation gate of the world: shut.
+    pub shut: Vec<bool>,
+    /// The kill volumes switched off (indexes into the world's kill shapes).
+    pub kill_off: std::collections::BTreeSet<usize>,
+    /// The AI volumes disabled (lower-case names).
+    pub volumes_off: std::collections::BTreeSet<Vec<u8>>,
+}
+
+/// How far above its box a disabled AI volume keeps an AI's body out (the volumes are floor slabs; a body stands on
+/// them).
+// DC-DEFAULT: DSV-682 (proposed) 128 units (above a standing body's height)
+pub const VOLUME_REACH_UP: f32 = 128.0;
 
 /// A kill volume's closed model as the convex region inside its face planes (oriented by the mean corner).
 // DC-DEFAULT: FT-S11 (proposed) as dc-sim `brush_volume` builds it for the bots (BOT-111)
@@ -217,21 +242,82 @@ fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 impl NavSlot {
     pub fn new(world: &crate::world::WorldInfo) -> NavSlot {
+        let volumes = world
+            .coop
+            .ai_volumes
+            .iter()
+            .map(|v| {
+                let hi = [v.hi[0], v.hi[1] + VOLUME_REACH_UP, v.hi[2]];
+                (
+                    v.name.to_ascii_lowercase(),
+                    ConvexVolume::from_box(V3::from_array(v.lo), V3::from_array(hi)),
+                )
+            })
+            .collect();
         NavSlot {
             trace: world.trace.clone(),
-            kill: world.kill_shapes.iter().filter_map(kill_region).collect(),
+            kill: world.kill_shapes.iter().map(kill_region).collect(),
+            gates: world.coop.gates.iter().map(|g| g.model.clone()).collect(),
+            volumes,
+            // DSV-681: a gate is shut as the file has it until the session says otherwise
+            state: NavState {
+                shut: world.coop.gates.iter().map(|g| g.solid).collect(),
+                ..NavState::default()
+            },
             nav: None,
+            carry: NavStats::default(),
             none: false,
         }
     }
 
-    /// The geometry the AI walk in: the level model. The blocker polygons are left out: they are player clips (an AI
-    /// room of the wave map is closed by them alone, and its AI come out through them).
+    /// The geometry the AI walk in: the level model and the navigation gates that are shut (DSV-681). The blocker
+    /// polygons are left out: they are player clips (an AI room of the wave map is closed by them alone, and its AI
+    /// come out through them).
     // OBSERVED: ROM wave map (its AI rooms' exits; with the clips as geometry the AI planned no way out, without them
     // all twelve AI of the first waves reached the humans, tests/coop_nav_rom.rs)
-    // DC-DEFAULT: FT-S11 (proposed)
+    // DC-DEFAULT: FT-S11 (proposed); DSV-681 (proposed)
     fn world(&self) -> Option<Arc<CollisionWorld>> {
-        self.trace.clone()
+        let level = self.trace.clone()?;
+        let shut: Vec<dc_sim::CollModel> = self
+            .gates
+            .iter()
+            .zip(&self.state.shut)
+            .filter(|(_, s)| **s)
+            .map(|(g, _)| (**g).clone())
+            .collect();
+        if shut.is_empty() {
+            return Some(level);
+        }
+        let mut models = level.models.clone();
+        models.extend(shut);
+        Some(Arc::new(CollisionWorld::from_parts(models, &[])))
+    }
+
+    /// The regions the AI keep out of: the kill volumes not switched off (DSV-571 switches them for the players'
+    /// kill test too) and the AI volumes disabled (DSV-682).
+    fn keep_out(&self) -> Vec<ConvexVolume> {
+        let kill = self
+            .kill
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.state.kill_off.contains(i))
+            .filter_map(|(_, k)| k.clone());
+        let volumes = self
+            .volumes
+            .iter()
+            .filter(|(n, _)| self.state.volumes_off.contains(n))
+            .map(|(_, v)| v.clone());
+        kill.chain(volumes).collect()
+    }
+
+    /// A grid over the navigation world as it stands now, for a body of half extents `dims`.
+    fn grid(&self, dims: [f32; 3]) -> Option<NavGrid> {
+        Some(
+            NavGrid::new(self.world()?, dims)
+                .with_kill_volumes(self.keep_out())
+                .without_pits()
+                .without_corner_rule(),
+        )
     }
 }
 
@@ -246,12 +332,61 @@ impl Game {
         })
     }
 
-    /// Replaces the geometry the AI walk in (tests), without kill volumes.
+    /// Replaces the geometry the AI walk in (tests), without kill volumes, gates or AI volumes.
     pub fn set_nav_world(&mut self, w: Option<CollisionWorld>) {
         self.coop_nav.trace = w.map(Arc::new);
         self.coop_nav.kill.clear();
+        self.coop_nav.gates.clear();
+        self.coop_nav.volumes.clear();
+        self.coop_nav.state = NavState::default();
         self.coop_nav.nav = None;
         self.coop_nav.none = false;
+    }
+
+    /// What closes a way for the AI now (DSV-681 / DSV-682): when it differs from what the grid was made with, the
+    /// grid is made again at the next AI step (every way planned again). True when it changed.
+    // DC-DEFAULT: DSV-681 (proposed) a way that opens or closes makes the grid again
+    pub fn set_coop_nav_state(&mut self, state: &NavState) -> bool {
+        if self.coop_nav.state == *state {
+            return false;
+        }
+        self.coop_nav.state = state.clone();
+        if let Some(n) = self.coop_nav.nav.take() {
+            self.coop_nav.carry = n.stats;
+        }
+        self.coop_nav.none = false;
+        true
+    }
+
+    /// What closes a way for the AI as the room's navigation has it (tests, logs).
+    pub fn coop_nav_state(&self) -> &NavState {
+        &self.coop_nav.state
+    }
+
+    /// Whether a body of half extents `dims` finds a whole way from `from` to `to` over the navigation world as it
+    /// stands now, growing a grid of its own for at most `probes` probes (tests: an area closed or open for the AI).
+    /// `None` without a navigation world.
+    pub fn coop_nav_reach(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        dims: [f32; 3],
+        probes: usize,
+    ) -> Option<bool> {
+        let world = self.coop_nav.world()?;
+        let mut g = self.coop_nav.grid(dims)?;
+        // (a spawner stands above its floor: the body set down on the floor below it, as a spawned AI falls)
+        let shape = dc_sim::Cylinder::from_dims(V3::new(dims[0], dims[1], dims[2]));
+        let down = dc_sim::motion::drop_to_floor(&*world, &shape, V3::from_array(from), 0.0, 512.0);
+        let from = [down.x, down.y, down.z];
+        let from = g.free_place(from, FREE_REACH).unwrap_or(from);
+        g.seed_grown(from);
+        let start = g.probes;
+        while g.growing() && ((g.probes - start) as usize) < probes {
+            g.expand_between(GROW_PROBES, from, to);
+        }
+        let way = g.route(from, to)?;
+        Some(way.last().is_some_and(|e| flat(*e, to) <= AT_TARGET))
     }
 
     /// Once per AI step before the AI move: makes the grid on the first step (for the body of the first living AI),
@@ -274,18 +409,14 @@ impl Game {
             let Some(&(_, _, dims)) = living.first() else {
                 return;
             };
-            match self.coop_nav.world() {
-                Some(w) => {
-                    let grid = NavGrid::new(w, dims)
-                        .with_kill_volumes(self.coop_nav.kill.clone())
-                        .without_pits()
-                        .without_corner_rule();
+            match self.coop_nav.grid(dims) {
+                Some(grid) => {
                     self.coop_nav.nav = Some(CoopNav {
                         grid,
                         routes: Vec::new(),
                         plans_left: 0,
                         turn: 0,
-                        stats: NavStats::default(),
+                        stats: std::mem::take(&mut self.coop_nav.carry),
                         step_us: 0,
                     });
                 }

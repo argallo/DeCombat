@@ -93,7 +93,13 @@ pub struct InfectState {
     pub own_character: BTreeMap<u8, super::CharacterLook>,
     /// Each infected player's override row (DSV-320).
     pub rows: BTreeMap<u8, i8>,
+    /// The outbreak is due but waits for a second living human (DSV-746).
+    pub waiting: bool,
 }
+
+/// How often a due outbreak looks again for a second living human (DSV-746), in ms.
+// DC-DEFAULT: DSV-746 (proposed) 1000 ms
+pub const OUTBREAK_RETRY_MS: Millis = 1000;
 
 /// `GS_INFECTION_MODE` sub 3: `[3][row:i8]`, the own player's override body row (-1: none). The 2009 client keeps it
 /// as the own character's override slot, which its speed penalty, sprint factor and sprint gauge read first.
@@ -176,6 +182,7 @@ impl Game {
         self.infect.own_character.clear();
         self.infect.round = self.round_no.max(1);
         self.infect.outbreak_at = Some(now.wrapping_add(COUNTDOWN_SECS * 1000));
+        self.infect.waiting = false;
         if announce {
             for pid in self.introduced() {
                 self.infect_countdown_to(pid, now);
@@ -201,6 +208,10 @@ impl Game {
         let Some(at) = self.infect.outbreak_at else {
             return;
         };
+        // DSV-746: a waiting outbreak has no countdown left to show
+        if self.infect.waiting {
+            return;
+        }
         let left_ms = at.wrapping_sub(now);
         if left_ms >= u32::MAX / 2 || left_ms == 0 {
             return;
@@ -237,9 +248,12 @@ impl Game {
             return;
         }
         let own = p.look.clone();
+        self.record_infected(pid, by, now); // DSV-720: the recorder's infection
         self.infect.own_look.entry(pid).or_insert(own);
         let row = self.override_row_of(pid, by.is_none());
         let health = self.infected_health(row);
+        // DC-DEFAULT: DSV-744 (proposed) `combat.infected_row_armor`: the row's armour, else the armour he had
+        let armor = self.infected_armor(row);
         let Some(p) = self.players.get_mut(&pid) else {
             return;
         };
@@ -247,6 +261,9 @@ impl Game {
         p.look.bytes[LOOK_OVERRIDE_BYTE] = row;
         if p.life == Life::Alive {
             p.health = health;
+            if let Some(a) = armor {
+                p.armor = a;
+            }
         }
         self.infect.rows.insert(pid, row);
         let look = p.look.clone();
@@ -279,6 +296,10 @@ impl Game {
         if alive {
             self.send(pid, gs::player_status(gs::STATUS_MAX_HEALTH, health));
             self.send(pid, gs::player_status(gs::STATUS_HEALTH, health));
+            if let Some(a) = armor {
+                self.send(pid, gs::player_status(gs::STATUS_MAX_ARMOR, a));
+                self.send(pid, gs::player_status(gs::STATUS_ARMOR, a));
+            }
             self.arm_claws(pid);
         }
         self.log(format!(
@@ -334,7 +355,24 @@ impl Game {
             .ok()
             .and_then(|r| self.tables.chars.overrides.get(&r))
             .and_then(|o| o.max_hit_points)
-            .map_or(INFECTED_HEALTH, |h| h as f32 * INFECTED_HEALTH_SCALE)
+            .map_or(INFECTED_HEALTH, |h| {
+                h as f32 * self.cfg.infected_health_scale
+            })
+    }
+
+    /// The armour an infected player with override row `row` gets with `combat.infected_row_armor` on: the row's
+    /// `MaxArmor` (`None`: the key is off or the row names none; he keeps his armour).
+    // OBSERVED: ROM table key MODELBUTES.TXT [Overidable_Model<n>] MaxArmor (read at run time)
+    // DC-DEFAULT: DSV-744 (proposed)
+    pub(super) fn infected_armor(&self, row: i8) -> Option<f32> {
+        if !self.cfg.infected_row_armor {
+            return None;
+        }
+        u32::try_from(row)
+            .ok()
+            .and_then(|r| self.tables.chars.overrides.get(&r))
+            .and_then(|o| o.max_armor)
+            .map(|a| a as f32)
     }
 
     /// The infected character look (DSV-214): the override row's render styles over the body and its face row in
@@ -537,8 +575,18 @@ impl Game {
                     let pid = humans.remove(i);
                     self.make_infected(pid, None, now);
                 }
+                // DC-DEFAULT: DSV-746 (proposed; no 2009 rule found for a room below two players: the room screen's
+                // start rule and the mode row's MinPlayers were not traced to a wait) the outbreak waits for a second
+                // living human instead of being lost for the round: a player who joins later is picked then (the
+                // round clock runs on; alone, the human wins on time, GMD-12)
                 if n == 0 {
-                    self.log("infect: outbreak skipped (fewer than two humans)".into());
+                    if !self.infect.waiting {
+                        self.log("infect: outbreak waits for a second human".into());
+                    }
+                    self.infect.waiting = true;
+                    self.infect.outbreak_at = Some(now.wrapping_add(OUTBREAK_RETRY_MS));
+                } else {
+                    self.infect.waiting = false;
                 }
             }
         }

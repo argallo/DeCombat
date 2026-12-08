@@ -1408,6 +1408,8 @@ struct Shared {
     /// 0xa0 freeze / release blocks since the last frame, and their count.
     mover_notes: Vec<crate::world::MoverNote>,
     mover_count: u64,
+    /// The world's light groups as the server last sent them (DSV-742).
+    light_groups: Vec<(Vec<u8>, bool)>,
     /// When 0x3f opened the result screen, and when the client left it.
     result_at: Option<u32>,
     result_left_at: Option<u32>,
@@ -1521,6 +1523,20 @@ impl Shared {
                 } => self.arsenal.switch_command(command, auto, ammo),
                 GameEvent::Damage(d) => {
                     self.damage_taken += 1;
+                    // CLI-1990: a row with a hit stop starts the mover's knockback window (the mover keeps it to an
+                    // infected own body)
+                    if !matches!(self.hud.life_state, 2 | 3 | 5 | 6) {
+                        if let Some((strength, secs)) = self.arsenal.hit_stop(d.ammo_kind) {
+                            self.mover_notes.push(crate::world::MoverNote {
+                                knock: Some(crate::world::KnockNote {
+                                    dir: d.from_dir,
+                                    strength,
+                                    secs,
+                                }),
+                                ..crate::world::MoverNote::default()
+                            });
+                        }
+                    }
                     // the camera jar of the hit (the "Reality" option, crate::camfx)
                     self.arsenal.own_hit(now, &d);
                     if !matches!(self.hud.life_state, 2 | 3 | 5 | 6) {
@@ -1691,6 +1707,7 @@ impl Shared {
                                 release,
                                 hold: None,
                                 glide: None,
+                                knock: None,
                             });
                         self.mover_count += 1;
                     }
@@ -1735,6 +1752,12 @@ impl Shared {
                                     eprintln!("dc-client: kill cards: offered by the server (hold {hold_ms} ms)");
                                 }
                                 self.kill_cards.on_notice(n);
+                            }
+                        }
+                        // DC-DEFAULT: DSV-742 (proposed) the world's light groups on or off
+                        dc_wire::lightgroups::SHELL_ID => {
+                            if let Some(gs) = dc_wire::lightgroups::read_body(&mut r) {
+                                self.light_groups = gs;
                             }
                         }
                         // DC-DEFAULT: CLI-1642 (proposed) a Possession move: no firing, the body glides
@@ -1830,6 +1853,19 @@ impl Shared {
                                 self.spawn_shield.insert(*obj, now);
                             } else {
                                 self.spawn_shield.remove(obj);
+                            }
+                        }
+                        // the infection voice to the new infected and to his infector (CLI-1993)
+                        // EVIDENCE: cshell+0x2a1e0 (sub 0, team 2, the own client id the record's or the infector's)
+                        if let HudEvent::Qrt(crate::hud::qrt::QrtEvent::Team {
+                            team: 2,
+                            infector,
+                            pid,
+                        }) = &e
+                        {
+                            let own = s.obs.client_id.map(|c| u32::from(c.0 as u8));
+                            if own.is_some_and(|c| c == *pid || c == *infector) {
+                                self.sound_cues.push(SoundCue::InfectVoice);
                             }
                         }
                         self.hud_events.push((now, e));
@@ -3256,6 +3292,7 @@ impl NetWorld {
             last_shot_dir: None,
             mover_notes: Vec::new(),
             mover_count: 0,
+            light_groups: Vec::new(),
             result_at: None,
             result_left_at: None,
             drops: crate::drops::DropTracker::default(),
@@ -3814,12 +3851,15 @@ impl WorldSource for NetWorld {
             thrown,
             anims,
             // DC-DEFAULT: CLI-230 (proposed) the world models come from the server's objects
-            world_objects: Some(
-                g.session
+            world_objects: Some({
+                let mut o = g
+                    .session
                     .as_ref()
                     .map(|s| crate::objects::server_objects(&s.table))
-                    .unwrap_or_default(),
-            ),
+                    .unwrap_or_default();
+                o.light_groups = g.light_groups.clone();
+                o
+            }),
             cam_shot,
             // client-hudgaps: the sky table with its objects resolved now
             sky: g.session.as_ref().and_then(|s| {
@@ -4203,12 +4243,14 @@ fn shell_hud_event(
             round_secs,
             win_team,
             wins,
+            coop,
         } => HudEvent::RoundResult {
             round_secs,
             win_team,
             wins,
+            coop,
         },
-        ShellRead::RoundClose(secs) => HudEvent::ClockStop(secs),
+        ShellRead::RoundClose(secs) => HudEvent::RoundClose(secs),
         ShellRead::ResultScreen { flag, value } => HudEvent::ResultScreen { flag, value },
         ShellRead::Goal(g) => HudEvent::Goal(g),
         ShellRead::Hisec(h) => HudEvent::Hisec(h),
@@ -4231,6 +4273,8 @@ fn shell_hud_event(
             total,
             record,
         },
+        // SPEC: FIRETEAM_2009.md §2.2 row 2; DC-DEFAULT: CLI-1964 (proposed)
+        ShellRead::CoopLives { a, b } => HudEvent::CoopLives { a, b },
         ShellRead::Note(ObjectNote::Countdown { obj, remaining }) => {
             countdown.insert(obj, remaining);
             return None;

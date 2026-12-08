@@ -9,6 +9,7 @@
 // SPEC: GAME_MODES_2009.md §5.5 (flags, zones, 0xc6 field roles and events, 0x7d carrier records, 0xc5 respawn),
 // §4.3 (kind-6 capture zones), §4.4 (kind-2 `[state][team][at_base]`); GAME_MESSAGES_2009_S2C.md §6.1 row 0xc6
 
+use super::record::{act, Act};
 use super::{Game, GameOut, Life, RoundPhase};
 use crate::gs;
 use crate::world::{WorldInfo, ZoneKind};
@@ -406,10 +407,10 @@ impl Game {
             let Some(c) = self.ctf.flags[i].carrier else {
                 continue;
             };
-            let at = match self.players.get(&c) {
+            let (at, why) = match self.players.get(&c) {
                 Some(p) if p.life == Life::Alive => continue,
-                Some(p) => self.flag_ground(i, c, p.pos),
-                None => self.ctf.flags[i].pos,
+                Some(p) => (self.flag_ground(i, c, p.pos), "killed"),
+                None => (self.ctf.flags[i].pos, "left"),
             };
             let f = &mut self.ctf.flags[i];
             f.carrier = None;
@@ -417,6 +418,18 @@ impl Game {
             f.dropped_at = Some(now);
             let team = f.team;
             self.log(format!("ctf: team {team} flag dropped by client {c}"));
+            // DC-DEFAULT: DSV-720 (proposed) the recorder's drop: who, where, killed or left
+            self.record_act(
+                Act {
+                    word: act::FLAG_DROPPED,
+                    by: Some(c),
+                    team,
+                    at: Some(at),
+                    why,
+                    ..Act::default()
+                },
+                now,
+            );
             self.flag_move(i, at, now);
             self.flag_event(i, EVENT_DROPPED, Some(c));
         }
@@ -429,6 +442,17 @@ impl Game {
                 let team = f.team;
                 self.flag_home(i, now);
                 self.log(format!("ctf: team {team} flag returned by the timer"));
+                let base = self.ctf.flags[i].base;
+                self.record_act(
+                    Act {
+                        word: act::FLAG_RETURNED,
+                        team,
+                        at: Some(base),
+                        why: "timeout",
+                        ..Act::default()
+                    },
+                    now,
+                );
                 self.flag_event(i, EVENT_RETURNED, None);
             }
         }
@@ -453,7 +477,18 @@ impl Game {
                         self.note_near_flag(pid, i, pos, "carries a flag already");
                         continue;
                     }
-                    let fteam = f.team;
+                    let (fteam, from, home) = (f.team, f.pos, f.at_base);
+                    self.record_act(
+                        Act {
+                            word: act::FLAG_TAKEN,
+                            by: Some(pid),
+                            team: fteam,
+                            at: Some(from),
+                            why: if home { "base" } else { "field" },
+                            ..Act::default()
+                        },
+                        now,
+                    );
                     let f = &mut self.ctf.flags[i];
                     f.carrier = Some(pid);
                     f.at_base = false;
@@ -461,6 +496,18 @@ impl Game {
                     self.log(format!("ctf: team {fteam} flag taken by client {pid}"));
                     self.flag_event(i, EVENT_TAKEN, Some(pid));
                 } else if !f.at_base {
+                    let from = f.pos;
+                    self.record_act(
+                        Act {
+                            word: act::FLAG_RETURNED,
+                            by: Some(pid),
+                            team,
+                            at: Some(from),
+                            why: "touch",
+                            ..Act::default()
+                        },
+                        now,
+                    );
                     self.flag_home(i, now);
                     self.log(format!("ctf: team {team} flag returned by client {pid}"));
                     self.flag_event(i, EVENT_RETURNED, Some(pid));
@@ -544,6 +591,16 @@ impl Game {
         };
         self.ctf.captures[k] += 1;
         let fteam = self.ctf.flags[i].team;
+        self.record_act(
+            Act {
+                word: act::FLAG_CAPTURED,
+                by: Some(pid),
+                team: fteam,
+                at: Some(pos),
+                ..Act::default()
+            },
+            now,
+        );
         // the event carries the carrier before the flag goes home (the client clears his carrying mark on it)
         self.ctf.flags[i].at_base = true;
         self.flag_event(i, EVENT_CAPTURED, Some(pid));
@@ -556,6 +613,7 @@ impl Game {
         self.flag_scored(pid, 0);
         let goal = self.rules.goal;
         if goal > 0 && self.ctf.captures[k] >= goal {
+            self.record_round_end(team, "captures", now);
             self.end_round(now, team);
             return;
         }

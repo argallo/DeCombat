@@ -429,6 +429,26 @@ fn msgs<'s>(list: &'s [Stmt], out: &mut Vec<(&'s [u8], &'s [Vec<u8>])>) {
     }
 }
 
+/// The objects the statements of `texts` make solid or not (`solid`, `remove`, `hidden`), as written (DSV-681).
+pub fn solid_targets(texts: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for t in texts {
+        let list = parse_script(t);
+        let mut m = Vec::new();
+        msgs(&list, &mut m);
+        for (target, words) in m {
+            let k = words.first().map(|w| word_key(w));
+            let hit = k.is_some_and(|k| {
+                k == crate::doors::WORD_SOLID || k == WORD_REMOVE || k == WORD_HIDDEN
+            });
+            if hit && !out.iter().any(|o| o.eq_ignore_ascii_case(target)) {
+                out.push(target.to_vec());
+            }
+        }
+    }
+    out
+}
+
 /// The round loop of a round world (DSV-576): the world counts its rounds on one event counter and ends each round
 /// with the events of another counter whose values the file leaves unset.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -579,6 +599,9 @@ pub struct ActivateInfo {
     pub work: Vec<u8>,
     pub release: Vec<u8>,
     pub activate: Vec<u8>,
+    /// The game type and team the box names (hashes of the file's words; `None`: it names none), DSV-740.
+    pub game_type: Option<crate::world::PropHash>,
+    pub team: Option<crate::world::PropHash>,
 }
 
 /// The mission objects of a world beside its triggers.
@@ -587,6 +610,22 @@ pub struct MissionObjects {
     pub counters: Vec<CounterInfo>,
     pub timers: Vec<TimerInfo>,
     pub activates: Vec<ActivateInfo>,
+    /// The light groups (DSV-683).
+    pub lights: Vec<LightGroupInfo>,
+    /// Each sliding door's move direction turned by the object's whole rotation (DSV-740), by name.
+    pub door_dirs: Vec<(Vec<u8>, [f32; 3])>,
+    /// The objects each sliding door lists as attached (DSV-743), by door name.
+    pub door_attach: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    /// The death commands' statements of the breakables other than the switch-on statements the destructibles run
+    /// themselves (DSV-743), by breakable name.
+    pub break_cmds: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// A light group of the world file: its name and whether it starts on.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LightGroupInfo {
+    pub name: Vec<u8>,
+    pub start_on: bool,
 }
 
 /// What a statement asks of the game (the co-op rules run them, DSV-571 / DSV-572).
@@ -673,7 +712,66 @@ pub struct Network {
     /// The AI volumes the statements disabled (lower-case names; `enable` takes one back, DSV-582): server state for
     /// the AI navigation.
     pub ai_volumes_off: std::collections::BTreeSet<Vec<u8>>,
+    /// Per light group of the objects: on now (DSV-683; the file's start state at a new round).
+    pub lights_on: Vec<bool>,
+    /// Every `msg` statement the runs met and what took it, while a test or a log asks for it (`Some`); `None` keeps
+    /// nothing (DSV-680).
+    pub trace: Option<Vec<MsgTrace>>,
+    /// DSV-740: an activation box starts only for a player who pressed the use key in it (`pressed`: the players who
+    /// pressed it since the last step); per box, it is left out (`box_off`) or only one team works it (`box_team`,
+    /// with the players' teams in `teams`). Empty lists: every box, every player.
+    pub use_start: bool,
+    pub pressed: Vec<u8>,
+    pub box_off: Vec<bool>,
+    pub box_team: Vec<Option<u8>>,
+    pub teams: Vec<(u8, u8)>,
     rng: u64,
+}
+
+/// What took one `msg` statement of a run (DSV-680): the branch of the statement runner that acted on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// `spawn` to a spawner.
+    Spawn,
+    /// `inc` / `dec` to an event counter: whether a counter of that name exists.
+    Count(bool),
+    /// `start` / `stop` / `timeamount` to a timer.
+    Timer,
+    /// `add` / `check` / `fail` with a goal number.
+    Goal,
+    /// `inclifecount`, `missioncomplete`, `aifreeze`, `healinpart`, `cooptimer` to the game control.
+    Lives,
+    Complete,
+    Freeze,
+    HealInPart,
+    MissionTimer,
+    /// `pause` to an effect object: taken, nothing sent.
+    Pause,
+    /// `play`, `moveto`, `fov`, `hidecharacter`: a presentation cue.
+    Cue,
+    /// `enable` / `disable` to an AI volume.
+    AiVolume,
+    /// `on` / `off` to a light group (DSV-683).
+    Light,
+    /// `remove` / `hidden` to a model.
+    ModelOff,
+    /// `remove` to a trigger: it never fires again (DSV-690).
+    Removed,
+    /// The doors' and triggers' words (`on`, `off`, `lock`, `unlock`, `trigger`, `visible`, `solid`) and any other
+    /// word: the target's kind decides who takes it (doors, rotating doors, triggers, models, kill volumes, ...).
+    Object,
+    /// A form the runner cannot read (no word, a cue without its argument).
+    Unread,
+}
+
+/// One `msg` statement of a run, as [`Network::trace`] keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsgTrace {
+    pub target: Vec<u8>,
+    /// The first word (lower case) and the second, as written.
+    pub word: Vec<u8>,
+    pub arg: Option<Vec<u8>>,
+    pub taken: Taken,
 }
 
 impl Network {
@@ -701,6 +799,31 @@ impl Network {
         self.switched.clear();
         self.cues.clear();
         self.ai_volumes_off.clear();
+        self.lights_on = self.objects.lights.iter().map(|l| l.start_on).collect();
+    }
+
+    /// `msg <light group> on|off`: the group's state (DSV-683). False when no light group has that name.
+    // DC-DEFAULT: DSV-683 (proposed) server state only: no 2009 message is known that switches a light group
+    pub fn light(&mut self, name: &[u8], on: bool) -> bool {
+        let mut hit = false;
+        for (i, l) in self.objects.lights.iter().enumerate() {
+            if l.name.eq_ignore_ascii_case(name) {
+                if let Some(s) = self.lights_on.get_mut(i) {
+                    *s = on;
+                }
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    /// Whether every light group the file starts on is on (the power of a world with light groups; true without).
+    pub fn power(&self) -> bool {
+        self.objects
+            .lights
+            .iter()
+            .zip(&self.lights_on)
+            .all(|(l, on)| !l.start_on || *on)
     }
 
     /// A presentation cue of the run (DSV-579..DSV-582); past [`EFFECTS_MAX`] waiting cues the rest are counted.
@@ -875,14 +998,25 @@ impl Network {
     /// activate command runs, one activation spent).
     // DC-DEFAULT: DSV-573 (proposed) staying in the box is the activation, as the Spy Hunt uplink (DSV-233 / DSV-323)
     pub fn activate_tick(&mut self, players: &[(u8, [f32; 3])], now: Millis) {
+        let pressed = std::mem::take(&mut self.pressed);
         for i in 0..self.working.len() {
+            if self.box_off.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let team = self.box_team.get(i).copied().flatten();
+            let teams = &self.teams;
+            let may = |p: u8| team.is_none_or(|t| teams.iter().any(|&(q, tm)| q == p && tm == t));
             let a = &self.objects.activates[i];
             let Some((pid, since_at)) = self.working[i] else {
                 let spent = a.max > 0 && self.activate_fires[i] >= a.max;
                 if self.activate_locked[i] || spent {
                     continue;
                 }
-                if let Some((p, _)) = players.iter().find(|(_, at)| Self::inside(a, *at)) {
+                // DC-DEFAULT: DSV-740 (proposed) a box that starts on the use key starts for a player who pressed it
+                // inside the box
+                if let Some((p, _)) = players.iter().find(|(p, at)| {
+                    Self::inside(a, *at) && may(*p) && (!self.use_start || pressed.contains(p))
+                }) {
                     self.working[i] = Some((*p, now));
                     let c = a.work.clone();
                     self.queue(&c);
@@ -1017,6 +1151,50 @@ mod tests {
         assert!(!c(&n, "if ((K == 0) || (L == 0)) then (x)"));
     }
 
+    /// DSV-740: a box that starts on the use key starts for a player who pressed it inside the box; a team box only for
+    /// that team's players; a box left out never.
+    #[test]
+    fn activation_boxes_on_the_use_key_and_by_team() {
+        let objects = MissionObjects {
+            activates: vec![ActivateInfo {
+                name: b"Box".to_vec(),
+                dims: [10.0; 3],
+                secs: 1.0,
+                activate: b"a".to_vec(),
+                ..ActivateInfo::default()
+            }],
+            ..MissionObjects::default()
+        };
+        let mut n = Network::new(objects.clone(), 1);
+        n.use_start = true;
+        n.box_team = vec![Some(1)];
+        n.teams = vec![(1, 1), (2, 2)];
+        let at = [0.0; 3];
+        n.activate_tick(&[(1, at), (2, at)], 0);
+        assert!(n.working[0].is_none(), "nobody pressed");
+        n.pressed = vec![2];
+        n.activate_tick(&[(1, at), (2, at)], 0);
+        assert!(n.working[0].is_none(), "the other team pressed");
+        n.pressed = vec![1];
+        n.activate_tick(&[(1, at), (2, at)], 0);
+        assert_eq!(
+            n.working[0].map(|w| w.0),
+            Some(1),
+            "the team's player pressed"
+        );
+        assert!(n.pressed.is_empty(), "a step takes the presses");
+        n.activate_tick(&[(1, at)], 1000);
+        assert_eq!(n.queued, [b"a".to_vec()]);
+        let mut off = Network::new(objects, 1);
+        off.box_off = vec![true];
+        off.activate_tick(&[(1, at)], 0);
+        off.activate_tick(&[(1, at)], 2000);
+        assert!(
+            off.queued.is_empty() && off.working[0].is_none(),
+            "a box left out"
+        );
+    }
+
     #[test]
     fn counters_timers_and_activation_boxes() {
         let mut n = Network::new(
@@ -1027,6 +1205,10 @@ mod tests {
                     events: vec![(2, b"msg Done unlock".to_vec())],
                     unset: Vec::new(),
                 }],
+                lights: Vec::new(),
+                door_dirs: Vec::new(),
+                door_attach: Vec::new(),
+                break_cmds: Vec::new(),
                 timers: vec![TimerInfo {
                     name: b"T".to_vec(),
                     secs: 10.0,
@@ -1043,6 +1225,7 @@ mod tests {
                     work: b"w".to_vec(),
                     release: b"r".to_vec(),
                     activate: b"a".to_vec(),
+                    ..ActivateInfo::default()
                 }],
             },
             1,

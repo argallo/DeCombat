@@ -52,6 +52,7 @@ pub mod romlist;
 pub mod schema;
 pub mod script;
 pub mod sight;
+pub mod solid_light;
 pub mod template;
 pub mod thumbs;
 pub mod validate;

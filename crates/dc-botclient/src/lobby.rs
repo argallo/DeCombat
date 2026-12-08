@@ -1125,6 +1125,28 @@ impl Lobby {
         }
     }
 
+    /// OPS-34 `--room wait`: stays on the channel in no room until `wait` passes, asking for the room list every 5 s
+    /// so the connection is in use; what arrives meanwhile is dropped.
+    pub fn idle(&mut self, wait: Duration) -> BotResult<()> {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            self.link.clear();
+            self.link.send_empty(ROOM_LIST)?;
+            self.link.recv_until(ROOM_LIST_REPLY, self.timeout)?;
+            let next = (Instant::now() + Duration::from_secs(5)).min(end);
+            while Instant::now() < next {
+                if !self
+                    .link
+                    .pump(next.saturating_duration_since(Instant::now()))?
+                {
+                    return Err(bot_err!("lobby: closed while waiting in no room"));
+                }
+                self.link.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// Enters room `number`.
     // SPEC: PROTOCOL_2009.md §3.7 (0x384: i32 room number, wstr[9] password, wstr[65] extra; 0x385)
     pub fn join_room_no(&mut self, number: u32, password: &str) -> BotResult<()> {

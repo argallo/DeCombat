@@ -111,6 +111,8 @@ pub struct LocalPlayer {
     pub glide: Option<Glide>,
     /// Mover ticks left of the shot slow of an infected own body (CLI-1760).
     pub shot_slow_ticks: u32,
+    /// The running knockback window of an infected own body (CLI-1990) and the mover ticks it has run.
+    pub knock: Option<(crate::world::KnockNote, u32)>,
 }
 
 /// One Possession move of the own body (CLI-1642).
@@ -143,9 +145,10 @@ pub struct OwnHold {
 pub const OWN_HOLD_WAIT_MS: u32 = 1000;
 
 /// The shot slow of an infected own body (Quarantine): every damaging weapon or blast hit (0x74 `dmg_kind` not 0,
-/// the fall kind) slows the body to this share of its speed for this long. The 2009 client has no such rule of its
-/// own: the ROM damage-type rows carry a `SlowMovement` key and the client reads it into its damage-type table, but
-/// nothing in CShell.dll calls that column's accessor; so the numbers are ours.
+/// the fall kind) slows the body to this share of its speed for this long. The damage-type rows' `SlowMovement` is not
+/// it (the client reads it into its damage-type table, but nothing in CShell.dll calls that column's accessor); the
+/// 2009 client's own stop of a shot infected body is the knockback window of the ammunition row (CLI-1990), which
+/// runs on top of this slow when the server names the row.
 // OBSERVED: ROM table key DAMAGETYPES.TXT [<type>] SlowMovement (names only)
 // DISASM: cshell+0x282ae4 (the row filler stores `SlowMovement` at row +0x20), cshell+0x282cb0 (its lookup; no call
 // or pointer to it in the module, scan 2026-11-03)
@@ -229,6 +232,7 @@ impl LocalPlayer {
             glide: None,
             own_hold: None,
             shot_slow_ticks: 0,
+            knock: None,
         }
     }
 
@@ -286,6 +290,30 @@ impl LocalPlayer {
         m
     }
 
+    /// The figure row (`FigureType`) of the own body row, for the own voice template (CLI-1991).
+    pub fn own_figure(&self) -> Option<u32> {
+        let rows = self.speed_rows.as_ref()?;
+        rows.bodies.get(self.loadout.body? as usize)?.figure
+    }
+
+    /// The knockback of one mover tick (CLI-1990): the running window's direction, time and strength, `None` when
+    /// none runs; each tick uses one tick of it.
+    // SPEC: MOVEMENT_2009.md §6.9 (the window runs while `now - start < length`)
+    fn tick_knockback(&mut self) -> Option<dc_sim::Knockback> {
+        let (k, t) = self.knock.as_mut()?;
+        let elapsed = *t as f32 / self.clock.hz() as f32;
+        if elapsed >= k.secs {
+            self.knock = None;
+            return None;
+        }
+        *t += 1;
+        Some(dc_sim::Knockback {
+            dir: V3::from_array(k.dir),
+            elapsed,
+            strength: k.strength,
+        })
+    }
+
     /// The sprint gauge now as `(value, max)` (`None`: no gauge rule, e.g. without the ROM rows): the input of the
     /// HUD's stamina gauge.
     // EVIDENCE: cshell+0x95850 (the gauge element reads the value and the inventory's max)
@@ -321,6 +349,7 @@ impl LocalPlayer {
                     self.loadout.body_override = u32::try_from(*row).ok();
                     if self.loadout.body_override.is_none() {
                         self.shot_slow_ticks = 0;
+                        self.knock = None;
                     }
                 }
                 // CLI-1760: a damaging hit on the infected own body slows it
@@ -401,6 +430,20 @@ impl LocalPlayer {
         }
         if let Some(h) = m.hold {
             self.on_own_hold(h);
+        }
+        // CLI-1990: the hit stop of an infected own body: a window starts when it outlasts the running one; the
+        // direction is the last hit's either way
+        // EVIDENCE: cshell+0x1fd670 (infected flag only; start when the running window's time left is below the new
+        // length, cshell+0x6f860), cshell+0x1f7d20 (every 0x74 stores its direction)
+        if let Some(k) = m.knock {
+            if self.loadout.body_override.is_some() {
+                let hz = self.clock.hz() as f32;
+                let left = self.knock.map_or(0.0, |(old, t)| old.secs - t as f32 / hz);
+                match self.knock.as_mut() {
+                    Some(run) if left >= k.secs => run.0.dir = k.dir,
+                    _ => self.knock = Some((k, 0)),
+                }
+            }
         }
         if let Some((to, ms)) = m.glide {
             let hz = self.clock.hz() as u64;
@@ -520,6 +563,7 @@ impl LocalPlayer {
             commands
         };
         let mods = self.tick_speed_mods();
+        let knockback = self.tick_knockback();
         let input = TickInput {
             commands,
             yaw: view.yaw,
@@ -535,6 +579,7 @@ impl LocalPlayer {
             containers: &self.containers,
             body_active: !self.cam_lock,
             mods,
+            knockback,
             ..TickInput::default()
         };
         // CLI-1250: an own hold the server did not take within the wait ends by itself
@@ -925,6 +970,7 @@ mod tests {
                 release,
                 hold: None,
                 glide: None,
+                knock: None,
             }],
             ..crate::world::FrameState::default()
         };
@@ -1429,6 +1475,72 @@ mod tests {
         p.shot_slow_ticks = 5;
         p.follow(&ev(HudEvent::Qrt(QrtEvent::Override(-1))));
         assert_eq!(p.shot_slow_ticks, 0);
+    }
+
+    /// CLI-1990: a hit-stop row on a 0x74 pushes an infected own body along the hit for the row's length (its own
+    /// input replaced); a human body is not pushed, and a shorter window does not cut a running one.
+    #[test]
+    fn an_infected_own_body_is_pushed_by_a_hit_stop() {
+        use crate::hud::qrt::QrtEvent;
+        use crate::hud::state::HudEvent;
+        use crate::world::{KnockNote, MoverNote};
+        let w = floor();
+        let sp = SpawnPoint {
+            pos: V3::new(0.0, 100.0, 0.0),
+            yaw: 0.0,
+        };
+        let view = ViewAngles::default();
+        let still = dc_sim::Commands::default();
+        let knock = |secs: f32| FrameState {
+            mover: vec![MoverNote {
+                knock: Some(KnockNote {
+                    dir: [1.0, 0.0, 0.0],
+                    strength: 45,
+                    secs,
+                }),
+                ..MoverNote::default()
+            }],
+            ..FrameState::default()
+        };
+        let settle = |p: &mut LocalPlayer| {
+            p.set_life_state(1);
+            for _ in 0..120 {
+                p.tick(&w, still, &view);
+            }
+        };
+        // a human body: no window
+        let mut p = LocalPlayer::spawn(MovementParams::default(), &w, &sp, DIMS, 60);
+        settle(&mut p);
+        p.follow(&knock(0.3));
+        assert!(p.knock.is_none());
+        // infected (the override row): 0.3 s at 60 Hz = 18 ticks pushed along +x
+        p.follow(&FrameState {
+            hud_events: vec![(0, HudEvent::Qrt(QrtEvent::Override(0)))],
+            ..FrameState::default()
+        });
+        let x0 = p.state.pos.x;
+        p.follow(&knock(0.3));
+        assert!(p.knock.is_some());
+        for _ in 0..9 {
+            p.tick(&w, still, &view);
+        }
+        // a shorter hit in the middle keeps the running window
+        p.follow(&knock(0.1));
+        assert_eq!(p.knock.map(|k| (k.0.secs, k.1)), Some((0.3, 9)));
+        for _ in 0..9 {
+            p.tick(&w, still, &view);
+        }
+        let x1 = p.state.pos.x;
+        assert!(x1 - x0 > 1.0, "pushed {}", x1 - x0);
+        p.tick(&w, still, &view);
+        assert!(p.knock.is_none(), "the window is over");
+        // human again: a running window ends
+        p.follow(&knock(0.3));
+        p.follow(&FrameState {
+            hud_events: vec![(0, HudEvent::Qrt(QrtEvent::Override(-1)))],
+            ..FrameState::default()
+        });
+        assert!(p.knock.is_none());
     }
 
     /// CLI-1137 (playtest report "not sure if gear worn is properly changing speed"): the equipped head item, backpack

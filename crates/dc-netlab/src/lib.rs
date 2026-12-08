@@ -44,6 +44,10 @@ pub struct RunConfig {
     /// room has more bots), in place of the balanced 30..65 draw; the lobby deals the joiners to the two teams in
     /// turn, so `85,30` gives one team 85 and the other 30. Empty: the balanced draw.
     pub skills: Vec<u8>,
+    /// `--styles <a,b,...>` (BOT-203): the play style (`classic` or `human`) of each bot of a ROM room in join order,
+    /// the list repeated, so `classic,human` puts a classic team against a human team. Empty: no `--style` is passed
+    /// (every bot plays its default).
+    pub styles: Vec<String>,
     pub command: String,
 }
 
@@ -101,6 +105,21 @@ pub fn parse_skills(text: &str) -> Result<Vec<u8>, String> {
             _ => Err(format!("--skills: {s:?} is not a level 0..100")),
         })
         .collect()
+}
+
+/// `--styles <a,b,...>` (BOT-203): play styles by the bot program's own words.
+pub fn parse_styles(text: &str) -> Result<Vec<String>, String> {
+    text.split(',')
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            v @ ("classic" | "human") => Ok(v.to_string()),
+            _ => Err(format!("--styles: {s:?} is not classic or human")),
+        })
+        .collect()
+}
+
+/// `--styles`: the style of the bot at place `k` of the join order (`None` with an empty list).
+pub fn listed_style(list: &[String], k: usize) -> Option<&str> {
+    (!list.is_empty()).then(|| list[k % list.len()].as_str())
 }
 
 fn nick(sc: usize, k: usize) -> String {
@@ -262,6 +281,14 @@ fn run_scenario(ctx: &Ctx<'_>, idx: usize, sc: &Scenario) -> Value {
             if let Some(l) = levels.as_ref().and_then(|l| l.get(k)) {
                 args.push("--skill".into());
                 args.push(l.to_string());
+            }
+            // BOT-203: the listed play style of this place in the join order (ROM rooms)
+            if let Some(s) = levels
+                .as_ref()
+                .and_then(|_| listed_style(&ctx.cfg.styles, k))
+            {
+                args.push("--style".into());
+                args.push(s.to_string());
             }
             let seed = ctx
                 .cfg
@@ -503,16 +530,30 @@ pub fn run(cfg: &RunConfig, scenarios: &[Scenario]) -> Result<Value, String> {
     let t0 = Instant::now();
     let lobby = match &cfg.rom {
         Some(rom) => {
-            let base = stack::free_ports(24_000 + (std::process::id() % 500) as u16 * 20, 12)
-                .ok_or("no free loopback ports")?;
-            Some(Lobby::start(
-                &cfg.bins,
-                rom,
-                &cfg.out,
-                base,
-                &cfg.dserver_args,
-                &cfg.bot_kit,
-            )?)
+            // DC-DEFAULT: BOT-247 (proposed) the free-port probe and the lobby's own bind are not one step, so a
+            // port another run took in between ended the lobby at start ("cannot listen"); then the next free ports
+            // are tried, three times at most
+            let mut from = 24_000 + (std::process::id() % 500) as u16 * 20;
+            let mut tries = 0;
+            loop {
+                let base = stack::free_ports(from, 12).ok_or("no free loopback ports")?;
+                match Lobby::start(
+                    &cfg.bins,
+                    rom,
+                    &cfg.out,
+                    base,
+                    &cfg.dserver_args,
+                    &cfg.bot_kit,
+                ) {
+                    Ok(l) => break Some(l),
+                    Err(e) if tries < 3 && stack::lobby_port_taken(&cfg.out) => {
+                        eprintln!("dc-netlab: {e}; a port was taken, trying the next ones");
+                        tries += 1;
+                        from = base + 19;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
         None => None,
     };
@@ -632,5 +673,25 @@ mod level_tests {
         assert!(super::parse_skills("85,101").is_err());
         assert!(super::parse_skills("x").is_err());
         assert!(super::listed_levels(&[], 4).is_empty());
+    }
+
+    // --styles (BOT-203): the list in join order, repeated; no list, no style named
+    #[test]
+    fn listed_styles_repeat_in_join_order() {
+        let l = super::parse_styles("classic, HUMAN").unwrap();
+        let got: Vec<_> = (0..5).map(|k| super::listed_style(&l, k)).collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("classic"),
+                Some("human"),
+                Some("classic"),
+                Some("human"),
+                Some("classic")
+            ]
+        );
+        assert!(super::parse_styles("classic,fast").is_err());
+        assert!(super::parse_styles("").is_err());
+        assert_eq!(super::listed_style(&[], 3), None);
     }
 }

@@ -510,3 +510,81 @@ fn a_dropped_spawn_point_takes_the_spawns_near_it() {
     );
     assert_eq!(kept.len(), all.len());
 }
+
+/// The fixture in each kind of placement: whole, cut, filled (with and without blockers), lit up.
+fn placements() -> Vec<compose::Piece> {
+    let mut lit = fill_piece(true);
+    lit.min_light = 64;
+    lit.cuts = vec![Aabb::new(
+        [9_900.0, -600.0, -200.0],
+        [10_100.0, 1_100.0, 200.0],
+    )];
+    vec![
+        fixture::piece(Vec::new()),
+        fixture::piece(vec![Aabb::new(
+            [9_900.0, -600.0, -200.0],
+            [10_100.0, 1_100.0, 200.0],
+        )]),
+        fill_piece(true),
+        fill_piece(false),
+        lit,
+    ]
+}
+
+#[test]
+fn without_the_render_section_the_bytes_before_it_are_the_full_worlds() {
+    for (k, p) in placements().iter().enumerate() {
+        let map = fixture::map(p);
+        let mut read = fixture::reader();
+        let mut size = |_: &str| Some((8, 8));
+        let full = compose::compose_with_options(
+            &map,
+            &mut read,
+            &mut size,
+            compose::ComposeOptions { render: true },
+        )
+        .expect("compose")
+        .expect("pieces");
+        let lean = compose::compose_with_options(
+            &map,
+            &mut read,
+            &mut size,
+            compose::ComposeOptions { render: false },
+        )
+        .expect("compose")
+        .expect("pieces");
+        // the client's path: the same bytes as the plain call, written in one allocation of the file's length
+        let plain = compose::compose_with(&map, &mut read, &mut size)
+            .unwrap()
+            .unwrap();
+        assert!(plain.bytes == full.bytes, "placement {k}: the full world");
+        assert_eq!(
+            full.bytes.capacity(),
+            full.bytes.len(),
+            "placement {k}: one allocation"
+        );
+        assert_eq!(full.full_len, full.bytes.len());
+        // the server's and the bot's: the full world up to its render section, then an empty one
+        assert_eq!(
+            lean.full_len,
+            full.bytes.len(),
+            "placement {k}: the length reported"
+        );
+        assert_eq!(lean.stats, full.stats, "placement {k}: statistics");
+        let at = dc_world::Header::parse(&full.bytes).unwrap().render_at as usize;
+        assert!(
+            lean.bytes[..at] == full.bytes[..at],
+            "placement {k}: bytes before the render section"
+        );
+        assert_eq!(
+            &lean.bytes[at..],
+            &[0u8; dc_world::synth::EMPTY_RENDER_LEN][..]
+        );
+        let a = World::parse_with(&lean.bytes, dc_world::ParseOptions { render: false }).unwrap();
+        let b = World::parse_with(&full.bytes, dc_world::ParseOptions { render: false }).unwrap();
+        assert_eq!(a.objects, b.objects);
+        assert_eq!(a.models, b.models);
+        assert_eq!((a.extent_min, a.extent_max), (b.extent_min, b.extent_max));
+        World::parse(&lean.bytes).unwrap().check_layout().unwrap();
+    }
+}

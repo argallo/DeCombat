@@ -296,6 +296,7 @@ fn plan() -> PilotPlan {
             title: "entry".into(),
             mode: None,
             map: None,
+            goal: None,
             start_after: 1,
         },
         matches: 1,

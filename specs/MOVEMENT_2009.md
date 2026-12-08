@@ -395,8 +395,13 @@ cshell+0x1fd2e0 (section 7); if `|d| >= h`, velocity := `(0, v.y, 0)`, else `v.x
 when positive, else the engine time): `k = KNOCKBACK` (integer, stored at mover+0x318 when non-zero), `mag = (1 -
 (now - start)) * k * k`; when `CROUCH`: with `ANY_MOVE` `mag *= 0.25`, without it velocity := 0 and `mag = 0`.
 `acc` is **replaced** by `normalize(d.x, 0, d.z) * mag` with `d` = controller+0x1ec..+0x1f4 (the last damage
-direction, from shell id 0x74, cshell+0x1f7d20) when `d.x^2 + d.z^2 != 0`. Who sets mover+0x308..+0x314 was not
-found in the code read (UNPROVEN).
+direction, from shell id 0x74, cshell+0x1f7d20) when `d.x^2 + d.z^2 != 0`. **Writer (found 2026-12-07,
+EVIDENCE cshell+0x1fd670):** `start_window(length, k)`, called by the 0x74 reader with the ammunition row's
+`DamageMovePenaltyDuration` and `ftol(DamageMovePenalty)` (GAME_MESSAGES_2009_S2C.md row 0x74), acts only when the own
+character carries the infected flag (+0x5bc); `length *= 1 + StiffDuration` of the character's figure record
+(+0x58, section 3.1 table); when the running window's time left (cshell+0x6f860 on mover+0x308) is below `length`:
+mover+0x30c := length, +0x308 := now, +0x314 := 1, +0x318 := k (the `KnockBack` variable, when not 0, replaces k
+each frame, cshell+0x2001c0). cshell+0x1fdba0 clears the window.
 
 **6.10 End of frame.** Acceleration is written (phys method +0x3c). Velocity re-read; jump (6.7). When spectating:
 `v *= 0.9`, and `v := 0` if `|v| < 0.1`. Then `v += mover+0x88..+0x90` (the container current accumulated this
@@ -1007,8 +1012,8 @@ with the 2009 client:
 **16.1 Open items**
 
 1. Where the slide-to-stop function cshell+0x1fe940 is called from (no direct caller found).
-2. Writers of mover+0x84 (jump latch enable), mover+0x308..+0x314 (knockback window), mover+0x324 (crouch height
-   threshold) and the control bits 0x04 / 0x08 (keyboard turn).
+2. Writers of mover+0x84 (jump latch enable), mover+0x324 (crouch height threshold) and the control bits 0x04 /
+   0x08 (keyboard turn). (The knockback window's writer: §6.9.)
 3. The crouched box: whether the server sends it (0xa0 / 0x0020) when the stance changes.
 4. Engine sub-tests not read: capsule vs blocker polygon (engine+0xc4bf0), box vs box (engine+0x75860),
    cylinder vs polygon edge (engine+0x76120), touch pass (engine+0x79450), riders (engine+0x71020).

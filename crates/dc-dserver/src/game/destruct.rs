@@ -15,6 +15,10 @@ use crate::up::UpFire;
 use dc_net_engine::time::later;
 use dc_net_engine::Millis;
 
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
 /// A reported hit point may lie this far from the breakable's model centre (the models are crates and barrels up to
 /// about 70 units across).
 // DC-DEFAULT: DSV-120 (proposed) 128 units
@@ -38,7 +42,8 @@ pub const EXPLOSION_NORMAL: [f32; 3] = [0.0, 1.0, 0.0];
 /// `(key, effect name)` becomes a placed-effect object until its [`GameOut::WorldFxGone`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BreakOut {
-    pub obj: u16,
+    /// The dead breakable (`None`: effects a world statement switched on, DSV-693).
+    pub obj: Option<u16>,
     pub effects: Vec<(u32, Vec<u8>)>,
 }
 
@@ -53,6 +58,8 @@ pub struct Breakable {
     pub left: f32,
     pub dead: bool,
     death: Vec<DeathAction>,
+    /// How far the door it is attached to has moved it from its place in the file (DSV-743).
+    pub shift: [f32; 3],
 }
 
 /// The destructible state of a match.
@@ -63,6 +70,8 @@ pub(crate) struct DestructState {
     /// Effect objects on the clients and when they go.
     fx: Vec<(u32, Millis)>,
     next_key: u32,
+    /// The effects world statements switched on (key, lower-case name), DSV-693.
+    named: Vec<(u32, Vec<u8>)>,
 }
 
 impl DestructState {
@@ -93,6 +102,7 @@ impl Game {
                 left: b.hit_points,
                 dead: false,
                 death: b.death.clone(),
+                shift: [0.0; 3],
             });
         }
         let n = items.len();
@@ -102,6 +112,50 @@ impl Game {
                 "destructibles: {n} breakable(s), {} explosion object(s)",
                 self.destruct.world.explosions.len()
             ));
+        }
+    }
+
+    /// Binds one more breakable the session created after the start (a world statement showed it, DSV-743): it has
+    /// its full hit points; false when the world's destructible data does not know the name or `obj` is bound.
+    // DC-DEFAULT: DSV-743 (proposed)
+    pub fn bind_breakable(
+        &mut self,
+        obj: u16,
+        name: &[u8],
+        pos: [f32; 3],
+        shift: [f32; 3],
+    ) -> bool {
+        if self.destruct.items.iter().any(|b| b.obj == obj) {
+            return false;
+        }
+        let Some(b) = self.destruct.world.breakable(name) else {
+            return false;
+        };
+        self.destruct.items.push(Breakable {
+            obj,
+            name: b.name.clone(),
+            pos,
+            hit_points: b.hit_points,
+            left: b.hit_points,
+            dead: false,
+            death: b.death.clone(),
+            shift,
+        });
+        true
+    }
+
+    /// Forgets the bound breakables of these objects (the session removed them, DSV-743).
+    pub fn unbind_breakables(&mut self, objs: &[u16]) {
+        self.destruct.items.retain(|b| !objs.contains(&b.obj));
+        self.restored_breakables.retain(|o| !objs.contains(o));
+    }
+
+    /// The breakables of this name are moved by `shift` from their place in the file (their door moved, DSV-743).
+    pub fn shift_breakables(&mut self, name: &[u8], shift: [f32; 3]) {
+        for b in &mut self.destruct.items {
+            if b.name.eq_ignore_ascii_case(name) {
+                b.shift = shift;
+            }
         }
     }
 
@@ -135,7 +189,8 @@ impl Game {
             return true;
         }
         let hit = [0, 1, 2].map(|k| f.origin[k] + dist * f.dir[k] / dl);
-        if len3(sub3(hit, self.destruct.items[i].pos)) > BREAK_HIT_RANGE {
+        let at = add3(self.destruct.items[i].pos, self.destruct.items[i].shift);
+        if len3(sub3(hit, at)) > BREAK_HIT_RANGE {
             return true;
         }
         let shooter = self.players.get(&pid).map(|p| p.pos);
@@ -161,8 +216,6 @@ impl Game {
             return None;
         }
         let limit = self.wall_along(origin, dir, range).unwrap_or(range);
-        let from = dc_sim::V3::from_array(origin);
-        let to = dc_sim::V3::from_array([0, 1, 2].map(|k| origin[k] + dir[k] * limit));
         self.destruct
             .items
             .iter()
@@ -170,6 +223,10 @@ impl Game {
             .filter(|(_, b)| !b.dead)
             .filter_map(|(i, b)| {
                 let shape = self.destruct.world.shape(&b.name)?;
+                // DSV-743: the shape stays where the file has it; the ray moves the other way
+                let o = sub3(origin, b.shift);
+                let from = dc_sim::V3::from_array(o);
+                let to = dc_sim::V3::from_array([0, 1, 2].map(|k| o[k] + dir[k] * limit));
                 let h = shape.ray(from, to)?;
                 Some((i, h.t.clamp(0.0, 1.0) * limit))
             })
@@ -244,7 +301,7 @@ impl Game {
             .enumerate()
             .filter(|(_, b)| !b.dead)
             .map(|(i, b)| {
-                let d = len3(sub3(b.pos, at));
+                let d = len3(sub3(add3(b.pos, b.shift), at));
                 (
                     i,
                     damage * k * super::projectile::blast_factor(d, radius, inner),
@@ -283,7 +340,19 @@ impl Game {
         }
         b.left = 0.0;
         b.dead = true;
-        let (obj, death) = (b.obj, b.death.clone());
+        let (obj, mut death) = (b.obj, b.death.clone());
+        // DC-DEFAULT: DSV-575 (proposed) a mission world model's death command runs with the world's statements
+        let script = self
+            .destruct
+            .world
+            .breakable(&self.destruct.items[i].name)
+            .map(|b| b.script.clone())
+            .unwrap_or_default();
+        let scripted = !script.is_empty() && self.is_coop();
+        if scripted {
+            // DSV-693: its statements switch its effects and explosions on themselves
+            death.clear();
+        }
         let mut effects = Vec::new();
         let mut blasts = Vec::new();
         for a in death {
@@ -305,16 +374,11 @@ impl Game {
             effects.len(),
             blasts.len()
         ));
-        self.out
-            .push(GameOut::WorldBreak(Box::new(BreakOut { obj, effects })));
-        // DC-DEFAULT: DSV-575 (proposed) a mission world model's death command runs with the world's statements
-        let script = self
-            .destruct
-            .world
-            .breakable(&self.destruct.items[i].name)
-            .map(|b| b.script.clone())
-            .unwrap_or_default();
-        if !script.is_empty() && self.is_coop() {
+        self.out.push(GameOut::WorldBreak(Box::new(BreakOut {
+            obj: Some(obj),
+            effects,
+        })));
+        if scripted {
             self.out.push(GameOut::WorldScript(script));
         }
         for e in blasts {
@@ -459,8 +523,60 @@ impl Game {
                 false
             }
         });
+        if !gone.is_empty() {
+            self.destruct.named.retain(|(k, _)| !gone.contains(k));
+        }
         for key in gone {
             self.out.push(GameOut::WorldFxGone { key });
         }
+    }
+
+    /// A world statement switches a world object of this name (DSV-693): `on` to an explosion object blows it up as
+    /// a breakable's death command does (DSV-119, nobody credited); `on` to a placed client effect (`effect`: the
+    /// world has one of that name) creates it on every client for the death effects' time (DSV-117 / DSV-118), `off`
+    /// takes the ones the statements created away at the next tick. Whether the statement was taken.
+    // SPEC: GAME_MESSAGES_2009_S2C.md §8.2 (blast row), §8.4 (type 0x64 placed effect); UDP_SESSION_2009_B.md §7
+    // (the engine has no effect message: every effect is a shell object message)
+    // DC-DEFAULT: DSV-693 (proposed)
+    pub fn statement_switch(&mut self, name: &[u8], on: bool, effect: bool, now: Millis) -> bool {
+        if on {
+            if let Some(e) = self
+                .destruct
+                .world
+                .explosions
+                .iter()
+                .position(|x| x.name.eq_ignore_ascii_case(name))
+            {
+                self.explode(e, None, 0, now);
+                return true;
+            }
+        }
+        if !effect {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if on {
+            let key = self.destruct.next_key;
+            self.destruct.next_key = self.destruct.next_key.wrapping_add(1).max(1);
+            let until = now.wrapping_add(self.cfg.destruct.effect_ms);
+            self.destruct.fx.push((key, until));
+            self.destruct.named.push((key, lower));
+            self.out.push(GameOut::WorldBreak(Box::new(BreakOut {
+                obj: None,
+                effects: vec![(key, name.to_vec())],
+            })));
+        } else {
+            let keys: Vec<u32> = self
+                .destruct
+                .named
+                .iter()
+                .filter(|(_, n)| *n == lower)
+                .map(|(k, _)| *k)
+                .collect();
+            for f in self.destruct.fx.iter_mut().filter(|f| keys.contains(&f.0)) {
+                f.1 = now;
+            }
+        }
+        true
     }
 }

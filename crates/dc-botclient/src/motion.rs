@@ -176,6 +176,13 @@ pub struct Body {
     /// The server's sprint permission (the last `GS_SPRINT_ALLOWED`).
     pub sprint_allowed: bool,
     touched: Vec<Container>,
+    /// BOT-204 (`--style human`): a jump the evasive move asks for is kept until a fixed step takes it; off (classic):
+    /// a jump asked for on an [`Body::advance`] that runs no step is gone with that call.
+    pub keep_jump: bool,
+    /// BOT-233 (human style): walk, not run (no steps heard; AUDIO_2009.md §14.2).
+    pub quiet: bool,
+    /// BOT-204: the jump kept for the next fixed step.
+    jump_due: bool,
 }
 
 /// A flat floor at height `y` (half a million units across).
@@ -245,6 +252,9 @@ impl Body {
             sprint: false,
             sprint_allowed: false,
             touched: Vec::new(),
+            keep_jump: false,
+            quiet: false,
+            jump_due: false,
         }
     }
 
@@ -279,7 +289,7 @@ impl Body {
                 jump: ev.is_some_and(|e| e.jump),
                 crouch: side.is_some_and(|e| e.crouch),
                 // the way-finder runs, as players do (control word RUN 0x200, OBSERVED tdm4 0xa01 while walking)
-                run: (self.kind == MotionKind::Hunt && self.steer.is_some()) || side.is_some(),
+                run: (self.kind == MotionKind::Hunt && self.steer.is_some() && !self.quiet) || side.is_some(),
                 // BOT-143: the sprint key with a forward walk only
                 sprint: self.sprint && walk && !back && self.kind == MotionKind::Hunt,
                 ..Commands::default()
@@ -313,8 +323,14 @@ impl Body {
         }
     }
 
-    /// Advances by `elapsed_us` of wall time (whole fixed steps only).
+    /// Advances by `elapsed_us` of wall time (whole fixed steps only). BOT-204: with [`Body::keep_jump`] a jump the
+    /// evasive move asks for is kept until a step takes it (a call shorter than a step takes none, and the caller
+    /// sets the move again on its next call).
+    // DC-DEFAULT: BOT-204 (proposed) kept with `--style human`, dropped with classic
     pub fn advance(&mut self, elapsed_us: u64) {
+        if self.keep_jump && self.evading().is_some_and(|e| e.jump) {
+            self.jump_due = true;
+        }
         let n = self.clock.advance(elapsed_us);
         let dt = self.clock.dt();
         for _ in 0..n {
@@ -324,6 +340,10 @@ impl Body {
                     % std::f32::consts::TAU;
             }
             let mut input = self.input();
+            // BOT-204: the kept jump (never set without `keep_jump`)
+            if std::mem::take(&mut self.jump_due) && !self.frozen {
+                input.commands.jump = true;
+            }
             if let Some(l) = &self.ladders {
                 l.touched(&self.state.shape(), self.state.pos, &mut self.touched);
             }
@@ -337,6 +357,7 @@ impl Body {
     // SPEC: MOVEMENT_2009.md §12.4 (flag 0x0020)
     pub fn teleport(&mut self, seq: u8, pos: [f32; 3], dims: [f32; 3]) {
         self.state.move_seq = seq;
+        self.jump_due = false;
         self.state.pos = V3::from_array(pos);
         self.state.vel = V3::ZERO;
         self.state.acc = V3::ZERO;
@@ -619,6 +640,56 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BOT-204: the session's loop runs more often than the mover steps (60 Hz) and sets the evasive move again on
+    /// every run; a jump asked for on a run that ends before the next fixed step is gone on the next run, so a part
+    /// of the stuck jumps, face jumps and evasive jumps never leaves the ground. With `keep_jump` (`--style human`)
+    /// the jump is kept for the next step, once; without it (classic) the body stays on the floor, as before.
+    #[test]
+    fn a_jump_asked_for_between_two_fixed_steps_is_taken_at_the_next_one() {
+        let rise = |keep: bool| {
+            let mut b = Body::new([0.0, 50.0, 0.0], BOT_STAND_DIMS, 0.0, MotionKind::Hunt, 60, None);
+            b.keep_jump = keep;
+            for _ in 0..30 {
+                b.advance(16_667);
+            }
+            assert!(b.can_jump());
+            let y0 = b.pos()[1];
+            b.evade = Some(crate::evade::Move {
+                yaw: 0.0,
+                strafe: 0,
+                back: false,
+                jump: true,
+                crouch: false,
+                push: false,
+                note: None,
+            });
+            // a run of the loop that ends before the next fixed step, then the next run without the jump
+            let ticks = b.ticks;
+            b.advance(8_000);
+            assert_eq!(b.ticks, ticks, "no fixed step in 8 ms");
+            b.evade = None;
+            let mut top = y0;
+            for _ in 0..30 {
+                b.advance(8_000);
+                top = top.max(b.pos()[1]);
+            }
+            // back on the floor it stays there: one jump only
+            for _ in 0..60 {
+                b.advance(8_000);
+            }
+            let y1 = b.pos()[1];
+            let mut again = y1;
+            for _ in 0..60 {
+                b.advance(8_000);
+                again = again.max(b.pos()[1]);
+            }
+            assert!((again - y1).abs() < 0.5 && (y1 - y0).abs() < 0.5, "{y0} {y1} {again}");
+            top - y0
+        };
+        assert!(rise(true) > 40.0, "the body jumped: rose {} units", rise(true));
+        assert!(rise(false) < 0.5, "classic: the jump is dropped as before ({} units)", rise(false));
+    }
 
     #[test]
     fn a_frozen_body_stands_still_and_sends_no_walk_control() {
@@ -1039,5 +1110,21 @@ mod tests {
             w.ladders.volumes.len(),
             "a start beside every ladder"
         );
+    }
+    /// BOT-233 / BOT-235: a quiet body walks its way (no run bit: slower), a plain one runs.
+    #[test]
+    fn a_quiet_body_walks() {
+        let speed = |quiet: bool| {
+            let mut b = Body::new([0.0, 50.0, 0.0], BOT_STAND_DIMS, 0.0, MotionKind::Hunt, 60, None);
+            b.steer = Some(0.0);
+            b.quiet = quiet;
+            b.advance(1_000_000);
+            let run = b.controls() & dc_sim::bits::RUN != 0;
+            (b.pos()[2], run)
+        };
+        let (walked, run) = speed(true);
+        assert!(!run);
+        let (ran, run) = speed(false);
+        assert!(run && ran > walked, "{ran} {walked}");
     }
 }

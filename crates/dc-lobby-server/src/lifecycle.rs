@@ -476,5 +476,9 @@ mod tests {
         assert!(is_human(&st, a));
         assert!(!is_human(&st, b));
         assert!(!is_human(&st, h));
+        // DSV-674: the game server's `user` line says the same (its match recorder reads it)
+        assert_eq!(crate::game::bot_token(&st, a), "");
+        assert_eq!(crate::game::bot_token(&st, b), " bot=1");
+        assert_eq!(crate::game::bot_token(&st, h), " bot=1");
     }
 }

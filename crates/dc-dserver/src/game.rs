@@ -70,6 +70,8 @@ mod events;
 // round 2: spawn on the floor, slot status, match intro, kill volumes (DSV-48..50, DSV-52)
 mod arrival;
 pub use arrival::{dc_mode_list, SPAWN_LIFT, SPAWN_MAX_DROP};
+// the match recorder, off unless a folder is given (DSV-671..674)
+pub mod record;
 
 // ------------------------------------------------------------------------------------------------- policy values
 
@@ -1050,6 +1052,19 @@ pub struct GameTuning {
     /// zone factor above 1 is scaled by `x`, never below 1 (1 = the human factor).
     // DC-DEFAULT: DSV-608 (proposed; OWNER REPORT 2026-11-05) 0.5
     pub infected_head_scale: f32,
+    /// `combat.infected_health_scale = <x>`: Quarantine's factor on the infected override row's `MaxHitPoints`
+    /// (DSV-744; the row's own value is `1`).
+    // DC-DEFAULT: DSV-510 (proposed) 2.0; DSV-744 (proposed) the key
+    pub infected_health_scale: f32,
+    /// `combat.infected_row_armor = on|off`: an infected player gets the override row's `MaxArmor` as his armour
+    /// and its maximum (on), or keeps the armour he had (off, DSV-744).
+    // DC-DEFAULT: DSV-744 (proposed) off, as before
+    pub infected_row_armor: bool,
+    /// `combat.infected_hit_stop = on|off`: a hit on an infected player names the shooter's ammunition row in the
+    /// victim's `GS_DAMAGE_TAKEN`, whose `DamageMovePenalty` / `DamageMovePenaltyDuration` the infected client's own
+    /// knockback window takes (DSV-745); off sends no row (0xFFFF), as for every other hit.
+    // DC-DEFAULT: DSV-745 (proposed; OWNER REPORT 2026-12-07) on
+    pub infected_hit_stop: bool,
 }
 
 /// Default corpse lifetime.
@@ -1081,7 +1096,7 @@ struct SpawnNote {
 /// The `combat.*` keys an operator may set (`-combat key=value[,key=value...]`, later a `[combat]` table of
 /// `server.toml`); every damage multiplier of DSV-30 is one of them.
 // DC-DEFAULT: DSV-30 (proposed) the multipliers are config keys; DSV-34 (proposed) the trace keys
-pub const COMBAT_KEYS: [&str; 40] = [
+pub const COMBAT_KEYS: [&str; 43] = [
     "health_scale",
     "head_factor",
     "body_factor",
@@ -1117,6 +1132,9 @@ pub const COMBAT_KEYS: [&str; 40] = [
     "mod_damage",
     "warmup_damage",
     "infected_head_scale",
+    "infected_health_scale",
+    "infected_row_armor",
+    "infected_hit_stop",
     "flash_secs",
     "flash_behind",
     "flash_damage",
@@ -1226,6 +1244,11 @@ impl GameTuning {
             "warmup_damage" => self.warmup_damage = switch("on", "off")?,
             // DC-DEFAULT: DSV-608 (proposed; OWNER REPORT 2026-11-05)
             "infected_head_scale" => self.infected_head_scale = num()?,
+            // DC-DEFAULT: DSV-744 (proposed) the infected's health factor and the row's armour
+            "infected_health_scale" => self.infected_health_scale = num()?,
+            "infected_row_armor" => self.infected_row_armor = switch("on", "off")?,
+            // DC-DEFAULT: DSV-745 (proposed; OWNER REPORT 2026-12-07) the infected's hit stop
+            "infected_hit_stop" => self.infected_hit_stop = switch("on", "off")?,
             // DC-DEFAULT: DSV-630 (proposed; OWNER PLAYTEST 2026-11-07) the flash blast's screen flash
             "flash_secs" => self.projectile.flash_secs = num()?.min(60.0),
             "flash_behind" => self.projectile.flash_behind = num()?.min(1.0),
@@ -1349,6 +1372,10 @@ impl Default for GameTuning {
             mod_damage: true,
             // DC-DEFAULT: DSV-608 (proposed; OWNER REPORT 2026-11-05)
             infected_head_scale: infect::INFECTED_HEAD_SCALE,
+            // DC-DEFAULT: DSV-744 (proposed) today's factor and armour
+            infected_health_scale: infect::INFECTED_HEALTH_SCALE,
+            infected_row_armor: false,
+            infected_hit_stop: true,
             hisec: hisec::HisecTuning::default(),
             health_scale: 1.0,
             gun_game: None,
@@ -1697,6 +1724,8 @@ pub struct Player {
     pub roster: Option<RosterEntry>,
     pub name8: Vec<u8>,
     pub name16: Vec<u16>,
+    /// The match's joins before this one (a rejoin is a new join; the recorder's numbers follow it, DSV-671).
+    pub join_serial: u64,
     /// 1 or 2.
     pub team: u8,
     pub obj: u16,
@@ -1780,6 +1809,8 @@ pub struct Player {
     pub stand_pos: Option<[f32; 3]>,
     /// The last accepted report was grounded.
     pub on_ground_report: bool,
+    /// What the recorder reads of the last accepted update beyond the rest of this state (DSV-672).
+    pub rec_pose: record::Pose,
 }
 
 /// Match counters of one account's current stay (a rejoin starts them again, DSV-621).
@@ -1854,6 +1885,12 @@ pub struct Game {
     centre: [f32; 3],
     /// The world geometry shots are traced against (slice 4, DSV-34).
     trace: Option<std::sync::Arc<dc_sim::CollisionWorld>>,
+    /// The co-op AI's sight world: the trace world and the plain models that stop a ray now (DSV-761); `None`: the
+    /// trace world alone.
+    sight: Option<std::sync::Arc<dc_sim::CollisionWorld>>,
+    /// The world's plain models and their current (visible, solid) state (DSV-761).
+    sight_models: std::sync::Arc<[crate::world::SightModel]>,
+    sight_state: Vec<(bool, bool)>,
     /// The geometry and the navigation grid of the co-op AI (FT-S11).
     coop_nav: coop::NavSlot,
     /// The surface id of each world polygon (V-SURF-1, DSV-62).
@@ -1914,6 +1951,11 @@ pub struct Game {
     coop: Option<coop::Coop>,
     coop_world: crate::world::CoopWorld,
     world_announce: String,
+    /// The match recorder; `None` (always, unless a recording folder was given): nothing recorded, nothing
+    /// allocated (DSV-671).
+    rec: Option<Box<record::Recorder>>,
+    /// The joins so far (each player's `join_serial`).
+    joins: u64,
     /// Verdicts of the hit claims (DSV-42).
     hit_counts: hits::HitCounters,
     /// Verdicts of the shot-direction check (DSV-102) and whether the pellet in hand is refused by it.
@@ -2005,6 +2047,9 @@ impl Game {
             },
             centre: world.centre(),
             trace: world.trace.clone(),
+            sight: None,
+            sight_models: world.sight_models.clone(),
+            sight_state: Vec::new(),
             coop_nav: coop::NavSlot::new(world),
             surfaces: world.surfaces.clone(),
             spawns,
@@ -2054,6 +2099,8 @@ impl Game {
             coop: None,
             coop_world: world.coop.clone(),
             world_announce: world.announce.clone(),
+            rec: None,
+            joins: 0,
             hit_counts: hits::HitCounters::default(),
             cone_counts: crate::cone::ConeCounters::default(),
             cone_refused: false,
@@ -2083,6 +2130,7 @@ impl Game {
             cfg,
         };
         g.apply_room();
+        g.rebuild_sight();
         g
     }
 
@@ -2275,6 +2323,11 @@ impl Game {
         if self.rules.mode_class == gs::MODE_CLASS_9 {
             self.rules.team_damage = true;
         }
+        // DC-DEFAULT: DSV-687 (proposed) a `-goal` that changes a co-op room's difficulty rewrites the room line's
+        // difficulty values, or is refused
+        if self.rules.mode_class == gs::MODE_COOP {
+            self.coop_goal_override();
+        }
         // DC-DEFAULT: FT-20 (proposed) a class-5 room line turns the co-op rules on (the lobby decides whether it
         // offers the row)
         if self.rules.mode_class == gs::MODE_COOP && self.phase == RoundPhase::Waiting {
@@ -2461,7 +2514,10 @@ impl Game {
             .collect();
         // DC-DEFAULT: DSV-150 (proposed) FFA: any spawn point of the room's mode, else any point (no team filter)
         let ffa = self.is_ffa();
-        let mut cands = if ffa {
+        // DC-DEFAULT: DSV-664 (proposed) Spy Hunt and Quarantine: any point of the room's set for either team (the
+        // ROM sets carry no team or only team 1, and every player starts on team 1)
+        let any_team = matches!(self.rules.mode_class, gs::MODE_CLASS_9 | gs::MODE_CLASS_11);
+        let mut cands = if ffa || any_team {
             pick(&|_| true, &in_mode)
         } else {
             pick(&|t| t == Some(team), &in_mode)
@@ -2676,6 +2732,73 @@ impl Game {
     /// Replaces the shot-trace geometry (tests with synthetic walls).
     pub fn set_trace_world(&mut self, w: Option<dc_sim::CollisionWorld>) {
         self.trace = w.map(std::sync::Arc::new);
+        self.rebuild_sight();
+    }
+
+    /// The world's plain models back to their file state in the co-op AI's sight world (a round reset, DSV-761).
+    pub fn reset_sight_models(&mut self) {
+        self.sight_state = self
+            .sight_models
+            .iter()
+            .map(|m| (m.visible, m.solid))
+            .collect();
+        self.rebuild_sight();
+    }
+
+    /// A statement made the plain models named `name` visible / invisible, solid / non-solid: the co-op AI's sight
+    /// world follows (DSV-761).
+    // DC-DEFAULT: DSV-761 (proposed)
+    pub fn switch_sight_model(&mut self, name: &[u8], visible: Option<bool>, solid: Option<bool>) {
+        let mut changed = false;
+        for (m, st) in self.sight_models.iter().zip(self.sight_state.iter_mut()) {
+            if !m.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let next = (visible.unwrap_or(st.0), solid.unwrap_or(st.1));
+            changed |= crate::world::SightModel::blocks(next.0, next.1, m.rayhit)
+                != crate::world::SightModel::blocks(st.0, st.1, m.rayhit);
+            *st = next;
+        }
+        if changed {
+            self.rebuild_sight();
+        }
+    }
+
+    /// The plain models that stop a ray now (names; tests and logs).
+    pub fn sight_blockers(&self) -> Vec<&[u8]> {
+        self.sight_models
+            .iter()
+            .zip(&self.sight_state)
+            .filter(|(m, st)| crate::world::SightModel::blocks(st.0, st.1, m.rayhit))
+            .map(|(m, _)| m.name.as_slice())
+            .collect()
+    }
+
+    /// Builds the sight world from the trace world and the plain models that stop a ray in their current state.
+    // DC-DEFAULT: DSV-761 (proposed)
+    fn rebuild_sight(&mut self) {
+        if self.sight_state.len() != self.sight_models.len() {
+            self.sight_state = self
+                .sight_models
+                .iter()
+                .map(|m| (m.visible, m.solid))
+                .collect();
+        }
+        let mut models: Vec<dc_sim::CollModel> = self
+            .trace
+            .as_ref()
+            .map(|t| t.models.clone())
+            .unwrap_or_default();
+        let level = models.len();
+        models.extend(
+            self.sight_models
+                .iter()
+                .zip(&self.sight_state)
+                .filter(|(m, st)| crate::world::SightModel::blocks(st.0, st.1, m.rayhit))
+                .map(|(m, _)| m.model.clone()),
+        );
+        self.sight = (models.len() > level)
+            .then(|| std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(models, &[])));
     }
 
     /// Distance from `from` along the unit direction `dir` to the first solid of the trace world, when one lies
@@ -2973,12 +3096,15 @@ impl Game {
                 })
             })
             .unwrap_or_default();
+        let join_serial = self.joins;
+        self.joins += 1;
         let p = Player {
             pid,
             uid: roster.map(|e| e.uid),
             roster: roster.cloned(),
             name8,
             name16,
+            join_serial,
             team: self.team_in_room(roster, pid),
             obj,
             look: Look::default(),
@@ -3032,6 +3158,7 @@ impl Game {
             flight: None,
             stand_pos: None,
             on_ground_report: true,
+            rec_pose: record::Pose::default(),
             cone: crate::cone::LinkCone::default(),
             pose: crate::anims::Pose::default(),
         };
@@ -3108,6 +3235,9 @@ impl Game {
             // DC-DEFAULT: FT-L1 (proposed)
             mode_m1: self.coop_lives_of(p.pid).min(255) as u8,
             mode_m2: self.coop_points_of(p.pid),
+            // DC-DEFAULT: DSV-686 (proposed) the result row's longest life and kill score
+            mode_m3: self.coop_record_values(p.pid).0,
+            mode_m4: self.coop_record_values(p.pid).1,
             mission,
             // DC-DEFAULT: DSV-141 (proposed) rank and clan from the lobby's user line
             mark: gs::PlayerMark::of_roster(p.roster.as_ref()),
@@ -3281,12 +3411,27 @@ impl Game {
                     return;
                 }
                 self.pose_on_fire(pid, now);
+                // DSV-672: the recorder's shot, one per trigger pull (the pull's last pellet message) of a living
+                // player, before the hits it brings
+                if self.rec.is_some()
+                    && f.last
+                    && self
+                        .players
+                        .get(&pid)
+                        .is_some_and(|p| p.life == Life::Alive)
+                {
+                    self.record_shot(pid, f.weapon_id, f.origin, f.dir, now);
+                }
                 self.on_fire(pid, &f, now);
                 // DC-DEFAULT: DSV-481 (proposed)
                 self.gun_game_refill(pid, f.weapon_id);
             }
             Up::Reload { ammo_id } => {
                 self.pose_action(pid, crate::anims::Act::Reload, now);
+                // DSV-672: the recorder's reload (the magazine before the transfer)
+                if self.rec.is_some() {
+                    self.record_reload_of(pid, ammo_id, now);
+                }
                 self.on_reload(pid, ammo_id)
             }
             Up::WeaponChange { weapon_id, .. } => {
@@ -3322,6 +3467,8 @@ impl Game {
                 let pos = self.players.get(&pid).map(|p| p.pos);
                 if let Some(pos) = pos {
                     self.relay_sound(pid, gs::FX_SOUND_JUMP, 0, pos);
+                    // DSV-672: the recorder's jump sound
+                    self.record_sound(pid, record::sound::JUMP, pos, now);
                 }
                 // DC-DEFAULT: DSV-126 (proposed) the jump clip from the jump event
                 if let Some(p) = self.players.get_mut(&pid) {
@@ -4590,7 +4737,9 @@ impl Game {
             }
             self.broadcast(&rec);
         }
-        self.coop_after_spawn(pid);
+        self.coop_after_spawn(pid, now);
+        // DSV-672: the recorder's spawn
+        self.record_spawn(pid, now);
         self.out.push(GameOut::Spawned {
             pid,
             pos,
@@ -4727,6 +4876,8 @@ impl Game {
             );
             self.out.push(GameOut::Pipe(l));
         }
+        // DSV-671: the match's end closes its recording
+        self.record_close();
     }
 
     /// Reports an aborted match (quit, stdin EOF, idle): the scores so far, no winner.
@@ -7305,6 +7456,65 @@ mod tests {
         g.players.get_mut(&pid).unwrap().pos = [-9000.0, 0.0, -9000.0];
     }
 
+    /// DSV-658 (player report "Spy in SpyHunt doesn't get Spawn Shield"): becoming a spy and becoming the agent
+    /// each open a spawn window: the start note to everyone and a hunter's hit refused as `SpawnShield`; a second
+    /// case does not reopen it.
+    #[test]
+    fn spy_hunt_the_new_spy_and_the_agent_get_the_spawn_shield() {
+        use super::spy::*;
+        let mut g = spy_room();
+        // a body: the spawn notes go to roster-bound characters only (the bare test world has no models)
+        g.players.get_mut(&0).unwrap().character = Some(CharacterLook {
+            assets: crate::chars::CharacterAssets {
+                body: Vec::new(),
+                body_textures: Vec::new(),
+                body_styles: Vec::new(),
+                face: None,
+                rig: Default::default(),
+                mover_skins: Vec::new(),
+                hit_nodes: Vec::new(),
+                max_armor: None,
+                gear: None,
+            },
+            weapon: None,
+            anims: AnimSet::default(),
+        });
+        spy_seize(&mut g, 0, 200);
+        assert_eq!(g.players[&0].team, SPIES);
+        let note = gs::spawn_note(g.players[&0].obj, gs::NOTE_SPAWN_START);
+        assert!(g.spawn_notes.iter().any(|n| n.pid == 0), "a spawn window");
+        assert!(
+            g.take_out()
+                .iter()
+                .any(|o| matches!(o, GameOut::Unreliable(1, m) if m.as_bytes() == note.as_bytes())),
+            "start note to a hunter"
+        );
+        assert_eq!(
+            g.target_refusal(1, g.players[&0].obj),
+            Some(hits::HitVerdict::SpawnShield),
+            "the new spy is shielded"
+        );
+        g.tick(200 + SPAWN_NOTE_MS + 10);
+        assert_eq!(g.target_refusal(1, g.players[&0].obj), None, "window over");
+        spy_seize(&mut g, 0, 3000);
+        assert_eq!(g.spy().carried.get(&0), Some(&2));
+        assert_eq!(
+            g.target_refusal(1, g.players[&0].obj),
+            None,
+            "a second case opens no window"
+        );
+        let total = g.spy().gms.total;
+        for k in 2..total {
+            spy_seize(&mut g, 0, 6000 + 3000 * k as Millis);
+        }
+        assert_eq!(g.spy().agent, Some(0));
+        assert_eq!(
+            g.target_refusal(1, g.players[&0].obj),
+            Some(hits::HitVerdict::SpawnShield),
+            "the agent is shielded"
+        );
+    }
+
     /// DSV-450 (project decision "spies need to be able to kill other spies"): a spy's hit on another spy is
     /// not refused, his shot kills him, the victim's intel drops at the body (DSV-232) and the killer takes it there.
     #[test]
@@ -7315,6 +7525,8 @@ mod tests {
         spy_seize(&mut g, 0, 300);
         spy_seize(&mut g, 1, 400);
         assert_eq!((g.players[&0].team, g.players[&1].team), (SPIES, SPIES));
+        // DSV-658: the new spies' spawn windows are not what this test is about
+        g.spawn_notes.clear();
         assert_eq!(g.target_refusal(0, g.players[&1].obj), None, "spy on spy");
         let src = super::combat::DamageSource {
             weapon: 10,
@@ -8380,6 +8592,28 @@ mod tests {
         assert_eq!(INFECTED_HEALTH_SCALE, 2.0);
     }
 
+    /// DSV-744: `combat.infected_health_scale` sets the factor on the row (1 = the row's own value) and
+    /// `combat.infected_row_armor = on` gives the row's `MaxArmor`; off (the default) keeps the armour he had.
+    #[test]
+    fn quarantine_infected_health_scale_and_row_armor_keys() {
+        let mut g = quarantine_room("2", true);
+        g.tables.chars.overrides.insert(
+            0,
+            crate::chars::OverrideRow {
+                max_hit_points: Some(300),
+                max_armor: Some(100),
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.infected_armor(0), None, "off by default");
+        g.cfg.set_combat("infected_health_scale", "1").unwrap();
+        g.cfg.set_combat("infected_row_armor", "on").unwrap();
+        assert_eq!(g.infected_health(0), 300.0);
+        assert_eq!(g.infected_armor(0), Some(100.0));
+        assert_eq!(g.infected_armor(5), None, "no row, no change");
+        assert!(g.cfg.set_combat("infected_row_armor", "maybe").is_err());
+    }
+
     /// DSV-656: a head node with the hit point below the victim's box centre is set aside (the box rule decides: a
     /// body hit); the same node above the centre stays a head hit, and a body node anywhere keeps its factor.
     #[test]
@@ -8552,6 +8786,72 @@ mod tests {
         g.cfg.set_combat("infected_head_scale", "1").unwrap();
         assert_eq!(zone(&g, a, host, 1), (6.0, gs::KILL_ZONE_HEAD));
         assert!(g.cfg.set_combat("infected_head_scale", "-1").is_err());
+    }
+
+    /// DSV-745: a hit on an infected player names the shooter's ammunition row in the victim's 0x74 (the 2009
+    /// client's own knockback window reads it); a human victim, and every victim with the key off, gets no row.
+    #[test]
+    fn quarantine_infected_hit_stop_names_the_ammo_row() {
+        use super::infect::COUNTDOWN_SECS;
+        let mut g = Game::new(
+            GameTuning {
+                move_check: false,
+                trace: false,
+                spawn_shield: false,
+                armor_gear: ArmorGear::Off,
+                ..GameTuning::default()
+            },
+            &world(),
+            character_tables(),
+        );
+        g.insert_rig("BODY\\b.ltb", rig());
+        let mut room = RoomSettings::default();
+        room.pairs.insert("type".into(), "11".into());
+        room.pairs.insert("goal".into(), "2".into());
+        g.set_room(&room);
+        for (pid, uid, obj) in [(0u8, 7u32, 1u16), (1, 8, 3), (2, 9, 5)] {
+            let e = entry(uid, 0, "P");
+            g.note_identified(&e);
+            g.add_player(pid, Some(&e), None, obj, [0.0; 3], [0.0; 3], 0);
+            g.on_up(pid, Up::PlayerInfo(Box::default()), 10);
+            g.on_up(pid, Up::WorldReady, 20);
+        }
+        g.tick(100);
+        g.tick(100 + COUNTDOWN_SECS * 1000 + 50);
+        let host = *g.infect().infected.iter().next().expect("outbreak");
+        let humans: Vec<u8> = (0..3u8).filter(|p| *p != host).collect();
+        let (a, b) = (humans[0], humans[1]);
+        let mut now = 30_000;
+        // the `ammo_kind` of every 0x74 to `victim` after one shot of `shooter`
+        let mut shot = |g: &mut Game, shooter: u8, victim: u8| -> Vec<u16> {
+            g.take_out();
+            let f = hit_report(g, shooter, victim, 0.0, None);
+            g.on_up(shooter, Up::Fire(Box::new(f)), now);
+            now += 500;
+            g.take_out()
+                .iter()
+                .filter_map(|x| match x {
+                    GameOut::To(p, m) if *p == victim && m.as_bytes()[1] == gs::GS_DAMAGE_TAKEN => {
+                        // [0d 74][x y z: 12][unused][mode][ammo_kind: 2]
+                        let b = m.as_bytes();
+                        Some(u16::from_le_bytes([b[16], b[17]]))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // the synthetic weapon rows name no ammunition: give the drawn one row 7
+        let weapon = hit_report(&g, a, host, 0.0, None).weapon_id;
+        if let Some(w) = g.tables.weapons.weapons.get_mut(&weapon) {
+            w.ammo = Some(7);
+        }
+        let row = g.tables.weapons.ammo_of(weapon).expect("ammunition row");
+        assert!(g.cfg.infected_hit_stop, "on by default");
+        assert_eq!(shot(&mut g, a, host), vec![row], "infected victim");
+        assert_eq!(shot(&mut g, a, b), Vec::<u16>::new(), "no team damage");
+        g.cfg.set_combat("infected_hit_stop", "off").unwrap();
+        assert_eq!(shot(&mut g, a, host), vec![DAMAGE_NO_AMMO_ROW], "key off");
+        assert!(g.cfg.set_combat("infected_hit_stop", "maybe").is_err());
     }
 
     /// DSV-511: a player who enters the world after the round start gets the running outbreak countdown with the

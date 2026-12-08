@@ -334,6 +334,8 @@ pub struct Observed {
     // ---- game layer
     /// Shell ids of every `S2C_SHELL_MSG`, in processing order.
     pub shell_ids: Vec<(Millis, u8)>,
+    /// The light groups as the last DSV-742 message set them.
+    pub light_groups: Vec<(Vec<u8>, bool)>,
     /// `GS_PLAYER_STATE` values.
     pub life_states: Vec<(Millis, u8)>,
     pub identify_requests: u32,
@@ -1437,6 +1439,11 @@ impl SynthClient {
             }
         };
         match shell {
+            dc_wire::lightgroups::SHELL_ID => {
+                self.seen.light_groups =
+                    dc_wire::lightgroups::read_body(r).ok_or("light groups cut short")?;
+                exact(r)?;
+            }
             // SPEC: UDP_SESSION_2009_A.md §4.11
             SHELL_SWITCH => {
                 let v = r.read_u8();

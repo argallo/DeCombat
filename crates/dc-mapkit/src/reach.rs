@@ -215,6 +215,9 @@ pub struct Node {
     pub flat: bool,
     /// The kill volume (index into [`WalkWorld::kills`]) the standing body is inside: a deadly node.
     pub kill: Option<u32>,
+    /// The hurting hazard volume (index into [`WalkWorld::hazards`]) the standing body is inside. Not deadly: the
+    /// node stays in the graph, and the report counts the moves into it apart.
+    pub hazard: Option<u32>,
 }
 
 /// Every node of a grid, column by column, each column's from the top down.
@@ -393,6 +396,7 @@ pub fn find_nodes(w: &WalkWorld, grid: Grid, threads: usize) -> Result<Nodes, St
                     floor,
                     flat,
                     kill: w.kill_at(rest).map(|k| k as u32),
+                    hazard: w.hazard_at(rest).map(|k| k as u32),
                 });
             }
         }
@@ -1439,6 +1443,27 @@ fn cause_text(w: &WalkWorld, c: &Cause) -> (&'static str, Value) {
     }
 }
 
+/// The moves from a main-component node into a hurting hazard volume that hurts more than where the move starts
+/// (outside every volume, or in one of less damage per second: a step from a mild gas into a deadly one counts).
+pub fn hazard_entries<'m>(
+    w: &WalkWorld,
+    nodes: &Nodes,
+    moves: &'m Moves,
+    class: &[Class],
+) -> Vec<&'m Move> {
+    let dps = |i: u32| {
+        nodes.list[i as usize]
+            .hazard
+            .and_then(|h| w.hazards.get(h as usize))
+            .map_or(0.0, |h| h.damage_per_s)
+    };
+    moves
+        .moves
+        .iter()
+        .filter(|m| class[m.from as usize] == Class::Main && dps(m.to) > dps(m.from))
+        .collect()
+}
+
 /// `walk --reach` on a walk world: the nodes, the moves, the analysis, the report, the picture and the nodes file.
 #[allow(clippy::too_many_arguments)]
 pub fn report(
@@ -1736,6 +1761,71 @@ pub fn report(
             })
         })
         .collect();
+    // the hazard volumes that hurt: nodes inside one, moves from a main node into a harsher one, spawns
+    // inside one (counted apart from the kill volumes: a hazard hurts over time, a kill volume at once)
+    let in_hazard = |i: usize| nodes.list[i].hazard;
+    let hazard_entries = hazard_entries(w, &nodes, &moves, class);
+    let walk_into_hazard = hazard_entries
+        .iter()
+        .filter(|m| matches!(m.kind, MoveKind::Walk | MoveKind::Run))
+        .count();
+    let n_hazard_nodes = (0..nodes.len()).filter(|&i| in_hazard(i).is_some()).count();
+    let mut per_hazard = vec![[0usize; 3]; w.hazards.len()];
+    for i in 0..nodes.len() {
+        if let Some(h) = in_hazard(i) {
+            per_hazard[h as usize][0] += 1;
+        }
+    }
+    for m in &hazard_entries {
+        let h = in_hazard(m.to as usize).unwrap_or(0) as usize;
+        per_hazard[h][1] += 1;
+        if matches!(m.kind, MoveKind::Walk | MoveKind::Run) {
+            per_hazard[h][2] += 1;
+        }
+    }
+    let hazard_volumes_json: Vec<Value> = w
+        .hazards
+        .iter()
+        .zip(&per_hazard)
+        .filter(|(_, c)| c[0] > 0)
+        .take(walk::AREA_CAP)
+        .map(|(h, c)| {
+            json!({
+                "name": h.volume.name,
+                "damage_per_s": r1(h.damage_per_s),
+                "damage_kind": h.kind,
+                "nodes": c[0],
+                "entry_moves": c[1],
+                "walk_into": c[2],
+            })
+        })
+        .collect();
+    let hazard_move_json = |m: &Move| {
+        let h = in_hazard(m.to as usize).unwrap_or(0) as usize;
+        json!({
+            "from": pt(nodes.pos(m.from as usize)),
+            "to": pt(nodes.pos(m.to as usize)),
+            "kind": m.kind.text(),
+            "volume": w.hazards.get(h).map(|v| v.volume.name.clone()),
+            "damage_per_s": w.hazards.get(h).map(|v| r1(v.damage_per_s)),
+        })
+    };
+    let spawns_in_hazard: Vec<Value> = all_spawns
+        .iter()
+        .zip(&spawn_nodes)
+        .filter_map(|(s, n)| {
+            let h = w
+                .hazard_at(V3::from_array(s.pos))
+                .or_else(|| n.and_then(|n| in_hazard(n as usize)).map(|h| h as usize))?;
+            Some(json!({
+                "name": s.name,
+                "pos": [r1(s.pos[0]), r1(s.pos[1]), r1(s.pos[2])],
+                "volume": w.hazards[h].volume.name,
+                "damage_per_s": r1(w.hazards[h].damage_per_s),
+                "piece": walk::piece_at(p, s.pos),
+            }))
+        })
+        .collect();
     let t_analysis = t2.elapsed().as_secs_f32();
     // the main component's nodes, every deadly move from them and every move into a trap, for planners (a rail
     // across each of those moves, a corridor's end on one of these nodes)
@@ -1761,11 +1851,13 @@ pub fn report(
             })
             .collect();
         let entry_list: Vec<Value> = entries.iter().flatten().map(|m| move_json(m)).collect();
+        let hazard_list: Vec<Value> = hazard_entries.iter().map(|m| hazard_move_json(m)).collect();
         let body = serde_json::to_vec(&json!({
             "step": job.step,
             "nodes": list,
             "deadly": deadly_list,
             "entries": entry_list,
+            "hazard_entries": hazard_list,
         }))
         .expect("json");
         write_atomic(path, &body).map_err(|e| {
@@ -1881,7 +1973,7 @@ pub fn report(
         );
     }
     let text = format!(
-        "reach of x {}..{}, z {}..{} every {} units: {} nodes ({} deadly), {} moves ({} flat walks, {} simulated), main {} nodes ({} spawns), {} trap nodes in {} areas, {} deadly moves in {} areas, {} island nodes, {} spawns outside main; picture {}",
+        "reach of x {}..{}, z {}..{} every {} units: {} nodes ({} deadly), {} moves ({} flat walks, {} simulated), main {} nodes ({} spawns), {} trap nodes in {} areas, {} deadly moves in {} areas, {} island nodes, {} spawns outside main, {} hazard nodes, {} moves into a hazard ({} walk or run), {} spawns in a hazard; picture {}",
         area[0],
         area[2],
         area[1],
@@ -1900,6 +1992,10 @@ pub fn report(
         deadly_areas.len(),
         n_islands,
         outside.len(),
+        n_hazard_nodes,
+        hazard_entries.len(),
+        walk_into_hazard,
+        spawns_in_hazard.len(),
         out.display()
     );
     let spawns_outside = outside.len();
@@ -1950,6 +2046,15 @@ pub fn report(
         "deadly": {"moves": deadly.len(), "areas": deadly_areas.len(), "list": deadly_json},
         "kill_nodes": {"nodes": n_deadly_nodes, "areas": kill_areas.len(), "list": kill_json},
         "islands": {"nodes": n_islands, "areas": island_areas.len(), "list": island_json},
+        "hazards": {
+            "nodes": n_hazard_nodes,
+            "entry_moves": hazard_entries.len(),
+            "walk_into_hazard": walk_into_hazard,
+            "volumes": hazard_volumes_json,
+            "list": hazard_entries.iter().take(walk::AREA_CAP).map(|m| hazard_move_json(m)).collect::<Vec<_>>(),
+        },
+        "spawns_in_hazard_count": spawns_in_hazard.len(),
+        "spawns_in_hazard": spawns_in_hazard,
         "spawns_outside_count": spawns_outside,
         "spawns_outside": outside,
         "pieces": pieces_json,
@@ -2086,6 +2191,184 @@ mod tests {
             ..SynthWorld::default()
         }
         .build()
+    }
+
+    /// [`boxes_world`] with hazard volume boxes of the given damage per second (poison).
+    fn hazard_world(solids: &[Aabb], hazards: &[(Aabb, f32)], spawns: &[[f32; 3]]) -> Vec<u8> {
+        use dc_world::synth::SynthValue;
+        let mut faces = Vec::new();
+        for b in solids {
+            faces.extend(fixture::box_faces(b, 1));
+        }
+        let mut models = vec![fixture::model("", 0, [0.0; 3], &faces)];
+        let mut objects = Vec::new();
+        for (i, (k, dps)) in hazards.iter().enumerate() {
+            let name = format!("gas{i}");
+            models.push(fixture::model(
+                &name,
+                2,
+                k.centre(),
+                &fixture::box_faces(k, 0),
+            ));
+            objects.push(SynthObject::dc(
+                "dc.hazard",
+                &name,
+                k.centre(),
+                [0.0; 3],
+                &[
+                    ("damage", SynthValue::Real(*dps)),
+                    ("damage_kind", SynthValue::Text(b"poison".to_vec())),
+                ],
+            ));
+        }
+        for (i, s) in spawns.iter().enumerate() {
+            objects.push(SynthObject::dc(
+                "dc.player_spawn",
+                &format!("start{i}"),
+                *s,
+                [0.0; 3],
+                &[],
+            ));
+        }
+        let all = Aabb::of_points(faces.iter().flat_map(|f| f.corners.iter())).unwrap();
+        let lo = [all.min[0] - 100.0, all.min[1] - 100.0, all.min[2] - 100.0];
+        let hi = [all.max[0] + 100.0, all.max[1] + 100.0, all.max[2] + 100.0];
+        SynthWorld {
+            info: b"reach test".to_vec(),
+            extent_min: lo,
+            extent_max: hi,
+            tree_shape: vec![false],
+            models,
+            objects,
+            grid_origin: lo,
+            grid_cell: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+            grid_dims: [1, 1, 1],
+            grid_rgb: vec![40, 40, 40],
+            render: SynthRenderWorld {
+                blocks: vec![fixture::block(&faces, b"test/stone")],
+                models: Vec::new(),
+            },
+            ..SynthWorld::default()
+        }
+        .build()
+    }
+
+    #[test]
+    fn a_hurting_hazard_is_counted_apart_and_is_no_kill() {
+        // a floor at y 0 in the walled room; gas 20 per second over its east third (x 200 .. 600, from the floor to
+        // 200 up), a harmless one (damage 0) over its west third, a spawn in the middle and one in the gas
+        let mut solids = walls(300.0);
+        solids.push(Aabb::new([-600.0, -300.0, -600.0], [600.0, 0.0, 600.0]));
+        let gas = Aabb::new([200.0, -10.0, -600.0], [600.0, 200.0, 600.0]);
+        let none = Aabb::new([-600.0, -10.0, -600.0], [-200.0, 200.0, 600.0]);
+        let bytes = hazard_world(
+            &solids,
+            &[(gas, 20.0), (none, 0.0)],
+            &[[0.0, 53.0, 0.0], [400.0, 53.0, 0.0]],
+        );
+        let (w, spawns) = walk_world(&bytes);
+        assert_eq!(w.hazards.len(), 1, "the harmless volume is left out");
+        assert_eq!(w.hazards[0].damage_per_s, 20.0);
+        assert_eq!(w.hazards[0].kind, "poison");
+        assert!(w.kills.is_empty());
+        assert_eq!(w.hazard_at(V3::new(400.0, 53.0, 0.0)), Some(0));
+        assert_eq!(w.hazard_at(V3::new(0.0, 53.0, 0.0)), None);
+        let (nodes, moves, an) = reach(&w, &spawns[..1], ROOM, 48.0);
+        let inside: Vec<usize> = (0..nodes.len())
+            .filter(|&i| nodes.list[i].hazard.is_some())
+            .collect();
+        assert!(!inside.is_empty());
+        for &i in &inside {
+            assert!(nodes.pos(i).x > 200.0, "{:?}", nodes.pos(i));
+            // not deadly: a player walks in and out again
+            assert_eq!(an.class[i], Class::Main);
+            assert!(nodes.list[i].kill.is_none());
+        }
+        assert!(moves.deadly.is_empty());
+        let entries = hazard_entries(&w, &nodes, &moves, &an.class);
+        assert!(!entries.is_empty());
+        for m in &entries {
+            assert!(nodes.pos(m.from as usize).x < 200.0 && nodes.pos(m.to as usize).x > 200.0);
+        }
+        // only the column just west of the gas's edge walks in
+        assert!(entries.iter().all(|m| nodes.pos(m.from as usize).x > 100.0));
+    }
+
+    /// With `CA_ROM` (the user's client folder): the river of the snow cabins world is a hurting hazard volume, and
+    /// the reach from the world's own spawns counts its floors and the moves into it apart from the kill volumes.
+    /// Without it the test passes without checking. Every number comes from the world file at run time.
+    #[test]
+    fn rom_the_cabin_worlds_river_gas_is_found_by_the_reach() {
+        let Some(rom) = std::env::var_os("CA_ROM") else {
+            return;
+        };
+        let vfs = dc_rez::RezVfs::new(std::path::Path::new(&rom));
+        let mut read = dc_world::compose::rom_reader(&vfs);
+        let Ok(data) = read(r"WORLDS\CABINFEVER.DAT") else {
+            return;
+        };
+        let world =
+            dc_world::World::parse_with(&data, dc_world::ParseOptions { render: false }).unwrap();
+        let w = WalkWorld::of(&world, true);
+        assert!(!w.hazards.is_empty(), "the river's gas is a hurting hazard");
+        for h in &w.hazards {
+            eprintln!(
+                "hazard {} damage {}/s {} box {:?} .. {:?}",
+                h.volume.name, h.damage_per_s, h.kind, h.volume.lo, h.volume.hi
+            );
+        }
+        // the reach over every hazard's box, the main component by the world's own spawns
+        let mut area = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for h in &w.hazards {
+            area = [
+                area[0].min(h.volume.lo.x),
+                area[1].min(h.volume.lo.z),
+                area[2].max(h.volume.hi.x),
+                area[3].max(h.volume.hi.z),
+            ];
+        }
+        let sp = spawns(&world);
+        let nodes = find_nodes(&w, Grid::new(area, 64.0).unwrap(), threads()).unwrap();
+        let moves = find_moves(&w, &nodes, threads());
+        let seeds: Vec<u32> = sp
+            .iter()
+            .filter_map(|s| node_of_point(&w, &nodes, s.pos))
+            .collect();
+        assert!(!seeds.is_empty(), "the spawns stand on nodes");
+        let an = analyse(&nodes, &moves, &|c, s| pick_most(&seeds, c, s));
+        let mut main_in = vec![0usize; w.hazards.len()];
+        for i in 0..nodes.len() {
+            if let (Some(h), Class::Main) = (nodes.list[i].hazard, an.class[i]) {
+                main_in[h as usize] += 1;
+            }
+        }
+        let entries = hazard_entries(&w, &nodes, &moves, &an.class);
+        for (h, n) in w.hazards.iter().zip(&main_in) {
+            eprintln!(
+                "{}: {} main nodes inside ({}/s)",
+                h.volume.name, n, h.damage_per_s
+            );
+        }
+        eprintln!(
+            "nodes {}, entries {}, spawns {}",
+            nodes.len(),
+            entries.len(),
+            seeds.len()
+        );
+        // the gas in the river bed hurts slowly and floors of the main area stand in it; the gas round the play
+        // area hurts fast, and the main area walks into it too (nothing walls it off: it is the world's boundary)
+        let (slow, fast): (Vec<_>, Vec<_>) = w
+            .hazards
+            .iter()
+            .zip(&main_in)
+            .partition(|(h, _)| h.damage_per_s < 50.0);
+        assert!(slow.iter().any(|(_, &n)| n > 0), "the river's gas is found");
+        assert!(
+            fast.iter().any(|(_, &n)| n > 0),
+            "the boundary gas is found"
+        );
+        assert!(w.hazards.iter().all(|h| h.kind == "poison"));
+        assert!(!entries.is_empty());
     }
 
     fn walk_world(bytes: &[u8]) -> (WalkWorld, Vec<Spawn>) {

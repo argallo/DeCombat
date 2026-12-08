@@ -2865,6 +2865,9 @@ impl App {
                 std::mem::take(&mut p.events),
             );
         }
+        if crate::steps::active() {
+            crate::steps::set_own_position(Some(live.player.state.pos.to_array()));
+        }
         self.input.frame(&mut live.view);
         live.laps.lap(PS::Input);
         for c in self.source.poll_corrections() {
@@ -2921,7 +2924,9 @@ impl App {
             let local_ms = live.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
             let t = live.started.elapsed().as_secs_f32();
             let board =
-                live.board_held || self.opts.board_at.is_some_and(|(a, b)| (a..b).contains(&t));
+                live.board_held
+                    || self.opts.board_at.is_some_and(|(a, b)| (a..b).contains(&t))
+                    || crate::steps::board_held();
             h.update(
                 &fs,
                 local_ms,
@@ -3094,6 +3099,8 @@ impl App {
                     jumped: moves.iter().any(|m| m.notice_codes().any(|c| c == 1)),
                     speed: st.vel.len(),
                     life_state: fs.life_state,
+                    figure: live.player.own_figure(),
+                    infected: live.player.loadout.body_override.is_some(),
                 }),
                 world: Some(&live.world),
             });

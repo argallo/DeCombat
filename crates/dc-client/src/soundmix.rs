@@ -200,8 +200,8 @@ impl SoundGroup {
             | Trigger::JumpStep
             | Trigger::JumpSound => SoundGroup::OwnSteps,
             Trigger::Footstep { .. } => SoundGroup::OthersSteps,
-            Trigger::OwnKill | Trigger::Callout { .. } => SoundGroup::Voices,
-            Trigger::Breath => SoundGroup::Breath,
+            Trigger::OwnKill | Trigger::InfectVoice | Trigger::Callout { .. } => SoundGroup::Voices,
+            Trigger::Breath | Trigger::IdleVoice => SoundGroup::Breath,
             Trigger::LoadSound { .. } | Trigger::TrackedSound { .. } | Trigger::OneShot => {
                 SoundGroup::World
             }

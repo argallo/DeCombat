@@ -339,12 +339,12 @@ def main():
         print(f"{before - len(rails)} rails outside every region or in excluded boxes left out")
     json.dump(rails, open(rails_store, "w"), indent=0)
     json.dump(drops, open(drops_store, "w"), indent=0)
-    src = open(gen_path).read()
+    src, newline = P.read_gen(gen_path)
     src = re.sub(r"-- RAILS BEGIN\n.*?\n-- RAILS END", "-- RAILS BEGIN\n" + P.rails_table(rails) + "\n-- RAILS END",
                  src, count=1, flags=re.S)
     src = re.sub(r"-- DROPS BEGIN\n.*?\n-- DROPS END", "-- DROPS BEGIN\n" + P.drops_table(drops) + "\n-- DROPS END",
                  src, count=1, flags=re.S)
-    open(gen_path, "w").write(src)
+    P.write_gen(gen_path, src, newline)
     print(f"trap entries {traps}, kill-volume moves {kills}; rails +{added_rails} (cheeks {added_cheeks}; {len(rails)} in all), "
           f"spawns left out +{added_drops} ({sum(len(v) for v in drops.values())} in all)")
 

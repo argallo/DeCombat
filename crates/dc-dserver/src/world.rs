@@ -70,6 +70,9 @@ pub struct WorldInfo {
     /// The geometry a reported shot is traced against (slice 4): the level model, which the client always has.
     /// `None` when the world has no level model.
     pub trace: Option<Arc<CollisionWorld>>,
+    /// The plain world models with their file flags: the co-op AI's sight and shots stop at the ones solid or
+    /// ray-hit (DSV-761).
+    pub sight_models: Arc<[SightModel]>,
     /// The surface id of each world polygon over every BSP model (V-SURF-1: the shot and blast surface byte;
     /// DSV-62, proposed). `None` when the world has no model.
     pub surfaces: Option<Arc<crate::surface::SurfaceProbe>>,
@@ -289,6 +292,147 @@ pub struct CoopWorld {
     pub music: Vec<MusicTrigger>,
     /// The named item spawn points (the places the GMS weapon rows name, DSV-583).
     pub item_points: Vec<ItemPoint>,
+    /// The AI volumes of the world: their names and boxes (the statements enable and disable them, DSV-682).
+    pub ai_volumes: Vec<AiVolumeBox>,
+    /// The models that close a way for the AI while they are shut (DSV-681).
+    pub gates: Vec<NavGate>,
+}
+
+/// An AI volume of a world: its name and its box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiVolumeBox {
+    pub name: Vec<u8>,
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+}
+
+/// What shuts a navigation gate (DSV-681).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateKind {
+    /// A rotating door that only messages turn: shut until it stands fully open.
+    Turn,
+    /// A sliding door that only messages move: shut until it stands fully open.
+    Slide,
+    /// A model a statement makes solid or not (`solid`, `remove`, `hidden`): shut while it is solid.
+    Model,
+}
+
+/// A model of the world that closes a way for the AI while it is shut: its name, kind, whether it is solid in the
+/// file, and its collision model (DSV-681).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavGate {
+    pub name: Vec<u8>,
+    pub kind: GateKind,
+    pub solid: bool,
+    pub model: Arc<dc_sim::CollModel>,
+}
+
+/// The class key of the light groups (a set of lights the statements switch on and off together).
+// OBSERVED: ROM CabinFever (the class of the objects its blackout statements switch, 2026-12-07; hash only)
+pub const CLASS_LIGHT_GROUP: PropHash = ([0x87, 0xb6, 0x81, 0xa4, 0x8d, 0xde, 0x3f, 0x52], 10);
+
+/// The class key of the AI volumes.
+// SPEC: FIRETEAM_2009.md §3.4 (class table: `da1d7de44f7660e9/8`, AI volume)
+pub const CLASS_AI_VOLUME: PropHash = ([0xda, 0x1d, 0x7d, 0xe4, 0x4f, 0x76, 0x60, 0xe9], 8);
+
+/// The AI volumes of a parsed world (named ones with a box).
+// DC-DEFAULT: DSV-682 (proposed)
+pub fn ai_volumes(w: &World<'_>) -> Vec<AiVolumeBox> {
+    w.objects
+        .iter()
+        .filter(|o| key_of(o.class_name) == CLASS_AI_VOLUME)
+        .filter_map(|o| {
+            let name = o.name()?.to_vec();
+            let pos = o.position()?;
+            let d = o
+                .vec3(PropKey::BoxExtent)
+                .filter(|d| d.iter().all(|c| c.is_finite()))?
+                .map(f32::abs);
+            Some(AiVolumeBox {
+                name,
+                lo: [0, 1, 2].map(|k| pos[k] - d[k]),
+                hi: [0, 1, 2].map(|k| pos[k] + d[k]),
+            })
+        })
+        .collect()
+}
+
+/// The navigation gates of a parsed world (DSV-681): the rotating and sliding doors that only messages move, and
+/// the named models (not breakable, not sky, not a door or switch) that a statement of the world makes solid or not
+/// (`solid`, `remove`, `hidden`), each with its collision model.
+// DC-DEFAULT: DSV-681 (proposed)
+pub fn nav_gates(w: &World<'_>, info: &WorldInfo) -> Vec<NavGate> {
+    use crate::doors::OpenBy;
+    let mut texts: Vec<&[u8]> = Vec::new();
+    texts.extend(info.scripts.startup.iter().map(Vec::as_slice));
+    texts.extend(info.scripts.controls.iter().map(|c| c.1.as_slice()));
+    texts.extend(
+        info.triggers
+            .iter()
+            .flat_map(|t| t.cmds.iter().map(Vec::as_slice)),
+    );
+    for c in &info.mission.counters {
+        texts.extend(c.events.iter().map(|e| e.1.as_slice()));
+        texts.extend(c.unset.iter().map(|e| e.1.as_slice()));
+    }
+    for t in &info.mission.timers {
+        texts.extend([t.in_time.as_slice(), t.over_time.as_slice()]);
+    }
+    for a in &info.mission.activates {
+        texts.extend([
+            a.work.as_slice(),
+            a.release.as_slice(),
+            a.activate.as_slice(),
+        ]);
+    }
+    texts.extend(info.coop.templates.iter().map(|t| t.death_cmd.as_slice()));
+    let door_cmds: Vec<&crate::doors::DoorCmds> = info
+        .doors
+        .iter()
+        .map(|d| &d.cmds)
+        .chain(info.turns.iter().map(|t| &t.cmds))
+        .collect();
+    for c in door_cmds {
+        texts.extend([
+            c.opening.as_slice(),
+            c.open.as_slice(),
+            c.closing.as_slice(),
+            c.closed.as_slice(),
+            c.locked.as_slice(),
+        ]);
+    }
+    let switched = crate::script::solid_targets(&texts);
+    let mut out: Vec<NavGate> = Vec::new();
+    let mut add = |name: &[u8], kind: GateKind, solid: bool| {
+        if name.is_empty() || out.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
+            return;
+        }
+        if let Some(m) = w.model_named(name) {
+            out.push(NavGate {
+                name: name.to_vec(),
+                kind,
+                solid,
+                model: Arc::new(dc_sim::from_world::coll_model(m)),
+            });
+        }
+    };
+    for t in &info.turns {
+        if t.kind == crate::doors::TurnKind::Door && t.open_by == OpenBy::Message {
+            add(&t.name, GateKind::Turn, true);
+        }
+    }
+    for d in &info.doors {
+        if d.open_by == OpenBy::Message {
+            add(&d.name, GateKind::Slide, true);
+        }
+    }
+    for b in &info.brushes {
+        let model = matches!(b.class, BrushClass::Plain | BrushClass::Other);
+        if model && switched.iter().any(|n| n.eq_ignore_ascii_case(&b.name)) {
+            add(&b.name, GateKind::Model, b.solid);
+        }
+    }
+    out
 }
 
 /// A caption trigger (a dialogue caption with picture and speaker) or a message trigger (a banner text) of a world.
@@ -490,6 +634,14 @@ pub fn mission_objects(w: &World<'_>) -> crate::script::MissionObjects {
     for o in &w.objects {
         let class = key_of(o.class_name);
         let name = o.name().map(<[u8]>::to_vec).unwrap_or_default();
+        // DC-DEFAULT: DSV-683 (proposed) the light groups the statements switch
+        if class == CLASS_LIGHT_GROUP {
+            m.lights.push(crate::script::LightGroupInfo {
+                name,
+                start_on: prop_bool(o, crate::doors::PROP_START_ON).unwrap_or(false),
+            });
+            continue;
+        }
         if class == CLASS_EVENT_COUNTER {
             m.counters.push(crate::script::CounterInfo {
                 name,
@@ -539,9 +691,18 @@ pub fn mission_objects(w: &World<'_>) -> crate::script::MissionObjects {
                 work: text(o, PROP_WORK_COMMAND),
                 release: text(o, PROP_RELEASE_COMMAND),
                 activate: text(o, PROP_ACTIVATE_COMMAND),
+                // DC-DEFAULT: DSV-740 (proposed) the box's game type and team words, as hashes
+                game_type: word_hash(o, PROP_GAME_TYPE),
+                team: word_hash(o, PROP_TEAM)
+                    .filter(|_| prop_bool(o, PROP_CHECK_TEAM).unwrap_or(false)),
             });
         }
     }
+    // DC-DEFAULT: DSV-740 (proposed) the sliding doors' move directions turned by the whole rotation
+    m.door_dirs = crate::doors::door_turned_dirs(w);
+    // DC-DEFAULT: DSV-743 (proposed) the doors' attached models and the breakables' death statements
+    m.door_attach = crate::doors::door_attachments(w);
+    m.break_cmds = crate::destructibles::death_statements(w);
     m
 }
 
@@ -552,6 +713,24 @@ pub fn mission_objects(w: &World<'_>) -> crate::script::MissionObjects {
 // SPEC: FMT_DAT85.md §6.1, §12 (properties by name, identified by hash); OBSERVED: property names of the ROM world
 // files (hashes only)
 pub type PropHash = ([u8; 8], usize);
+
+/// The hash of a text property's word (`None`: no such property or an empty one).
+fn word_hash(o: &dc_world::Object<'_>, k: PropHash) -> Option<PropHash> {
+    match prop(o, k)? {
+        dc_world::FieldValue::Text(t) if !t.is_empty() => Some((dc_world::hash16(t), t.len())),
+        _ => None,
+    }
+}
+
+/// The activation box's game type, team and team check (DSV-740).
+// OBSERVED: ROM world files' activation boxes (property names, hashes only)
+pub const PROP_GAME_TYPE: PropHash = ([229, 121, 47, 89, 83, 133, 41, 38], 8);
+pub const PROP_TEAM: PropHash = ([89, 133, 3, 159, 16, 109, 240, 84], 4);
+pub const PROP_CHECK_TEAM: PropHash = ([189, 211, 15, 116, 70, 157, 145, 138], 9);
+/// The words of the Quarantine game type and of the team its humans play on, as the activation boxes write them.
+// OBSERVED: the ROM Quarantine world's two door activation boxes (game type and team words, hashes only)
+pub const WORD_GAME_QUARANTINE: PropHash = ([242, 74, 29, 144, 79, 209, 180, 130], 10);
+pub const WORD_TEAM_HUMANS: PropHash = ([54, 120, 231, 190, 147, 0, 77, 73], 3);
 
 fn key_of(name: &[u8]) -> PropHash {
     (dc_world::hash16(name), name.len())
@@ -1088,6 +1267,47 @@ pub fn world_objects(w: &World<'_>) -> (Vec<ZoneInfo>, Vec<FlagInfo>, Vec<BrushI
     (zones, flags, brushes)
 }
 
+/// A plain world model of the file and the flags that make it stop a ray (DSV-761).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SightModel {
+    pub name: Vec<u8>,
+    pub model: dc_sim::CollModel,
+    pub visible: bool,
+    pub solid: bool,
+    pub rayhit: bool,
+}
+
+impl SightModel {
+    /// The 2009 engine's segment query tests an object whose flag word has the ray-hit (0x1000) or the solid
+    /// (0x2000) bit; a model made invisible has lost its ray-hit bit (DSV-562).
+    // DISASM: engine+0x40920 (`test ch, 0x30` on the object's flag word)
+    // DC-DEFAULT: DSV-761 (proposed)
+    pub fn blocks(visible: bool, solid: bool, rayhit: bool) -> bool {
+        solid || (rayhit && visible)
+    }
+}
+
+/// The plain world models of a world (`models[i]` built from `w.models[i]`), with the solid, ray-hit and visible
+/// properties of their objects as the file gives them.
+// SPEC: FMT_DAT85.md §6.4 (models linked to objects by name)
+// DC-DEFAULT: DSV-761 (proposed)
+fn sight_models_of(w: &World<'_>, models: &[dc_sim::CollModel]) -> Vec<SightModel> {
+    w.models
+        .iter()
+        .zip(models)
+        .filter_map(|(m, c)| {
+            let o = w.object_named(m.name)?;
+            (brush_class(o) == BrushClass::Plain).then(|| SightModel {
+                name: m.name.to_vec(),
+                model: c.clone(),
+                visible: named_bool(o, &names::PROP_VISIBLE).unwrap_or(true),
+                solid: named_bool(o, &names::PROP_SOLID).unwrap_or(true),
+                rayhit: named_bool(o, &names::PROP_RAYHIT).unwrap_or(true),
+            })
+        })
+        .collect()
+}
+
 /// The shot-trace world: the level model only (the model no object links to by name), no blocker polygons. The
 /// world's named models (doors, breakables, glass) exist on a client only once the server created their objects,
 /// and they may have moved or broken there, so a shot is not refused by them; the blocker polygons are player
@@ -1108,6 +1328,45 @@ pub fn trace_world(w: &World<'_>) -> Option<CollisionWorld> {
     Some(CollisionWorld::from_parts(models, &[]))
 }
 
+/// [`trace_world`] over the world's models already built (`models[i]` from `w.models[i]`): the level models are
+/// shared with `models`, not built again.
+fn trace_world_of(w: &World<'_>, models: &[dc_sim::CollModel]) -> Option<CollisionWorld> {
+    let level: Vec<dc_sim::CollModel> = w
+        .models
+        .iter()
+        .zip(models)
+        .filter(|(m, _)| w.object_named(m.name).is_none())
+        .map(|(_, c)| c.clone())
+        .collect();
+    if level.is_empty() {
+        return None;
+    }
+    Some(CollisionWorld::from_parts(level, &[]))
+}
+
+/// The shot-trace world and the surface probe of a world, every BSP model built once and shared by both (the
+/// level model, most of a world, was built twice before).
+fn trace_and_surfaces(
+    w: &World<'_>,
+) -> (
+    Option<CollisionWorld>,
+    Option<crate::surface::SurfaceProbe>,
+    Vec<SightModel>,
+) {
+    let models: Vec<dc_sim::CollModel> = w
+        .models
+        .iter()
+        .map(dc_sim::from_world::coll_model)
+        .collect();
+    let trace = trace_world_of(w, &models);
+    let sight = sight_models_of(w, &models);
+    (
+        trace,
+        crate::surface::SurfaceProbe::from_models(w, models),
+        sight,
+    )
+}
+
 impl WorldInfo {
     /// The world box centre (fallback spawn when the world has no player spawn point).
     pub fn centre(&self) -> [f32; 3] {
@@ -1122,6 +1381,19 @@ impl WorldInfo {
 /// Parses world bytes (render data skipped: the server never needs it).
 // SPEC: FMT_DAT85.md §12 (render data is client-only)
 pub fn world_from_bytes(data: &[u8], announce: &str, display: &str) -> Result<WorldInfo, String> {
+    let sha256 = dc_rez::dc_rom::sha256_hex(data);
+    world_from_bytes_as(data, data.len(), sha256, announce, display)
+}
+
+/// [`world_from_bytes`] for a world held without its render section: `size` is the whole file's length and
+/// `sha256` the digest that names the world ([`load_from_file_with_rom`]).
+fn world_from_bytes_as(
+    data: &[u8],
+    size: usize,
+    sha256: String,
+    announce: &str,
+    display: &str,
+) -> Result<WorldInfo, String> {
     let w = World::parse_with(data, ParseOptions { render: false })
         .map_err(|e| format!("world parse failed: {e}"))?;
     let spawns = w
@@ -1142,18 +1414,20 @@ pub fn world_from_bytes(data: &[u8], announce: &str, display: &str) -> Result<Wo
     let occluders = Some(crate::visibility::Occluders::from_world(&w, &brushes))
         .filter(|o| !o.is_empty())
         .map(Arc::new);
-    Ok(WorldInfo {
+    let (trace, surfaces, sight_models) = trace_and_surfaces(&w);
+    let mut info = WorldInfo {
         announce: announce.to_string(),
         display: display_token(display),
-        size: data.len().min(u32::MAX as usize) as u32,
+        size: size.min(u32::MAX as usize) as u32,
         extent_min: w.extent_min,
         extent_max: w.extent_max,
         spawns,
         objects: w.objects.len(),
-        sha256: dc_rez::dc_rom::sha256_hex(data),
-        trace: trace_world(&w).map(Arc::new),
+        sha256,
+        trace: trace.map(Arc::new),
+        sight_models: sight_models.into(),
         // DC-DEFAULT: DSV-62 (proposed)
-        surfaces: crate::surface::SurfaceProbe::from_world(&w).map(Arc::new),
+        surfaces: surfaces.map(Arc::new),
         zones,
         flags,
         brushes,
@@ -1218,7 +1492,11 @@ pub fn world_from_bytes(data: &[u8], announce: &str, display: &str) -> Result<Wo
             triggers: scripts_triggers,
             ..spy_objects(&w)
         },
-    })
+    };
+    // DC-DEFAULT: DSV-681 / DSV-682 (proposed) what closes a way for the AI
+    info.coop.ai_volumes = ai_volumes(&w);
+    info.coop.gates = nav_gates(&w, &info);
+    Ok(info)
 }
 
 fn display_token(s: &str) -> String {
@@ -1285,6 +1563,22 @@ pub fn load_from_rom(
     form: NameForm,
     announce_override: Option<&str>,
 ) -> Result<WorldInfo, String> {
+    let (listed, data) = world_bytes_from_rom(rom, arg)?;
+    let announce = match announce_override {
+        Some(a) => a.to_string(),
+        None => announce_name(&listed, arg, form),
+    };
+    let mut info = world_from_bytes(&data, &announce, arg)?;
+    // DC-DEFAULT: DSV-47 (proposed) the client names of the world variables from the user's own CShell.dll
+    crate::evars::resolve_names(&mut info.world_vars, rom);
+    // DC-DEFAULT: DSV-53 (proposed) the step-height variable's name from the user's own CShell.dll
+    info.client_vars = crate::clientvars::resolve(rom);
+    Ok(info)
+}
+
+/// The listed entry name and the decrypted bytes of a world of the user's world archive (read at run time; tests
+/// parse them with `dc_world` for what [`WorldInfo`] does not keep, such as each object's class).
+pub fn world_bytes_from_rom(rom: &Path, arg: &str) -> Result<(String, Vec<u8>), String> {
     let rez = rom.join("Game").join(WORLD_ARCHIVE);
     let arch = dc_rez::RezArchive::open(&rez).map_err(|e| format!("world archive: {e}"))?;
     let listed = find_entry(arch.entries(), arg)
@@ -1305,16 +1599,7 @@ pub fn load_from_rom(
         }
         dec
     };
-    let announce = match announce_override {
-        Some(a) => a.to_string(),
-        None => announce_name(&listed, arg, form),
-    };
-    let mut info = world_from_bytes(&data, &announce, arg)?;
-    // DC-DEFAULT: DSV-47 (proposed) the client names of the world variables from the user's own CShell.dll
-    crate::evars::resolve_names(&mut info.world_vars, rom);
-    // DC-DEFAULT: DSV-53 (proposed) the step-height variable's name from the user's own CShell.dll
-    info.client_vars = crate::clientvars::resolve(rom);
-    Ok(info)
+    Ok((listed, data))
 }
 
 /// Loads a world file from disk (tests, local experiments). `announce` is the client path to announce. No ROM: the
@@ -1334,16 +1619,23 @@ pub fn load_from_file_with_rom(
     rom: Option<&Path>,
 ) -> Result<WorldInfo, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // the digest names the file as given (a composed world's bytes are not all held, see below)
+    let sha256 = dc_rez::dc_rom::sha256_hex(&data);
     // a map built from pieces of the ROM's worlds is composed from this server's own ROM before anything reads it,
-    // the same step every client runs on the same bytes (MAP-116)
+    // the same step every client runs on the same bytes (MAP-116); the server never draws, so the composer leaves
+    // the render section out (the bytes before it are the client's, and `size` stays the whole file's length)
     // DC-DEFAULT: MAP-116
-    let data = dc_world::compose::compose_with_rom(data, rom.map(dc_rez::RezVfs::new).as_deref())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let world = dc_world::compose::compose_with_rom_options(
+        data,
+        rom.map(dc_rez::RezVfs::new).as_deref(),
+        dc_world::compose::ComposeOptions { render: false },
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     let display = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let mut info = world_from_bytes(&data, announce, &display)?;
+    let mut info = world_from_bytes_as(&world.bytes, world.full_len, sha256, announce, &display)?;
     if let Some(rom) = rom {
         crate::evars::resolve_names(&mut info.world_vars, rom);
         info.client_vars = crate::clientvars::resolve(rom);

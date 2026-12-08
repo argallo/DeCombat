@@ -2105,3 +2105,35 @@ fn rom_waverider_a_bot_walks_out_of_the_spawn_platforms_far_end() {
         assert!(walk.is_ok(), "to {to:?}: {walk:?}");
     }
 }
+
+/// BOT-225: on Cabin Fever (a camp ringed by a strip of 2-a-second gas and a ring of 200-a-second gas) a bot standing
+/// in any hazard volume that the grid reaches gets a leave goal outside every hazard volume, within the leave range.
+#[test]
+fn rom_cabinfever_the_leave_goal_lies_outside_every_gas_volume() {
+    let Some(r) = RomWorlds::from_env() else {
+        eprintln!("no CA_ROM: skipped");
+        return;
+    };
+    let room = room_world(&r, b"WORLDS/CABINFEVER.DAT");
+    assert!(!room.hazard.is_empty(), "Cabin Fever has gas");
+    let (nav, _) = room.grown();
+    let (mut inside, mut left) = (0, 0);
+    for (name, v) in &room.w.hazard_named {
+        let p = [
+            (v.lo.x + v.hi.x) * 0.5,
+            v.lo.y + BODY[1] + 1.0,
+            (v.lo.z + v.hi.z) * 0.5,
+        ];
+        if !nav.hurts(p) {
+            continue;
+        }
+        inside += 1;
+        if let Some(q) = nav.clear_node(p, 900.0, &[]) {
+            assert!(!nav.hurts(q), "{}: the leave goal {q:?} is in gas", String::from_utf8_lossy(name));
+            assert!((q[0] - p[0]).hypot(q[2] - p[2]) <= 900.0);
+            left += 1;
+        }
+    }
+    eprintln!("{inside} places in gas, {left} with a leave goal outside every volume");
+    assert!(inside > 0 && left > 0, "{inside} {left}");
+}

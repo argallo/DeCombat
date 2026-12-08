@@ -662,6 +662,7 @@ fn crossing_rotated_walls_answer_a_budget_diagnostic_not_a_hang() {
             brush: None,
             ground: false,
             rises: None,
+            light: None,
         })
         .collect();
     apply(&mut p, &mut h, &ops).unwrap_or_else(|d| panic!("{:?}", d.items));

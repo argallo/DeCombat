@@ -76,6 +76,10 @@ pub const EVENTS_KEEP: usize = 4096;
 /// BOT-148: a hunt / roam goal, where the bot walks instead (`None`: it stays), when that was worked out, and whether
 /// the bot got there.
 type SpreadAside = ([f32; 3], Option<[f32; 3]>, Millis, bool);
+
+/// BOT-248: a hit whose direction comes from within this of the settle's target counts as his, degrees (flat).
+// DC-DEFAULT: BOT-248 (proposed) 30 degrees
+pub const THREAT_HIT_DEG: f32 = 30.0;
 /// BOT-148: how long a goal moved aside stays moved while the goal stays put.
 pub const SPREAD_ASIDE_MS: u32 = 4000;
 /// BOT-148: a goal no team mate stood at is looked at again after this long.
@@ -92,6 +96,27 @@ pub const WALK_CHECK_MIN: f32 = 24.0;
 /// BOT-134: 0.8 s with every place along the way tested, `evade::PROBE_SECS`).
 // DC-DEFAULT: BOT-116 (proposed) 250 ms; BOT-134 (proposed) 0.8 s
 pub const EVADE_CHECK_MS: u32 = 250;
+/// BOT-217: the walk goals a cover run replaces (a hunt, a roam, an idle walk); every other goal is a duty (an
+/// objective, a mode's run, a hazard) and keeps the bot from cover.
+pub const COVER_REPLACES: [&str; 3] = ["hunt", "roam", "idle"];
+
+/// BOT-205: a fight on the spot is one in which the bot fired no longer ago than this, ms.
+// DC-DEFAULT: BOT-205 (proposed) 3000 ms
+pub const FIGHT_SHOT_MS: u32 = 3000;
+
+/// BOT-205: whether this tick starts the body-progress watch (BOT-134) again where the bot stands: a human-style bot
+/// that stands to fight a target in sight (`engaged`: nothing steers its walk, BOT-92's evasive moves) and fired at
+/// it within [`FIGHT_SHOT_MS`] (`since_shot`: ms since its last shot) is not stuck. Before, and with the classic
+/// style still, a fight on the spot between two ticks of a far goal (the hunt goal back for a tick while the target
+/// was out of sight) counted as a body that made no way: the watchdog tripped on bots firing from where they stood,
+/// and the trip's kick gave up the links of the node under them. A target that is only seen (far enemies passing in
+/// and out of sight, no shot) does not restart the watch: in a headless 4v4 a bot at a ledge it could not cross saw
+/// 36 such sightings in 55 s, fired at none, and its watchdog never tripped for 90 s.
+// DC-DEFAULT: BOT-205 (proposed) with `--style human`
+fn fight_restarts_watch(style: crate::style::Style, engaged: bool, since_shot: Option<u32>) -> bool {
+    style.human() && engaged && since_shot.is_some_and(|d| d <= FIGHT_SHOT_MS)
+}
+
 /// BOT-134: the body-progress watchdog: a living bot whose walk goal lies more than `WATCH_FAR` units away (flat) and
 /// whose body stayed within `WATCH_MOVE` units (flat; in height too on a ladder) for `WATCH_MS`, whatever steers it
 /// (its way, the greedy way-finder, a ladder), jumps (when the jump is safe) and plans again; a second trip at the
@@ -209,6 +234,20 @@ fn roam_pick(
     }
 }
 
+/// BOT-241: the human style's roam goal among the map's spawn places `spawns` from `pos` (`x`: the pick): one of the
+/// farther half of those at least [`ROAM_MIN`] away (flat); none when there is none.
+// DC-DEFAULT: BOT-241 (proposed)
+pub fn roam_spawn(spawns: &[[f32; 3]], pos: [f32; 3], x: u64) -> Option<[f32; 3]> {
+    let flat = |a: [f32; 3]| (a[0] - pos[0]).hypot(a[2] - pos[2]);
+    let mut far: Vec<[f32; 3]> = spawns.iter().copied().filter(|s| flat(*s) >= ROAM_MIN).collect();
+    if far.is_empty() {
+        return None;
+    }
+    far.sort_by(|a, b| flat(*b).total_cmp(&flat(*a)));
+    let half = far.len().div_ceil(2);
+    Some(far[(x % half as u64) as usize])
+}
+
 /// BOT-189: the landing of a walk (`run`: its places) that leads off an edge more than the grid's walk off below
 /// `from_y` (`evade::deep_landing`) when it is a dead end on the grid `nav` (`NavGrid::dead_end`, within [`LOST_MIN`]):
 /// the greedy way-finder takes no such heading and the walk guard holds such a walk. Two Towers (`out_boteval`
@@ -267,6 +306,44 @@ pub const EVADE_PROBE_SECS: f32 = crate::evade::PROBE_SECS;
 /// teleport): its way starts afresh.
 // DC-DEFAULT: BOT-121 (proposed) 256 units
 pub const NAV_TELEPORT: f32 = 256.0;
+
+/// BOT-223: the grid starts again for the world's changes once none came for this long (a server sends a world's
+/// objects in batches: on a composed community map of several hundred MB, 35 of them in the first seconds, and the
+/// grid started again on each)...
+// DC-DEFAULT: BOT-223 (proposed)
+pub const GRID_QUIET_MS: u32 = 1_000;
+/// ...or this long after the first of them while they keep coming.
+// DC-DEFAULT: BOT-223 (proposed)
+pub const GRID_WAIT_MAX_MS: u32 = 8_000;
+
+/// BOT-225: a leave goal the bot is still hurt this long after it was picked is given up for the next nearest.
+// DC-DEFAULT: BOT-225 (proposed)
+pub const HAZARD_GIVE_UP_MS: u32 = 3_000;
+/// BOT-225: a hazard hit this recent counts as the bot still hurt (the server's gas hits come every 500 ms).
+// DC-DEFAULT: BOT-225 (proposed)
+pub const HAZARD_HURT_RECENT_MS: u32 = 1_000;
+/// BOT-225: a goal inside a hurting volume moves to the nearest clear node within this flat distance of it.
+// DC-DEFAULT: BOT-225 (proposed)
+pub const HAZARD_GOAL_RANGE: f32 = 600.0;
+
+/// BOT-225: the goal kinds that move out of a hurting volume (the bot's own walks; an objective, a flag, a bomb or
+/// a scripted timeline goal stays where it is).
+pub fn avoids_hazard(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hunt" | "roam" | "idle" | "cover" | "space" | "lost" | "search" | "chase" | "far" | "farthest"
+    )
+}
+
+/// BOT-225: whether a leave goal picked at `picked` is given up at `now` (the bot still `hurt`).
+pub fn leave_given_up(picked: Millis, now: Millis, hurt: bool) -> bool {
+    hurt && since(now, picked) >= HAZARD_GIVE_UP_MS
+}
+
+/// BOT-223: whether world changes first seen at `first` and last at `last` have settled at `now`.
+pub fn grid_settled(first: Millis, last: Millis, now: Millis) -> bool {
+    since(now, last) >= GRID_QUIET_MS || since(now, first) >= GRID_WAIT_MAX_MS
+}
 /// BOT-121: at the end of a way short of its goal (or on an island of the grid) the greedy way-finder walks from that
 /// place for this long (BOT-113's edge walk), and a plan that leads back within `NAV_END_NEAR` of the place is not
 /// taken meanwhile.
@@ -346,6 +423,8 @@ pub struct GameConfig {
     pub respawn_after_ms: Option<u32>,
     /// Shooter mode (`None` = hold fire: the bot never fires).
     pub shooter: Option<ShooterConfig>,
+    /// BOT-203: the play style (`--style <classic|human>`); classic is the bot as it was before the switch.
+    pub style: crate::style::Style,
     /// Leave the game server after the result screen message 0x3f, as the 2009 client does.
     pub leave_after_result: bool,
     /// The mode class of the room's mode row (the 2009 client derives it from the room mode; `GS_GAME_ENDPOINT`
@@ -412,6 +491,7 @@ impl GameConfig {
             idle_exit_ms: lifecycle::DEFAULT_IDLE_EXIT_MS,
             respawn_after_ms: None,
             shooter: None,
+            style: crate::style::Style::default(),
             leave_after_result: true,
             mode_class_hint: None,
             roster_query: false,
@@ -531,7 +611,7 @@ pub enum GameEvent {
 // DC-DEFAULT: BOT-95 (proposed, playtest report "no flag sounds, no visual when you grab the flag") the mode shells
 // were parsed by the HUD (hud::msgs::read_shell) but never handed over, so no notice, sound or counter followed them
 // SPEC: GAME_MESSAGES_2009_S2C.md Â§2.1, Â§2.4 (0x68), Â§3.2 (0x6c), Â§3.3, Â§3.5, Â§4.2 (0xd9), Â§8.3, 0x77 row, 0xda row
-pub const RAW_SHELL_EVENTS: [u8; 30] = [
+pub const RAW_SHELL_EVENTS: [u8; 31] = [
     0x3f,
     0x45,
     0x46,
@@ -566,6 +646,8 @@ pub const RAW_SHELL_EVENTS: [u8; 30] = [
     // DC-DEFAULT: CLI-1956 (proposed) the kill cards' offer and the victim's card reach the client (without it the
     // kill zoom never starts, as the pings' offer never arrived before CLI-1952)
     dc_wire::killcard::SHELL_ID,
+    // DC-DEFAULT: DSV-742 (proposed) the world's light groups reach the client's render scene
+    dc_wire::lightgroups::SHELL_ID,
 ];
 
 /// Client states (UDP_SESSION_2009_A.md §8.1 names).
@@ -736,10 +818,28 @@ pub struct BotSession {
     pub hunter: Hunter,
     /// BOT-92: the evasive movement while engaging.
     pub evader: crate::evade::Evader,
+    /// BOT-210..214: the fight movement of the human style (BOT-203), and BOT-212's cover side: when it was last
+    /// probed and the side whose step hides the bot from its target.
+    pub fight_mover: crate::fightmove::Mover,
+    fight_cover: (Millis, Option<i8>),
+    /// BOT-215..218: the cover run of the human style, the hits it has not answered yet, whether the last tick's
+    /// reload was seen, its rolls so far.
+    pub cover: crate::takecover::Cover,
+    cover_hits: crate::fightmove::HitAnswer,
+    cover_reload: bool,
+    cover_rolls: u64,
     /// BOT-93: the navigation grid of the loaded world; BOT-121: the way the bot follows on it (the co-op AI's
     /// follower), when its last navigation step began, where the bot stood at its last call, the time spent.
     pub nav: Option<crate::nav::NavGrid>,
     pub follow: crate::nav::follow::Follower,
+    /// BOT-229 (human style): the eye for bends of the way.
+    corner_eye: Option<crate::corners::CornerEye>,
+    /// BOT-230 (human style): the glances into side openings of the way.
+    side_eye: Option<crate::corners::SideEye>,
+    /// BOT-236 / BOT-238: the human style's running jumps, resting view and stand steps (made at first use).
+    hops: Option<crate::gait::Hops>,
+    view_rest: Option<crate::gait::ViewRest>,
+    fidget: Option<crate::gait::Fidget>,
     nav_step: Millis,
     nav_last_pos: Option<[f32; 3]>,
     pub nav_cost: NavCost,
@@ -792,6 +892,10 @@ pub struct BotSession {
     /// BOT-111: the kill volumes the server created (the grid keeps its nodes out of them, the greedy way-finder
     /// turns away from them).
     kill_now: Vec<dc_sim::ConvexVolume>,
+    /// BOT-223: a change of the grid's world waiting to settle: (first change, last change).
+    grid_due: Option<(Millis, Millis)>,
+    /// BOT-223: the grids built for the world's changes (the `world_set` events).
+    grid_builds: u32,
     /// BOT-155: the kill volumes without the hazard volumes, and whether the body stands in danger only by a
     /// hazard volume (then its moves are judged by the kill volumes alone, so it can walk and jump out).
     kill_only: Vec<dc_sim::ConvexVolume>,
@@ -897,6 +1001,9 @@ pub struct BotSession {
     /// BOT-143: when the bot last took hazard damage (the server's poison type), and the safe place it walks to.
     hazard_hit: Option<Millis>,
     hazard_leave: Option<[f32; 3]>,
+    /// BOT-225: when the leave goal was picked, and the leave goals given up since the bot was last clear.
+    hazard_leave_at: Option<Millis>,
+    hazard_tried: Vec<[f32; 3]>,
     /// BOT-177: the mode class the world's hazard volumes were last judged for (the room's start scripts), and
     /// whether poison damage inside a volume judged off made the bot take every one as acting for this world.
     hazard_rule_for: Option<u8>,
@@ -958,6 +1065,11 @@ impl BotSession {
             hunter: Hunter::default(),
             nav: None,
             follow: crate::nav::follow::Follower::default(),
+            corner_eye: None,
+            side_eye: None,
+            hops: None,
+            view_rest: None,
+            fidget: None,
             nav_step: 0,
             nav_last_pos: None,
             nav_cost: NavCost::default(),
@@ -993,6 +1105,8 @@ impl BotSession {
             branch: "stand",
             was_jumping: false,
             kill_now: Vec::new(),
+            grid_due: None,
+            grid_builds: 0,
             kill_only: Vec::new(),
             in_hazard: false,
             doors: crate::doors::DoorMind::default(),
@@ -1007,6 +1121,19 @@ impl BotSession {
                         .bytes()
                         .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)),
             ),
+            fight_mover: crate::fightmove::Mover::new(
+                cfg.shooter.as_ref().map_or(0x5eed, |s| s.seed)
+                    ^ 0xf167_0000
+                    ^ cfg
+                        .nick
+                        .bytes()
+                        .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)),
+            ),
+            fight_cover: (0, None),
+            cover: Default::default(),
+            cover_hits: Default::default(),
+            cover_reload: false,
+            cover_rolls: 0,
             hunt_goal_last: None,
             blast_wait: false,
             spread_step: Default::default(),
@@ -1060,6 +1187,8 @@ impl BotSession {
             sprint_rest: false,
             hazard_hit: None,
             hazard_leave: None,
+            hazard_leave_at: None,
+            hazard_tried: Vec::new(),
             hazard_rule_for: None,
             hazards_restored: false,
             walk_guard: (0, false),
@@ -1524,6 +1653,7 @@ impl BotSession {
             }
         }
         self.check_idle(now);
+        self.grid_settle(now);
         self.game_tick(now);
         if let Some(q) = self.quit_at {
             if let Some(l) = self.link.as_mut() {
@@ -1859,6 +1989,24 @@ impl BotSession {
             s2c::SHELL_OBJ_MSG => {
                 let rest = r.read_bit_string(r.remaining_bits());
                 if let Some(e) = crate::fx::read_effect(&rest) {
+                    // BOT-222: a human-style bot hears a foe's shot (the shooter by his character object, else the
+                    // record's client id)
+                    if let (crate::fx::Effect::Shot(s), true) = (&e, self.cfg.style.human()) {
+                        let pid = self
+                            .obs
+                            .roster
+                            .values()
+                            .find(|r| r.character == s.shooter)
+                            .map_or(s.client, |r| r.pid);
+                        let ear = self
+                            .body
+                            .as_ref()
+                            .map(|b| b.pos())
+                            .map(|p| [p[0], p[1] + 0.5 * BOT_STAND_DIMS[1], p[2]]);
+                        if let (Some(ear), Some(sh)) = (ear, self.shooter.as_mut()) {
+                            sh.on_heard_shot(now, pid, s.from, ear);
+                        }
+                    }
                     if !matches!(e, crate::fx::Effect::Other(_)) {
                         self.event(GameEvent::Effect(e));
                     }
@@ -2010,6 +2158,34 @@ impl BotSession {
             return;
         }
         let coll = w.collision.clone();
+        let gone = changed.map(|c| c.1).unwrap_or_default();
+        if let Some(b) = self.body.as_mut() {
+            b.set_world(coll, &gone);
+        }
+        if !grid_changed {
+            return;
+        }
+        // BOT-223: the grid starts again once the world's changes have settled, not on each batch of objects
+        let first = self.grid_due.map_or(now, |d| d.0);
+        self.grid_due = Some((first, now));
+    }
+
+    /// BOT-223: the grid starts again for the world's changes once none came for [`GRID_QUIET_MS`], or
+    /// [`GRID_WAIT_MAX_MS`] after the first of them while they keep coming (a stream of object batches). Called every
+    /// poll; until then the bot keeps the grid it has.
+    // DC-DEFAULT: BOT-223 (proposed)
+    fn grid_settle(&mut self, now: Millis) {
+        let Some((first, last)) = self.grid_due else {
+            return;
+        };
+        if !grid_settled(first, last, now) {
+            return;
+        }
+        self.grid_due = None;
+        let Some(w) = self.world.as_ref() else {
+            return;
+        };
+        let kill = w.active_kill_volumes(&self.table);
         let solid = w
             .solid
             .as_ref()
@@ -2024,13 +2200,7 @@ impl BotSession {
                 .map(|(l, _)| String::from_utf8_lossy(&l.name).into_owned())
                 .collect()
         });
-        let gone = changed.map(|c| c.1).unwrap_or_default();
-        if let Some(b) = self.body.as_mut() {
-            b.set_world(coll, &gone);
-        }
-        if !grid_changed {
-            return;
-        }
+        self.grid_builds += 1;
         self.kill_now = kill.clone();
         let hazard = &w.hazard_volumes;
         self.kill_only = kill
@@ -2052,8 +2222,9 @@ impl BotSession {
         self.follow.forget_refused();
         self.rec.event(
             "world_set",
-            json!({"ms": self.ms(now), "linked": linked, "solid": solid, "gone": gone.len(),
-                   "kill_volumes": self.kill_now.len(), "off": off}),
+            json!({"ms": self.ms(now), "linked": linked, "solid": solid,
+                   "kill_volumes": self.kill_now.len(), "off": off,
+                   "waited_ms": since(now, first), "builds": self.grid_builds}),
         );
     }
 
@@ -2239,6 +2410,22 @@ impl BotSession {
         x ^= x >> 7;
         x ^= x << 17;
         self.roam_seed = x;
+        // BOT-241: a human-style bot roams to the map's spawn places (a player knows the map and where the other
+        // side starts), one of the farther half of those at least ROAM_MIN away
+        let spawns = self
+            .world
+            .as_ref()
+            .filter(|_| self.cfg.style.human())
+            .map(|w| w.spawn_points.clone())
+            .unwrap_or_default();
+        if let Some(g) = roam_spawn(&spawns, pos, x) {
+            self.roam = Some((g, now));
+            self.rec.event(
+                "roam",
+                json!({"ms": self.ms(now), "pos": pos, "goal": g, "pick": "spawn"}),
+            );
+            return Some(g);
+        }
         let nav = self.nav.as_mut()?;
         let (g, why) = roam_pick(nav, pos, x)?;
         self.roam = Some((g, now));
@@ -2952,8 +3139,30 @@ impl BotSession {
                            "mode": d.mode, "ammo_kind": d.ammo_kind, "part": d.part, "from_dir": d.from_dir}),
                 );
                 self.evader.on_damage(now);
+                // BOT-211: the human style answers the hit after its reaction delay
+                if self.cfg.style.human() {
+                    let level = self
+                        .shooter
+                        .as_ref()
+                        .and_then(|s| s.config().skill.map(|k| k.level))
+                        .unwrap_or(crate::skill::STANDARD_LEVEL);
+                    self.fight_mover.on_damage(now, level);
+                    // BOT-220: a hit taken is no quiet moment for a reload
+                    if let Some(s) = self.shooter.as_mut() {
+                        s.on_hurt(now);
+                    }
+                    // BOT-248: a hit from the target it waits on (the hit's direction, the client's damage indicator)
+                    // ends the settle of its first shot
+                    if d.damage > 0 && self.hit_from_settle_target(d.from_dir) {
+                        self.threat_cut(now, true);
+                    }
+                }
                 if d.damage > 0 {
                     self.last_hurt = Some(now);
+                    // BOT-217: one more hit for the cover run to answer
+                    if self.cfg.style.human() {
+                        self.cover_hits.on_hit(now);
+                    }
                 }
                 // BOT-143: a hit slows an infected body for a moment as the client's does (CLI-1760); the server's
                 // poison type is a hazard volume: the bot leaves it
@@ -3072,7 +3281,7 @@ impl BotSession {
                 });
             }
             shell_id::GS_PLAYER_SUMMARY => {
-                let row = shell::read_player_summary(&mut r);
+                let row = shell::read_player_summary_in(&mut r, self.obs.mode_class);
                 self.event(GameEvent::Summary(row));
             }
             shell_id::GS_MATCH_RESULT_SCREEN => {
@@ -3261,6 +3470,8 @@ impl BotSession {
                 self.sprint_rest = false;
                 self.hazard_hit = None;
                 self.hazard_leave = None;
+                self.hazard_leave_at = None;
+                self.hazard_tried.clear();
                 let pos = self.body.as_ref().map(|b| b.pos());
                 self.rec.event(
                     "respawned",
@@ -3336,6 +3547,8 @@ impl BotSession {
         let yaw = self.pending_angles.map_or(0.0, |a| a[1]);
         let coll = self.world.as_ref().map(|w| w.collision.clone());
         let mut b = Body::new(pos, dims, yaw, self.cfg.motion, self.cfg.sim_hz, coll);
+        // BOT-204: a human-style bot's jump is kept until its mover steps
+        b.keep_jump = self.cfg.style.human();
         if b.rom_world {
             b.ladders = self.world.as_ref().map(|w| w.ladders.clone());
         }
@@ -3490,6 +3703,271 @@ impl BotSession {
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// BOT-210..214: the move of this tick while engaging, by the style (BOT-203): classic, BOT-92's evader, as before;
+    /// human, the fight movement with intent, fed what the bot senses: its health, its reload and burst, the target's
+    /// streamed body yaw against the line to the bot, the body's speed, the side the danger gate refused at its last
+    /// probe, the team mates beside it and (BOT-212) the cover side, probed every
+    /// [`crate::fightmove::COVER_PROBE_MS`] with two sight lines from the target's eye.
+    fn fight_move(&mut self, now: Millis, yaw: f32, dist: f32, level: u8) -> crate::evade::Move {
+        use crate::fightmove::{self, Sense};
+        if !self.cfg.style.human() {
+            return self.evader.tick(now, yaw, dist, level);
+        }
+        let sh = self.shooter.as_ref();
+        let target = sh.and_then(Shooter::target);
+        let enemy = target
+            .and_then(|pid| self.obs.roster.get(&pid))
+            .and_then(|p| self.table.objects.get(&p.character))
+            .and_then(|o| {
+                let yaw = o
+                    .yaw8
+                    .map(dc_wire::udp::yaw8_to_radians)
+                    .or(o.rot.map(dc_wire::udp::quat_yaw))?;
+                Some((o.pos?, yaw))
+            });
+        let me = self.body.as_ref().map(|b| b.pos());
+        let aim_off = enemy
+            .zip(me)
+            .map(|((p, y), m)| fightmove::aim_off(p, y, m));
+        // BOT-248: the target's aim on the bot during the settle of its first shot may end the settle
+        if aim_off.is_some_and(|a| a <= fightmove::AIM_ON_DEG.to_radians())
+            && target.is_some_and(|t| sh.and_then(Shooter::settling_on) == Some(t))
+        {
+            self.threat_cut(now, false);
+        }
+        let sh = self.shooter.as_ref();
+        // BOT-212: the cover side, on its timer (never per tick)
+        if since(now, self.fight_cover.0) >= fightmove::COVER_PROBE_MS || self.fight_cover.0 == 0 {
+            let side = match (enemy, me, self.world.as_ref()) {
+                (Some((p, _)), Some(m), Some(w)) => {
+                    let eye = 0.5 * BOT_STAND_DIMS[1];
+                    let up = |q: [f32; 3]| [q[0], q[1] + eye, q[2]];
+                    let hidden = |side: i8| {
+                        !crate::hunt::line_clear(&*w.collision, up(p), up(fightmove::side_place(m, yaw, side)))
+                    };
+                    fightmove::cover_side(hidden(-1), hidden(1))
+                }
+                _ => None,
+            };
+            self.fight_cover = (now.max(1), side);
+        }
+        let s = self.evade_safe.1;
+        let refused = match (s.left, s.right) {
+            (false, true) => Some(-1),
+            (true, false) => Some(1),
+            _ => None,
+        };
+        let sense = Sense {
+            yaw,
+            dist,
+            level,
+            health: self.health,
+            reloading: sh.is_some_and(|s| s.reloading(now)),
+            firing: sh.is_some_and(Shooter::in_burst),
+            aim_off,
+            speed: self.body.as_ref().map_or(0.0, |b| {
+                let v = b.vel();
+                v[0].hypot(v[2])
+            }),
+            refused,
+            cover_side: self.fight_cover.1,
+            // BOT-214: the team mates' streamed places (no ray, no grid query)
+            mate_side: me.and_then(|m| {
+                let mates: Vec<[f32; 3]> = self.spread_mates(now).into_iter().map(|x| x.1).collect();
+                fightmove::mate_side(m, yaw, &mates)
+            }),
+        };
+        self.fight_mover.tick(now, &sense)
+    }
+
+    /// BOT-215..218: the cover run of this tick (`--style human`): `goal` is the walk goal the tick chose, `duty`
+    /// whether something holds the bot (a plant, a stand, a squad wait, a melee weapon). A hit (answered its reaction
+    /// delay after itself, BOT-211) or a reload begun starts a search when the level's chance says so, the bot has a
+    /// threat (the enemy it fights, where it saw him last) and, for a reload, that threat sees it; a cover under way
+    /// gives its own goal (the cover, the peek place) until it ends.
+    fn cover_goal(
+        &mut self,
+        now: Millis,
+        goal: Option<([f32; 3], &'static str)>,
+        duty: bool,
+    ) -> Option<([f32; 3], &'static str)> {
+        // BOT-217: each hit is answered its reaction delay after itself, one try per hit
+        let react = crate::fightmove::Mover::hit_react_ms(
+            self.shooter
+                .as_ref()
+                .and_then(|s| s.config().skill.map(|k| k.level))
+                .unwrap_or(crate::skill::STANDARD_LEVEL),
+        );
+        let hurt_new = self.cover_hits.take(now, react);
+        let reloading = self.shooter.as_ref().is_some_and(|s| s.reloading(now));
+        let reload_new = reloading && !self.cover_reload;
+        self.cover_reload = reloading;
+        // BOT-221: a magazine run dry in a fight asks for a cover within a short run before the reload
+        let ask = self.shooter.as_ref().is_some_and(Shooter::wants_cover_reload);
+        let free = !duty && goal.is_none_or(|(_, k)| COVER_REPLACES.contains(&k));
+        let skill = self.shooter.as_ref().and_then(|s| s.config().skill);
+        let (Some(sk), Some(pos), true) = (skill, self.body.as_ref().map(|b| b.pos()), free) else {
+            self.cover_stop(now, "duty");
+            if let Some(s) = self.shooter.as_mut() {
+                s.answer_cover_reload(now, false);
+            }
+            return goal;
+        };
+        if self.cover.ep.is_some() {
+            let sh = self.shooter.as_ref();
+            let t = crate::takecover::Tick {
+                pos,
+                hurt: hurt_new,
+                reloading,
+                seen_at: sh.and_then(Shooter::engaged_at),
+                peeks: sk.peeks,
+                bursts: sh.map_or(0, |s| s.stats.bursts),
+                in_burst: sh.is_some_and(Shooter::in_burst),
+            };
+            let before = self.cover.ep.map(|e| e.phase);
+            let res = self.cover.tick(now, &t);
+            // BOT-221: a cover under way is the one the dry magazine waits for: the reload begins once the bot is
+            // hidden there (or the cover ends)
+            if let Some(s) = self.shooter.as_mut() {
+                if ask {
+                    s.answer_cover_reload(now, res.is_ok());
+                }
+                let hidden = matches!(self.cover.ep.map(|e| e.phase), Some(crate::takecover::Phase::Hidden(_)));
+                if res.is_err() || hidden {
+                    s.reload_now(now);
+                }
+            }
+            match res {
+                Ok(g) => {
+                    let after = self.cover.ep.map(|e| e.phase);
+                    if before != after {
+                        let what = match after {
+                            Some(crate::takecover::Phase::Hidden(_)) => "hidden",
+                            Some(crate::takecover::Phase::Peeking(_)) => "peek",
+                            _ => "going",
+                        };
+                        self.rec.event("cover", json!({"ms": self.ms(now), "what": what, "pos": pos}));
+                    }
+                    return Some((g, "cover"));
+                }
+                Err(why) => {
+                    self.rec.event("cover", json!({"ms": self.ms(now), "what": "end", "why": why, "pos": pos}));
+                    if why != "flanked" {
+                        return goal;
+                    }
+                }
+            }
+        }
+        if !(hurt_new || reload_new || ask) {
+            return goal;
+        }
+        let spot = self.cover_search(now, &sk, pos, hurt_new, ask);
+        if ask {
+            if let Some(s) = self.shooter.as_mut() {
+                s.answer_cover_reload(now, spot.is_some());
+            }
+        }
+        spot.map(|s| (s, "cover")).or(goal)
+    }
+
+    /// BOT-215 / BOT-217: one try for a cover (a hit answered, a reload begun, BOT-221's dry magazine `ask`, which
+    /// takes a cover within [`crate::reload::COVER_RUN_U`] only); the cover's place when a run starts.
+    fn cover_search(
+        &mut self,
+        now: Millis,
+        sk: &crate::skill::Skill,
+        pos: [f32; 3],
+        hurt_new: bool,
+        ask: bool,
+    ) -> Option<[f32; 3]> {
+        // the triggers and why they took no cover (the counters of `takecover::Stats`)
+        self.cover.stats.tries += 1;
+        if !self.cover.may_start(now) {
+            self.cover.stats.busy += 1;
+            return None;
+        }
+        let Some((threat, at)) = self.shooter.as_ref().and_then(Shooter::threat) else {
+            self.cover.stats.no_threat += 1;
+            return None;
+        };
+        // the level's chance, rolled per trigger (its own stream: the bot's name and the count of its rolls)
+        self.cover_rolls += 1;
+        let name = self.cfg.nick.bytes().fold(0x2338u64, |h, b| h.wrapping_mul(131) ^ u64::from(b));
+        let seed = name ^ self.cover_rolls.wrapping_mul(0x9e37_79b9);
+        let roll = (crate::cover::mix(seed) % 10_000) as f32 / 10_000.0;
+        if roll >= sk.cover_chance {
+            self.cover.stats.rolled_out += 1;
+            return None;
+        }
+        let world = self.world.as_ref().map(|w| w.collision.clone())?;
+        let eye = 0.5 * BOT_STAND_DIMS[1];
+        let up = |p: [f32; 3], h: f32| [p[0], p[1] + h, p[2]];
+        let threat_eye = up(at, eye);
+        // in the open: the threat sees the bot. A hit answered after its delay was in the open when it was hit (the
+        // threat hit it): the delay's step out of sight does not take the cover run away
+        if !hurt_new && !crate::hunt::line_clear(&*world, threat_eye, up(pos, eye)) {
+            self.cover.stats.not_open += 1;
+            return None;
+        }
+        let nav = self.nav.as_mut()?;
+        let t0 = std::time::Instant::now();
+        let nodes: Vec<[f32; 3]> = nav
+            .links_near(pos, crate::takecover::SEARCH_R)
+            .into_iter()
+            .filter(|(_, l)| !l.is_empty())
+            .map(|(p, _)| p)
+            .collect();
+        let hidden = |n: [f32; 3]| {
+            !crate::hunt::line_clear(&*world, threat_eye, up(n, eye)) && !crate::hunt::line_clear(&*world, threat_eye, n)
+        };
+        let sees = |n: [f32; 3]| crate::hunt::line_clear(&*world, threat_eye, up(n, eye));
+        let mut plans = crate::takecover::GRID_PLANS;
+        let found = crate::takecover::find(pos, at, &nodes, hidden, sees, |n| {
+            crate::takecover::way_on(nav, pos, n, &mut plans)
+        });
+        self.cover.stats.searches += 1;
+        self.cover.stats.search_us += t0.elapsed().as_micros() as u64;
+        let why = if hurt_new {
+            crate::takecover::Why::Hurt
+        } else {
+            crate::takecover::Why::Reload
+        };
+        let Some((spot, peek)) = found else {
+            self.rec.event(
+                "cover",
+                json!({"ms": self.ms(now), "what": "none", "why": why.name(), "pos": pos, "nodes": nodes.len()}),
+            );
+            return None;
+        };
+        // BOT-221: the dry magazine waits for a cover within a short run only (farther, it reloads on the move)
+        if ask && !hurt_new && (spot[0] - pos[0]).hypot(spot[2] - pos[2]) > crate::reload::COVER_RUN_U {
+            self.rec.event(
+                "cover",
+                json!({"ms": self.ms(now), "what": "far", "why": why.name(), "pos": pos, "spot": spot}),
+            );
+            return None;
+        }
+        self.cover.stats.found += 1;
+        self.cover.start(now, spot, peek, threat, why, seed);
+        self.rec.event(
+            "cover",
+            json!({"ms": self.ms(now), "what": "start", "why": why.name(), "pos": pos, "spot": spot, "peek": peek,
+                   "threat": threat, "threat_at": at}),
+        );
+        Some(spot)
+    }
+
+    /// BOT-216: the cover run ends (a duty, the life).
+    fn cover_stop(&mut self, now: Millis, why: &'static str) {
+        if self.cover.stop(now, false).is_some() {
+            self.rec.event("cover", json!({"ms": self.ms(now), "what": "end", "why": why}));
+        }
+        if why == "life" {
+            self.cover_reload = false;
+            self.cover_hits.clear();
+        }
     }
 
     /// BOT-148: the bot's living team mates (player id, streamed place: not parked, streamed within
@@ -3903,6 +4381,20 @@ impl BotSession {
                         })
                 })
                 .flatten();
+            // BOT-215..218: a hit or a reload in the open sends a human-style bot to cover unless a duty holds it
+            // (the objective walks, a stand, a squad wait, a plant) or it fights with a melee weapon
+            let goal = if !self.cfg.style.human() {
+                goal
+            } else if self.life_state == 1 && playing && !paused {
+                let duty = planting
+                    || squad_wait
+                    || stood.is_some()
+                    || self.shooter.as_ref().is_some_and(Shooter::melee_in_hand);
+                self.cover_goal(now, goal, duty)
+            } else {
+                self.cover_stop(now, "life");
+                goal
+            };
             // BOT-130: the last-alive hold starts again with the next life or round
             if !(self.life_state == 1 && playing) {
                 self.cautious_since = None;
@@ -4027,6 +4519,17 @@ impl BotSession {
                     None
                 }
                 (g, _, _) => g,
+            };
+            // BOT-225: no hunt, roam, patrol or cover goal inside a hurting volume: the nearest place outside every one
+            // near it instead (none known: no such walk)
+            let goal = match goal {
+                Some((g, k)) if avoids_hazard(k) => match self.nav.as_ref() {
+                    Some(n) if n.hurts(g) => n
+                        .clear_node(g, HAZARD_GOAL_RANGE, &[])
+                        .map(|c| (c, k)),
+                    _ => Some((g, k)),
+                },
+                g => g,
             };
             self.stood_at = stood.filter(|_| goal.is_none());
             let goal_kind = goal
@@ -4297,7 +4800,7 @@ impl BotSession {
                         .as_ref()
                         .and_then(Shooter::target_dist)
                         .unwrap_or(f32::MAX);
-                    let mut mv = self.evader.tick(now, yaw, dist, level);
+                    let mut mv = self.fight_move(now, yaw, dist, level);
                     // BOT-148: fighting from where a team mate stands: a side step away from it (the strafe of this
                     // move, so the danger gate below still judges it)
                     // DC-DEFAULT: BOT-148 (proposed)
@@ -4401,6 +4904,9 @@ impl BotSession {
                 }
                 _ => {
                     self.evader.idle();
+                    if self.cfg.style.human() {
+                        self.fight_mover.idle(now);
+                    }
                     self.spread_step.idle(now);
                     None
                 }
@@ -4530,6 +5036,51 @@ impl BotSession {
                 },
                 _ => self.walk_check = None,
             }
+            // BOT-236: a human-style bot running a straight stretch of its way hops now and then (the jump test
+            // first)
+            if self.cfg.style.human()
+                && self.life_state == 1
+                && playing
+                && !paused
+                && door_yaw.is_none()
+                && escaping.is_none()
+                && !climbing
+                && way.is_some()
+                && steer.is_some()
+                && !evade.is_some_and(|e| e.jump)
+            {
+                let (level, seed) = self.level_seed();
+                let sense = self.body.as_ref().map(|b| {
+                    let p = b.pos();
+                    let v = b.vel();
+                    let pts = self.follow.points();
+                    let ahead = pts.first().map_or(0.0, |f| (f[0] - p[0]).hypot(f[2] - p[2]))
+                        + pts.windows(2).map(|w| (w[0][0] - w[1][0]).hypot(w[0][2] - w[1][2])).sum::<f32>();
+                    let straight = ahead >= crate::gait::HOP_CLEAR_U
+                        && crate::corners::bend_ahead(p, pts, crate::gait::HOP_CLEAR_U).is_none();
+                    (
+                        p,
+                        crate::gait::HopSense {
+                            level,
+                            speed: v[0].hypot(v[2]),
+                            can_jump: b.can_jump(),
+                            straight,
+                            quiet: b.quiet,
+                        },
+                    )
+                });
+                if let Some((p, sense)) = sense {
+                    let hops = self.hops.get_or_insert_with(|| crate::gait::Hops::new(seed));
+                    if hops.due(now, &sense) {
+                        if self.jump_ok(steer, jump_move(evade)) {
+                            evade = jump_move(evade);
+                            self.rec.event("hop", json!({"ms": self.ms(now), "pos": p}));
+                        } else if let Some(h) = self.hops.as_mut() {
+                            h.refused();
+                        }
+                    }
+                }
+            }
             // BOT-134: the arm that steers (`track.branch`, the watchdog's event)
             self.branch = match (door_yaw, steer) {
                 (Some(_), _) => "door",
@@ -4548,6 +5099,21 @@ impl BotSession {
             };
             let body_now = self.body.as_ref().map(|b| (b.pos(), b.on_ladder()));
             match body_now {
+                // BOT-205: a human-style bot that stands to fight a target in sight (it fired at it lately) is not
+                // stuck
+                Some((p, _))
+                    if fight_restarts_watch(
+                        self.cfg.style,
+                        alive && engaged,
+                        self.shooter
+                            .as_ref()
+                            .and_then(Shooter::last_shot)
+                            .map(|t| since(now, t)),
+                    ) =>
+                {
+                    self.watch = Some((now, p));
+                    self.watch_seen = now;
+                }
                 Some((p, ladder)) if alive && far && !arrived && door_yaw.is_none() => {
                     self.watch_seen = now;
                     match self.watch {
@@ -4586,6 +5152,59 @@ impl BotSession {
                         note: None,
                     });
                 }
+            }
+            // BOT-238: a human-style bot standing with nothing to do (no walk, no fight, no plant or upload) takes a
+            // short side step after a short rest (a side in danger is not stepped to, BOT-116)
+            let idle_stand = self.cfg.style.human()
+                && evade.is_none()
+                && steer.is_none()
+                && door_yaw.is_none()
+                && !planting
+                && !uploading
+                && !engaged
+                && self.life_state == 1
+                && playing
+                && !paused
+                && self.body.as_ref().is_some_and(|b| b.rom_world && !b.quiet && b.on_ground())
+                && self.shooter.as_ref().is_some_and(|s| s.target().is_none());
+            if idle_stand {
+                let (level, seed) = self.level_seed();
+                let side = self
+                    .fidget
+                    .get_or_insert_with(|| crate::gait::Fidget::new(seed))
+                    .tick(now, level);
+                if let (Some(side), Some(b), Some(w)) = (side, self.body.as_ref(), self.world.as_ref()) {
+                    let yaw = b.angles[1];
+                    if since(now, self.evade_safe.0) >= EVADE_CHECK_MS || self.evade_safe.0 == 0 {
+                        let safe = crate::evade::evade_safety(
+                            b,
+                            &w.collision,
+                            if self.in_hazard {
+                                &self.kill_only
+                            } else {
+                                &self.kill_now
+                            },
+                            yaw,
+                            EVADE_PROBE_SECS,
+                        );
+                        self.evade_safe = (now.max(1), safe);
+                    }
+                    let mut mv = crate::evade::Move {
+                        yaw,
+                        strafe: side,
+                        back: false,
+                        jump: false,
+                        crouch: false,
+                        push: false,
+                        note: None,
+                    };
+                    crate::evade::gate(&mut mv, self.evade_safe.1);
+                    if mv.strafe != 0 {
+                        evade = Some(mv);
+                    }
+                }
+            } else if let Some(f) = self.fidget.as_mut() {
+                f.idle();
             }
             // BOT-134: a body that stands (or fights on the spot) within a body width of a kill volume's edge steps
             // away from it first
@@ -4736,12 +5355,17 @@ impl BotSession {
             }
             if let Some(b) = self.body.as_mut() {
                 b.steer = body_steer;
+                // BOT-235 / BOT-246: near an enemy it heard (not seen), it walks
+                let heard_near = self.shooter.as_ref().is_some_and(|s| {
+                    s.heard_near(now, b.pos(), crate::gait::QUIET_U, crate::gait::QUIET_MS)
+                });
+                b.quiet = heard_near;
                 // BOT-139: on a ladder the body climbs toward the height of the next point of its way (a way up a ladder
                 // to a goal below, or down to one above), else of the goal
                 b.goal_y = way.or(goal).map(|g| g[1]);
                 b.evade = evade;
             }
-            walk_look = steer.or(door_yaw).map(|y| (y, 0.0));
+            walk_look = self.walk_look(now, steer, door_yaw, at.map(|a| a.0));
             // BOT-128: a human falling back from an infected it fights backs away facing it (the shooter's aim
             // turns the view, the walk keeps its own direction)
             // BOT-151: the Spy Hunt agent hurt while it waits away from the uplink fights back on the move
@@ -4749,10 +5373,38 @@ impl BotSession {
                 && self
                     .last_hurt
                     .is_some_and(|t| since(now, t) <= AGENT_HURT_MS);
-            let backing = (matches!(goal_kind, Some("keep_away")) || agent_hurt)
+            // BOT-216: a bot on its way to cover or at it keeps facing the enemy it fights
+            let backing = (matches!(goal_kind, Some("keep_away" | "cover")) || agent_hurt)
                 && self.shooter.as_ref().is_some_and(|s| s.target().is_some());
             if backing {
                 walk_look = None;
+            }
+            // BOT-222: a human-style bot turns its view toward a shot it heard while it walks on; BOT-227: and
+            // pre-aims at where it saw an enemy last
+            if self
+                .shooter
+                .as_ref()
+                .is_some_and(|s| s.heard_turn(now).is_some() || s.preaims(now))
+            {
+                walk_look = None;
+            }
+            // BOT-238: the human style's walking view rests, then turns at once
+            if self.cfg.style.human() {
+                let fighting = self.shooter.as_ref().is_some_and(|s| s.target().is_some());
+                match (walk_look, self.facing) {
+                    (Some(w), Some(f)) if steer.is_some() && door_yaw.is_none() && !fighting => {
+                        let (level, seed) = self.level_seed();
+                        let v = self
+                            .view_rest
+                            .get_or_insert_with(|| crate::gait::ViewRest::new(seed));
+                        walk_look = Some(v.look(now, level, w, f));
+                    }
+                    _ => {
+                        if let Some(v) = self.view_rest.as_mut() {
+                            v.reset();
+                        }
+                    }
+                }
             }
             // BOT-149: every bot moves with its loadout's speed rows as a player's mover does: the weapon in hand
             // (a rifle slows it, a pistol or a knife less), the worn gear and body row 0; BOT-143: an infected body
@@ -4794,7 +5446,19 @@ impl BotSession {
                 && goal
                     .zip(self.body.as_ref().map(|b| b.pos()))
                     .is_some_and(|(g, p)| (g[0] - p[0]).hypot(g[2] - p[2]) > AGENT_SPRINT_MIN);
-            let chasing = chasing || agent_run;
+            // BOT-235: a human-style bot on a long walk that knows of no enemy sprints (as the gauge lets it)
+            // BOT-245: the human style sprints on any walk to a goal farther than SPRINT_TRAVEL_U (into a fight and
+            // out of one too) while no target is in sight and it is not walking quietly (amends BOT-235's long walk
+            // knowing of no enemy: the recorded people sprinted a quarter of their moving time, the bots never)
+            let far_walk = self.cfg.style.human()
+                && goal_kind.is_some_and(|k| !crate::gait::NO_SPRINT_KINDS.contains(&k))
+                && !backing
+                && self.body.as_ref().is_some_and(|b| !b.quiet)
+                && self.shooter.as_ref().is_some_and(|s| s.target().is_none())
+                && goal
+                    .zip(self.body.as_ref().map(|b| b.pos()))
+                    .is_some_and(|(g, p)| (g[0] - p[0]).hypot(g[2] - p[2]) > crate::gait::SPRINT_TRAVEL_U);
+            let chasing = chasing || agent_run || far_walk;
             let sprint_allowed = self.obs.sprint_allowed == Some(true);
             let mut rest = self.sprint_rest;
             if let Some(b) = self.body.as_mut() {
@@ -4850,8 +5514,12 @@ impl BotSession {
         if gate && !later(self.next_update, now) {
             let mut u = b.update(t);
             // the shooter's aim turns the view (the walk keeps its own direction)
-            if let Some((yaw, pitch)) = look {
-                u.angles = [pitch, yaw, 0.0];
+            // BOT-206: a human-style bot also sends the view pitch (the look's, else the body's own: a ladder's climb)
+            match (look, self.cfg.style.human()) {
+                (Some((yaw, pitch)), true) => u.set_view(yaw, pitch),
+                (Some((yaw, pitch)), false) => u.angles = [pitch, yaw, 0.0],
+                (None, true) => u.aux[0] = u.angles[0].to_bits(),
+                (None, false) => {}
             }
             let fired = self.shooter.as_mut().is_some_and(Shooter::take_fired);
             if fired {
@@ -5453,6 +6121,8 @@ impl BotSession {
                 let p = self.table.objects.get(&r.character).and_then(|o| o.pos)?;
                 Some((r.pid, p))
             })
+            // BOT-227: the human style knows only a defender it sees or has a mark of
+            .filter(|(pid, _)| self.knows_enemy(now, *pid))
             .filter(|(_, p)| floor.is_none_or(|f| p[1] > f + 2.0))
             .map(|(pid, p)| (crate::roles::flat_dist(p, bomb), pid, p))
             .filter(|(d, _, p)| {
@@ -5470,6 +6140,12 @@ impl BotSession {
         let Some(own_team) = self.own_team() else {
             return Vec::new();
         };
+        // BOT-227: the human style knows only what it saw or heard, at the place it saw or heard it
+        if self.cfg.style.human() {
+            return self.shooter.as_ref().map_or_else(Vec::new, |s| {
+                s.known_places(now).into_iter().map(|(_, p)| p).collect()
+            });
+        }
         let floor = self.table.extents.map(|e| e.min[1]);
         self.obs
             .roster
@@ -5919,6 +6595,89 @@ impl BotSession {
 
     /// The other players that live and have a known place (not parked, not dead by the roster or the shooter):
     /// (pid, team, place).
+    /// The view of a walking bot: along its walk (or a door it opens); BOT-229: a human-style bot walking its grid way
+    /// toward a bend looks round it (the far side), not along it; BOT-230: else it glances into a side opening ahead.
+    /// Neither while it has a target.
+    /// The shooter's skill level (50 without one) and seed (0).
+    fn level_seed(&self) -> (u8, u64) {
+        self.shooter
+            .as_ref()
+            .map_or((50, 0), |s| (s.config().skill.map_or(50, |k| k.level), s.config().seed))
+    }
+
+    fn walk_look(
+        &mut self,
+        now: Millis,
+        steer: Option<f32>,
+        door_yaw: Option<f32>,
+        pos: Option<[f32; 3]>,
+    ) -> Option<(f32, f32)> {
+        let along = steer.or(door_yaw).map(|y| (y, 0.0));
+        let fighting = self.shooter.as_ref().is_some_and(|s| s.target().is_some());
+        if !(self.cfg.style.human() && steer.is_some() && door_yaw.is_none() && self.branch == "way") || fighting {
+            return along;
+        }
+        let Some(pos) = pos else {
+            return along;
+        };
+        let (level, seed) = self
+            .shooter
+            .as_ref()
+            .map_or((50, 0), |s| (s.config().skill.map_or(50, |k| k.level), s.config().seed));
+        let eye = self
+            .corner_eye
+            .get_or_insert_with(|| crate::corners::CornerEye::new(level, seed));
+        if let Some(l) = eye.look(pos, 0.5 * BOT_STAND_DIMS[1], self.follow.points()) {
+            return Some(l);
+        }
+        let Some(coll) = self.world.as_ref().map(|w| w.collision.clone()) else {
+            return along;
+        };
+        let clear = |a: [f32; 3], b: [f32; 3]| crate::hunt::line_clear(&*coll, a, b);
+        let eye_up = shooter::EYE_FRACTION * BOT_STAND_DIMS[1];
+        self.side_eye
+            .get_or_insert_with(|| crate::corners::SideEye::new(level, seed))
+            .look(now, pos, eye_up, self.follow.points(), &clear)
+            .or(along)
+    }
+
+    /// BOT-248: whether a hit's direction (`from_dir`: the shot's way, toward the bot) comes from within
+    /// [`THREAT_HIT_DEG`] of the target whose first shot the bot is settling.
+    fn hit_from_settle_target(&self, from_dir: [f32; 3]) -> bool {
+        let Some(pid) = self.shooter.as_ref().and_then(Shooter::settling_on) else {
+            return false;
+        };
+        let foe = self
+            .obs
+            .roster
+            .get(&pid)
+            .and_then(|p| self.table.objects.get(&p.character))
+            .and_then(|o| o.pos);
+        let (Some(f), Some(me)) = (foe, self.body.as_ref().map(|b| b.pos())) else {
+            return false;
+        };
+        let back = (-from_dir[0], -from_dir[2]);
+        let to = (f[0] - me[0], f[2] - me[2]);
+        let (lb, lt) = (back.0.hypot(back.1), to.0.hypot(to.1));
+        if lb < 1e-4 || lt < 1e-4 {
+            return false;
+        }
+        (back.0 * to.0 + back.1 * to.1) / (lb * lt) >= THREAT_HIT_DEG.to_radians().cos()
+    }
+
+    /// BOT-248: the settle's threat cut (an event with the ms saved).
+    fn threat_cut(&mut self, now: Millis, hit: bool) {
+        if let Some(saved) = self.shooter.as_mut().and_then(|s| s.on_threat(now, hit)) {
+            self.rec.event("threat_cut", json!({"ms": self.ms(now), "hit": hit, "saved_ms": saved}));
+        }
+    }
+
+    /// BOT-227: whether the bot may act on this enemy: always for the classic style; for the human style only one it
+    /// sees or has a mark of (`Shooter::knows`).
+    fn knows_enemy(&self, now: Millis, pid: u8) -> bool {
+        !self.cfg.style.human() || self.shooter.as_ref().is_some_and(|s| s.knows(now, pid))
+    }
+
     fn living_others(&self) -> Vec<(u8, u8, [f32; 3])> {
         let own_pid = self.obs.client_id.map(|c| c.0 as u8);
         let floor = self.table.extents.map(|e| e.min[1]);
@@ -6403,31 +7162,58 @@ impl BotSession {
     }
 
     /// BOT-143: after a hazard hit (the server's poison damage type) the bot walks for [`crate::qrt::HAZARD_LEAVE_MS`]
-    /// to the nearest safe grid node (no pit; the grid keeps its nodes out of hazard and kill volumes), picked once
-    /// per hit.
+    /// to a safe grid node (no pit), picked once per hit.
     // DC-DEFAULT: BOT-143 (proposed)
+    /// BOT-225: the leave goal is the nearest node whose standing body touches no hurting volume at all (before: the
+    /// nearest node, often inside the same strip of gas); a bot standing in a hurting volume of its grid leaves at
+    /// once, hit or not yet (a spawn inside one); a leave goal with the bot still hurt [`HAZARD_GIVE_UP_MS`] after it
+    /// was picked is given up for the next nearest.
+    // DC-DEFAULT: BOT-225 (proposed)
     fn hazard_goal(&mut self, now: Millis) -> Option<[f32; 3]> {
         use crate::qrt;
+        let at = self.body.as_ref().map(|b| b.pos());
+        let inside = at.is_some_and(|p| self.nav.as_ref().is_some_and(|n| n.hurts(p)));
+        if inside && self.hazard_hit.is_none_or(|h| since(now, h) >= qrt::HAZARD_LEAVE_MS) {
+            self.hazard_hit = Some(now);
+        }
         let Some(hit) = self.hazard_hit else {
             self.hazard_leave = None;
+            self.hazard_leave_at = None;
             return None;
         };
         if since(now, hit) >= qrt::HAZARD_LEAVE_MS {
             self.hazard_hit = None;
             self.hazard_leave = None;
+            self.hazard_leave_at = None;
+            self.hazard_tried.clear();
             return None;
         }
+        if let (Some(g), Some(t)) = (self.hazard_leave, self.hazard_leave_at) {
+            // still hurt (a hit since the goal was picked, or the body in a volume) that long after: the next one
+            let hit_since_pick = hit != t && since(hit, t) < u32::MAX / 2;
+            let hurt = inside || (hit_since_pick && since(now, hit) < HAZARD_HURT_RECENT_MS);
+            if leave_given_up(t, now, hurt) {
+                self.hazard_tried.push(g);
+                self.hazard_leave = None;
+                self.rec.event(
+                    "leave_hazard_given_up",
+                    json!({"ms": self.ms(now), "pos": at, "goal": g, "tried": self.hazard_tried.len()}),
+                );
+            }
+        }
         if self.hazard_leave.is_none() {
-            let at = self.body.as_ref()?.pos();
+            let at = at?;
+            let tried = &self.hazard_tried;
             let g = self
                 .nav
                 .as_ref()
-                .and_then(|n| n.safe_node(at, qrt::HAZARD_LEAVE_RANGE))?;
+                .and_then(|n| n.clear_node(at, qrt::HAZARD_LEAVE_RANGE, tried))?;
             self.rec.event(
                 "leave_hazard",
-                json!({"ms": self.ms(now), "pos": at, "goal": g}),
+                json!({"ms": self.ms(now), "pos": at, "goal": g, "inside": inside}),
             );
             self.hazard_leave = Some(g);
+            self.hazard_leave_at = Some(now);
         }
         self.hazard_leave
     }
@@ -7157,8 +7943,10 @@ impl BotSession {
         } else {
             let flag = self.flag_home.get(&team).copied();
             let threat = flag.is_some_and(|f| {
-                self.living_others().iter().any(|(_, t, p)| {
-                    *t != own_team && crate::roles::flat_dist(*p, f) <= crate::roles::ROVE_THREAT
+                self.living_others().iter().any(|(pid, t, p)| {
+                    *t != own_team
+                        && crate::roles::flat_dist(*p, f) <= crate::roles::ROVE_THREAT
+                        && self.knows_enemy(now, *pid)
                 })
             });
             if threat || flag.is_none() {
@@ -7374,8 +8162,393 @@ impl BotSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bot225_a_leave_goal_still_hurting_after_3_s_is_given_up() {
+        assert!(!leave_given_up(1_000, 3_999, true));
+        assert!(leave_given_up(1_000, 4_000, true));
+        assert!(!leave_given_up(1_000, 9_000, false), "out of the gas: kept");
+        // the bot's own walks move out of gas; objectives stay
+        assert!(avoids_hazard("hunt") && avoids_hazard("roam") && avoids_hazard("cover"));
+        assert!(!avoids_hazard("objective") && !avoids_hazard("flag") && !avoids_hazard("leave_hazard"));
+    }
+
+    #[test]
+    fn bot223_the_grid_waits_for_the_world_to_settle() {
+        // a batch a second keeps it waiting until the longest wait; a quiet second ends the wait
+        assert!(!grid_settled(0, 900, 1_800));
+        assert!(grid_settled(0, 900, 1_900));
+        assert!(!grid_settled(0, 7_500, 7_999));
+        assert!(grid_settled(0, 7_500, 8_000));
+        // the clock wraps
+        assert!(grid_settled(u32::MAX - 500, u32::MAX - 500, 600));
+    }
+
     use super::*;
     use crate::shell::{MoveTrailer, PlayerStatus};
+
+    /// BOT-210..214: the engaging move comes from the style: a classic bot's is BOT-92's evader, move for move (the
+    /// same seed gives the same moves as an evader alone); a human-style bot's is the fight movement with intent: it
+    /// holds a strafe for its commitment, never jumps, and a hit turns nothing at once.
+    #[test]
+    fn the_engaging_move_follows_the_style() {
+        use crate::style::Style;
+        let session = |style: Style| {
+            let mut cfg = GameConfig::new("Bot");
+            cfg.style = style;
+            cfg.shooter = Some(crate::shooter::ShooterConfig {
+                seed: 77,
+                style,
+                ..Default::default()
+            });
+            BotSession::new(cfg, None, Recorder::null("Bot"))
+        };
+        let mut classic = session(Style::Classic);
+        let mut alone = classic.evader.clone();
+        for t in (0..20_000u32).step_by(8) {
+            if t == 5000 {
+                classic.evader.on_damage(t);
+                alone.on_damage(t);
+            }
+            let (a, b) = (classic.fight_move(t, 0.3, 600.0, 50), alone.tick(t, 0.3, 600.0, 50));
+            assert_eq!(
+                (a.strafe, a.back, a.jump, a.crouch, a.push, a.note),
+                (b.strafe, b.back, b.jump, b.crouch, b.push, b.note),
+                "{t}"
+            );
+        }
+        let mut human = session(Style::Human);
+        let (mut last, mut at, mut gaps) = (0i8, 0u32, Vec::new());
+        for t in (0..60_000u32).step_by(8) {
+            if t % 7000 == 3000 {
+                let before = human.fight_move(t - 4, 0.3, 600.0, 50).strafe;
+                human.fight_mover.on_damage(t, 50);
+                assert_eq!(human.fight_move(t, 0.3, 600.0, 50).strafe, before, "no turn at the hit ({t})");
+            }
+            let mv = human.fight_move(t, 0.3, 600.0, 50);
+            // BOT-237: a jump only with a change of direction of its own
+            assert!(!mv.jump || matches!(mv.note, Some("commit_end" | "aimed_at")), "{t}");
+            if mv.strafe != 0 {
+                if last != 0 && mv.strafe != last {
+                    gaps.push(t - at);
+                    at = t;
+                }
+                last = mv.strafe;
+            }
+        }
+        // with no body the mover sees no speed: it meets a "wall" (BOT-210) and turns no sooner than its least hold
+        assert!(gaps.len() > 5 && gaps.iter().all(|g| *g >= 240), "{gaps:?}");
+    }
+
+    /// BOT-215..218: a human-style bot hit in the open goes to cover: nothing at the hit, then, its reaction delay
+    /// after it, the walk goal becomes a place near it that its threat cannot see, with a straight way to it; a duty
+    /// (a plant, a stand) or a goal that is one (an objective) keeps it where it is.
+    #[test]
+    fn a_hit_in_the_open_sends_a_human_style_bot_to_cover_unless_a_duty_holds_it() {
+        use crate::hunt::tests::solid_box;
+        use crate::objects::ExtentBox;
+        use crate::shooter::{Seen, Shooter, ShooterConfig, View};
+        use crate::style::Style;
+        // a floor and a short wall (x -100..100 at z 100..120); the threat far on the -z side, the bot beside the
+        // wall's end, in the threat's sight
+        let coll = std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(
+            vec![
+                solid_box([-2000.0, -64.0, -2000.0], [2000.0, 0.0, 2000.0]),
+                solid_box([-100.0, 0.0, 100.0], [100.0, 300.0, 120.0]),
+            ],
+            &[],
+        ));
+        let h = BOT_STAND_DIMS[1];
+        let (pos, threat) = ([250.0, h, 150.0], [0.0, h, -800.0]);
+        let session = || {
+            let mut cfg = GameConfig::new("Bot");
+            cfg.style = Style::Human;
+            let mut s = BotSession::new(cfg, None, Recorder::null("Bot"));
+            s.world = Some(crate::romworld::LoadedWorld {
+                listed: "a wall".into(),
+                size: 0,
+                sha16: String::new(),
+                extents: ExtentBox {
+                    min: [-2000.0, -64.0, -2000.0],
+                    max: [2000.0, 300.0, 2000.0],
+                },
+                collision: coll.clone(),
+                ladders: Default::default(),
+                player_spawns: 0,
+                spawn_points: Vec::new(),
+                full: coll.clone(),
+                linked: Vec::new(),
+                solid: None,
+                kill_volumes: Vec::new(),
+                hazard_volumes: Vec::new(),
+                hazard_named: Vec::new(),
+                hazard_gas: Vec::new(),
+                hazard_off: Vec::new(),
+                infected: false,
+                scripts: Default::default(),
+            });
+            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS);
+            assert!(nav.seed(pos));
+            while nav.links_near(pos, crate::takecover::SEARCH_R).len() < 60 {
+                assert!(nav.expand(400, Some(pos)) > 0, "the grid grows");
+            }
+            s.nav = Some(nav);
+            s.body = Some(Body::new(pos, BOT_STAND_DIMS, 0.0, MotionKind::Hunt, 60, Some(coll.clone())));
+            // level 100: the cover chance is 1; a made-up rifle row (no ROM data)
+            let mut rom = crate::shooter::RomWeapons::default();
+            rom.rows.insert(
+                9,
+                crate::shooter::RomWeapon {
+                    pellets: Some(1),
+                    clip: Some(30),
+                    ammo: Some(9),
+                    range: Some(10_000.0),
+                    max_amount: Some(300),
+                    spread: [None; 4],
+                    cone: Default::default(),
+                    cycle_ms: Some(100),
+                },
+            );
+            let mut sh = Shooter::new(ShooterConfig {
+                rom: Some(std::sync::Arc::new(rom)),
+                skill: Some(crate::skill::Skill::new(100)),
+                style: Style::Human,
+                ..Default::default()
+            });
+            sh.on_life(0, 1);
+            sh.on_grant(crate::weapon::WeaponGrant {
+                weapon: 9,
+                ammo_kind: 9,
+                ammo: 300.0,
+                clip: None,
+                class_pos: 0,
+                slot: 0,
+                equip: false,
+                parts: [-1; 4],
+            });
+            let view = View {
+                own_pid: Some(0),
+                own_team: Some(2),
+                own_pos: pos,
+                own_dims: BOT_STAND_DIMS,
+                players: vec![Seen {
+                    pid: 1,
+                    team: 1,
+                    obj: 41,
+                    pos: Some(threat),
+                    dims: Some(BOT_STAND_DIMS),
+                    silent_ms: 0,
+                    parked: false,
+                    pos_known: true,
+                }],
+                time_ms: 0,
+                world: Some(coll.clone()),
+                // BOT-226: the bot faces the threat (an enemy behind it is not seen)
+                facing: Some((crate::shooter::aim_angles(pos, threat).0, 0.0)),
+                moving: Default::default(),
+                prefer: None,
+                mates: Vec::new(),
+                rushers: Vec::new(),
+            };
+            sh.poll(0, &view);
+            assert_eq!(sh.threat(), Some((1, threat)), "the enemy it fights, where it saw him");
+            s.shooter = Some(sh);
+            s
+        };
+        let hunt = Some(([0.0, h, -700.0], "hunt"));
+        let react = crate::fightmove::Mover::hit_react_ms(100);
+        let mut s = session();
+        assert_eq!(s.cover_goal(900, hunt, false), hunt, "no hit, no cover");
+        s.cover_hits.on_hit(1000);
+        assert_eq!(s.cover_goal(1000 + react - 1, hunt, false), hunt, "nothing before the reaction delay");
+        let (spot, kind) = s.cover_goal(1000 + react, hunt, false).expect("a goal");
+        assert_eq!(kind, "cover");
+        let up = |p: [f32; 3]| [p[0], p[1] + 0.5 * h, p[2]];
+        assert!(!crate::hunt::line_clear(&*coll, up(threat), up(spot)), "the threat does not see the cover {spot:?}");
+        let d = (spot[0] - pos[0]).hypot(spot[2] - pos[2]);
+        assert!((crate::takecover::MIN_STEP..=crate::takecover::SEARCH_R).contains(&d), "{d}");
+        assert_eq!(s.cover.stats.found, 1);
+        // the run goes on while nothing ends it, and a duty ends it
+        assert_eq!(s.cover_goal(1000 + react + 16, hunt, false).map(|g| g.1), Some("cover"));
+        assert_eq!(s.cover_goal(1000 + react + 32, hunt, true), hunt, "a duty");
+        assert!(s.cover.ep.is_none());
+        // a duty, or a goal that is one, takes no cover at all
+        for (goal, duty) in [(hunt, true), (Some(([0.0, h, -700.0], "bomb")), false)] {
+            let mut s = session();
+            s.cover_hits.on_hit(1000);
+            assert_eq!(s.cover_goal(1000 + react, goal, duty), goal);
+            assert_eq!(s.cover.stats.searches, 0);
+        }
+    }
+
+    /// BOT-229 (wiring): a human-style bot on a planned grid way with a bend ahead (an L round a block) looks toward
+    /// the far side of the bend before it gets there, the classic one along its walk; the way, the branch and the
+    /// style reach the corner eye through the session's own walk look.
+    #[test]
+    fn bot229_a_human_style_bot_on_its_way_looks_round_the_bend_before_it() {
+        use crate::hunt::tests::solid_box;
+        use crate::style::Style;
+        // a floor and a block over x 100..2000, z -2000..400: the way from (0, 100) to (900, 520) goes up +z, then +x
+        let coll = std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(
+            vec![
+                solid_box([-2000.0, -64.0, -2000.0], [2000.0, 0.0, 2000.0]),
+                solid_box([100.0, 0.0, -2000.0], [2000.0, 300.0, 400.0]),
+            ],
+            &[],
+        ));
+        let h = BOT_STAND_DIMS[1];
+        let (pos, goal) = ([0.0, h, 100.0], [900.0, h, 520.0]);
+        let look = |style: Style| {
+            let mut cfg = GameConfig::new("Bot");
+            cfg.style = style;
+            let mut s = BotSession::new(cfg, None, Recorder::null("Bot"));
+            s.shooter = Some(crate::shooter::Shooter::new(crate::shooter::ShooterConfig {
+                skill: Some(crate::skill::Skill::new(100)),
+                style,
+                ..Default::default()
+            }));
+            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS);
+            assert!(nav.seed(pos));
+            for _ in 0..200 {
+                if nav.expand(2000, Some(goal)) == 0 {
+                    break;
+                }
+            }
+            let next = match s.follow.next(&mut nav, 0, pos, goal, true) {
+                crate::nav::follow::NavGoal::Way(p) => p,
+                other => panic!("no way: {other:?}"),
+            };
+            assert!(s.follow.points().len() >= 2, "a way with a bend: {:?}", s.follow.points());
+            s.nav = Some(nav);
+            s.branch = "way";
+            let steer = crate::hunt::yaw_to(pos, next);
+            (steer, s.walk_look(0, Some(steer), None, Some(pos)).expect("a look"))
+        };
+        let (steer, (yaw, _)) = look(Style::Classic);
+        assert_eq!(yaw, steer, "classic looks along its walk");
+        assert!(yaw.to_degrees().abs() < 20.0, "the walk goes up +z first: {}", yaw.to_degrees());
+        let (steer, (yaw, _)) = look(Style::Human);
+        let off = crate::skill::wrap_diff(yaw, steer).to_degrees();
+        assert!(off > 20.0, "human looks toward the far side (+x) of the bend: {off} deg off its walk");
+        // not past a door it opens, nor off the grid's way
+        let mut cfg = GameConfig::new("Bot");
+        cfg.style = Style::Human;
+        let mut s = BotSession::new(cfg, None, Recorder::null("Bot"));
+        s.branch = "greedy";
+        assert_eq!(s.walk_look(0, Some(0.3), None, Some(pos)), Some((0.3, 0.0)));
+        s.branch = "way";
+        assert_eq!(s.walk_look(0, None, Some(1.0), Some(pos)), Some((1.0, 0.0)), "a door is faced (the walk waits)");
+    }
+
+    /// BOT-230 (wiring): a human-style bot walking its grid way up a corridor glances into the doorway on its side
+    /// ahead (over seeds; level 100), the classic one never; the world, the way and the clock reach the side eye
+    /// through the session's own walk look.
+    #[test]
+    fn bot230_a_human_style_bot_glances_into_a_side_opening_ahead() {
+        use crate::hunt::tests::solid_box;
+        use crate::style::Style;
+        // a corridor x -100..100 up +z; the +x wall has a doorway at z 280..400
+        let coll = std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(
+            vec![
+                solid_box([-2000.0, -64.0, -2000.0], [2000.0, 0.0, 2000.0]),
+                solid_box([-140.0, 0.0, -400.0], [-100.0, 300.0, 1400.0]),
+                solid_box([100.0, 0.0, -400.0], [140.0, 300.0, 280.0]),
+                solid_box([100.0, 0.0, 400.0], [140.0, 300.0, 1400.0]),
+            ],
+            &[],
+        ));
+        let h = BOT_STAND_DIMS[1];
+        let (pos, goal) = ([0.0, h, 100.0], [0.0, h, 1200.0]);
+        let look = |style: Style, seed: u64| {
+            let mut cfg = GameConfig::new("Bot");
+            cfg.style = style;
+            let mut s = BotSession::new(cfg, None, Recorder::null("Bot"));
+            s.world = Some(crate::romworld::LoadedWorld {
+                listed: "a corridor".into(),
+                size: 0,
+                sha16: String::new(),
+                extents: crate::objects::ExtentBox {
+                    min: [-2000.0, -64.0, -2000.0],
+                    max: [2000.0, 300.0, 2000.0],
+                },
+                collision: coll.clone(),
+                ladders: Default::default(),
+                player_spawns: 0,
+                spawn_points: Vec::new(),
+                full: coll.clone(),
+                linked: Vec::new(),
+                solid: None,
+                kill_volumes: Vec::new(),
+                hazard_volumes: Vec::new(),
+                hazard_named: Vec::new(),
+                hazard_gas: Vec::new(),
+                hazard_off: Vec::new(),
+                infected: false,
+                scripts: Default::default(),
+            });
+            s.shooter = Some(crate::shooter::Shooter::new(crate::shooter::ShooterConfig {
+                skill: Some(crate::skill::Skill::new(100)),
+                style,
+                seed,
+                ..Default::default()
+            }));
+            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS);
+            assert!(nav.seed(pos));
+            for _ in 0..200 {
+                if nav.expand(2000, Some(goal)) == 0 {
+                    break;
+                }
+            }
+            let next = match s.follow.next(&mut nav, 0, pos, goal, true) {
+                crate::nav::follow::NavGoal::Way(p) => p,
+                other => panic!("no way: {other:?}"),
+            };
+            s.nav = Some(nav);
+            s.branch = "way";
+            let steer = crate::hunt::yaw_to(pos, next);
+            (steer, s.walk_look(0, Some(steer), None, Some(pos)).expect("a look"))
+        };
+        let mut glanced = 0;
+        for seed in 0..12 {
+            let (steer, (yaw, _)) = look(Style::Classic, seed);
+            assert_eq!(yaw, steer, "classic looks along its walk");
+            let (steer, (yaw, _)) = look(Style::Human, seed);
+            let off = crate::skill::wrap_diff(yaw, steer).to_degrees();
+            if off.abs() > 30.0 {
+                assert!(off > 30.0, "into the doorway on +x: {off}");
+                glanced += 1;
+            }
+        }
+        assert!(glanced >= 6, "{glanced} of 12 glanced");
+    }
+
+    /// BOT-234 / BOT-233 (wiring): a human-style bot's long hunt walk round a block goes by a way drawn among the
+    /// plain one and side ones (over seeds both sides of the block are used), a fresh death on a way turns most draws
+    /// from it at level 100, and the bot walks up to a death place looking at its killer's place, at a walk, once.
+    /// The classic style walks to the goal itself.
+    /// BOT-241: the human style roams to a far spawn place of the map (the farther half of those far enough).
+    #[test]
+    fn bot241_a_human_style_bot_roams_to_the_far_spawn_places() {
+        let spawns = [[0.0, 0.0, 100.0], [0.0, 0.0, 900.0], [0.0, 0.0, 2000.0], [0.0, 0.0, 3000.0], [0.0, 0.0, -2500.0]];
+        let picks: std::collections::BTreeSet<i32> =
+            (0..20u64).filter_map(|x| roam_spawn(&spawns, [0.0, 0.0, 0.0], x)).map(|g| g[2] as i32).collect();
+        assert_eq!(picks, [-2500, 3000].into_iter().collect());
+        assert_eq!(roam_spawn(&spawns[..1], [0.0, 0.0, 0.0], 1), None, "none far enough");
+    }
+
+    /// BOT-205: a fight on the spot (a target in sight, a shot within FIGHT_SHOT_MS) starts the body-progress watch
+    /// again for a human-style bot only; a classic bot's watch runs as before, and no style restarts it outside a
+    /// fight or for a target that is only seen (no shot, or the last one long ago).
+    #[test]
+    fn a_fight_on_the_spot_restarts_the_watch_for_the_human_style_only() {
+        use crate::style::Style;
+        assert!(fight_restarts_watch(Style::Human, true, Some(0)));
+        assert!(fight_restarts_watch(Style::Human, true, Some(FIGHT_SHOT_MS)));
+        assert!(!fight_restarts_watch(Style::Human, true, Some(FIGHT_SHOT_MS + 1)), "seen, not fought");
+        assert!(!fight_restarts_watch(Style::Human, true, None), "no shot yet");
+        assert!(!fight_restarts_watch(Style::Human, false, Some(0)));
+        assert!(!fight_restarts_watch(Style::Classic, true, Some(0)));
+        assert!(!fight_restarts_watch(Style::Classic, false, None));
+    }
 
     /// BOT-180: a grid made afresh by a world change (empty) still gives a roam goal: the bot's place joins it and
     /// it grows from there; a target out of clear sight for 3 s no longer counts as seen.

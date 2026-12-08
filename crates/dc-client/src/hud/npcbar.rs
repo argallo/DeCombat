@@ -78,7 +78,8 @@ pub struct PointsPopup {
 }
 
 /// Whether a drawn remote is an AI character: the NPC id of [`crate::net::drawn_characters`] (an AI has no roster
-/// record) with a caption. Corpses and thrown objects carry the same id with no name.
+/// record) with a caption. Corpses, thrown objects and, since DSV-695, every AI but the boss carry the same id with no
+/// name: no marker for them, as on a 2009 client.
 // DC-DEFAULT: CLI-1857 (proposed) the AI's classification by its record (no roster binding, the NPC tail)
 pub fn is_npc(r: &RemoteBody) -> bool {
     r.pid == crate::net::NPC_PID && !r.name.is_empty()
@@ -184,6 +185,10 @@ pub fn bar_items(bars: &[NpcBar], out: &mut Vec<DrawItem>) {
 pub fn on_points(s: &mut HudState, pid: u32, gained: u32, total: u32, record: bool, now: u32) {
     if record {
         s.coop_points.insert(pid, total);
+        // CLI-1970: the record's +0x1f4, the result row's total score
+        if let Ok(p) = u8::try_from(pid) {
+            s.coop_rows.entry(p).or_default().total = total;
+        }
     }
     if s.own_pid.map(u32::from) != Some(pid) {
         return;

@@ -2034,3 +2034,36 @@ fn rom_bots_fall_through_what_the_players_fall_through() {
     }
     assert!(checked > 0 || world_entries(&rom).is_none());
 }
+
+/// DSV-660 (player report 2026-11-17 on Overdose, Elimination: "I dont remember it opening like this"): every sliding
+/// door of every ROM world that is turned only about the vertical moves within its wall (never along its box's thinnest
+/// axis); before, the turned elevator's wings moved straight out of the wall.
+#[test]
+fn rom_turned_sliding_doors_slide_along_their_wall_not_out_of_it() {
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let Some(entries) = world_entries(&rom) else {
+        return;
+    };
+    let mut doors = 0;
+    for listed in &entries {
+        let Ok(w) = load_from_rom(&rom, &lobby_arg(listed), NameForm::Listed, None) else {
+            continue;
+        };
+        for (i, d) in w.doors.iter().enumerate() {
+            let size = [0, 1, 2].map(|k| d.hi[k] - d.lo[k]);
+            let thin = (0..3).min_by(|&a, &b| size[a].total_cmp(&size[b])).unwrap();
+            // a door sunk in a floor or lintel (thin across the move) is not a wall door
+            if size[1] < size[0].max(size[2]) {
+                continue;
+            }
+            doors += 1;
+            assert!(
+                d.dir[thin].abs() < 1e-3,
+                "world {} door {i} leaves its wall: dir {:?} box {size:?}",
+                dc_rez::dc_rom::sha256_hex(listed.as_bytes()),
+                d.dir
+            );
+        }
+    }
+    assert!(doors > 0, "no sliding doors found");
+}

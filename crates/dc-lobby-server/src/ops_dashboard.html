@@ -736,7 +736,8 @@ async function post(path, body) {
 }
 const BOT_STATE = { running: ["good", "Running"], starting: ["none", "Starting"], waiting: ["none", "Waiting"],
   backoff: ["warn", "Restarting"], stopping: ["warn", "Stopping"], stopped: ["none", "Stopped"] };
-const roomText = g => g.room === "follow" ? `follows ${g.room_arg}` : g.room === "title" ? `rooms titled "${g.room_arg}"` : "any room with a person";
+const roomText = g => g.room === "follow" ? `follows ${g.room_arg}` : g.room === "title" ? `rooms titled "${g.room_arg}"` :
+  g.room === "roam" ? `roams every server and channel, ${g.room_arg ? "up to " + g.room_arg : "up to half the seats"} per room` : "any room with a person";
 function botTable(g) {
   return table(["Bot", "Process", "Up for", "Restarts", "Channel", "Lobby", "Room", "Last exit, loadout"],
     g.bots.map(b => {
@@ -746,7 +747,9 @@ function botTable(g) {
         $("span", { class: "h " + cls, title: b.pid ? "pid " + b.pid : "" }, word + (b.state === "backoff" ? ` in ${b.retry_in_secs} s` : "")),
         b.state === "running" ? dur(b.uptime_secs) : "-", b.restarts, b.channel || "-",
         l.online ? `channel ${l.channel}` : $("span", { class: "quiet" }, l.account ? "offline" : "no account yet"),
-        l.room ? [`${l.room.id} ${l.room.title}`, $("span", { class: "quiet" }, l.room.in_match ? " (match)" : ` (${l.room.phase})`)] : "-",
+        // OPS-34: a roaming bot's room or wait
+        [...(l.room ? [`${l.room.id} ${l.room.title}`, $("span", { class: "quiet" }, l.room.in_match ? " (match)" : ` (${l.room.phase})`)] : [b.roam ? null : "-"]),
+          b.roam ? $("div", { class: "quiet" }, b.roam) : null],
         wrap([b.last_exit, b.note].filter(Boolean).join("; ") || "-")];
     }), [3, 4], "No bots.").firstChild;
 }
@@ -763,7 +766,7 @@ function groupCard(g, edit, refresh) {
       $("h3", {}, `${g.prefix} × ${g.count}`),
       $("span", { class: "h " + (g.enabled ? "good" : "none") }, g.enabled ? "On" : "Off"),
       $("span", { class: "quiet" }, `${g.entry_name || "entry " + g.server_id}, ${chans}; ${roomText(g)}; skill ${g.skill}` +
-        (g.loadout ? `; loadout ${g.loadout}` : "")),
+        (g.style && g.style !== "classic" ? `; play style ${g.style}` : "") + (g.loadout ? `; loadout ${g.loadout}` : "")),
       $("span", { class: "acts" },
         $("button", { type: "button", class: "plain", on: () => edit(g) }, "Edit"),
         g.enabled ? $("button", { type: "button", class: "plain", on: () => act("/ops/bots/stop", `Stop the ${plural(g.count, "bot")} of ${g.prefix}?`) }, "Stop")
@@ -771,7 +774,9 @@ function groupCard(g, edit, refresh) {
         $("button", { type: "button", class: "plain", on: () => act("/ops/bots/delete", `Delete group ${g.prefix}? Its bots stop.`) }, "Delete"))),
     g.problem ? $("p", { class: "err" }, g.problem) : null,
     // OPS-15: where the followed player is on this lobby and what the bots do about it
-    g.follow ? $("p", { class: g.follow.level === "warn" ? "err" : "quiet", role: "status" }, g.follow.text) : null, say, botTable(g));
+    g.follow ? $("p", { class: g.follow.level === "warn" ? "err" : "quiet", role: "status" }, g.follow.text) : null,
+    // OPS-34: what a roaming group covers
+    g.roam ? $("p", { class: "quiet", role: "status" }, g.roam.text) : null, say, botTable(g));
 }
 function groupForm(d, saved, guns) {
   const field = (label, input, cls) => $("label", { class: "f" + (cls ? " " + cls : "") }, $("span", {}, label), input);
@@ -785,14 +790,23 @@ function groupForm(d, saved, guns) {
     (d.others || []).map(o => $("option", { value: "", disabled: "" }, `${o.name} (another lobby, ${o.lobby}: add its group in that instance's Bots tab, bots log in to one lobby only)`)));
   const chans = $("div", { class: "chans", role: "group", "aria-label": "Channels" });
   const room = $("select", {}, $("option", { value: "any" }, "Any room with a person"),
-    $("option", { value: "follow" }, "Follow one player"), $("option", { value: "title" }, "Rooms whose title holds"));
+    $("option", { value: "follow" }, "Follow one player"), $("option", { value: "title" }, "Rooms whose title holds"),
+    $("option", { value: "roam" }, "Roam every server and channel"));
   const roomArg = $("input", { type: "text", maxlength: "30" });
   const roomArgField = field("Player or title text", roomArg);
   const followHelp = $("p", { class: "quiet wide" }, "A following group goes where that player is on this lobby: to their server entry and " +
     "channel (all its bots on that channel), into their room unless it has a password; it moves at most every 10 s, and stays " +
     "where it is while they are offline. A group follows within its own lobby only: to follow a player on another lobby's " +
     "entries, make the group in that instance's Bots tab.");
+  // OPS-34: the roaming group's help; its per-room number goes in the same box
+  const roamHelp = $("p", { class: "quiet wide" }, "A roaming group's bots go to rooms with a person on every server and channel of this " +
+    "lobby (not to rooms with a password, not to another lobby's servers): the room with the fewest of its bots per seat not held by a " +
+    "person first, up to the number per room (empty: half the room's seats) and never into a room's last free seat; a new room gets its " +
+    "part from the fullest room. A bot otherwise stays while a person is in its room; at most two bots move every 3 s, each move restarts the bot. With no such room they wait on the channel " +
+    "with the most people, else on the server and first channel ticked above.");
   const skill = $("input", { type: "text", maxlength: "7", placeholder: "30-65" });
+  // LG-452: how the bots aim and fight; a classic group's bots run as before
+  const style = $("select", {}, $("option", { value: "classic" }, "Classic"), $("option", { value: "human" }, "Human (new)"));
   const loadout = loadoutPicker(guns || [], "keep their guns");
   const enabled = $("input", { type: "checkbox", checked: "" });
   const startRow = $("label", { class: "chk" }, enabled, "Start the bots when saved");
@@ -810,12 +824,14 @@ function groupForm(d, saved, guns) {
   function syncRoom() {
     roomArgField.hidden = room.value === "any";
     followHelp.hidden = room.value !== "follow";
-    roomArg.required = room.value !== "any";
-    roomArg.placeholder = room.value === "follow" ? "their character name" : "part of the room title";
+    roamHelp.hidden = room.value !== "roam";
+    roomArg.required = room.value !== "any" && room.value !== "roam";
+    roomArgField.firstChild.textContent = room.value === "roam" ? "Bots per room" : "Player or title text";
+    roomArg.placeholder = room.value === "follow" ? "their character name" : room.value === "roam" ? "empty: half the room's seats" : "part of the room title";
   }
   function reset() {
     editing = 0; title.textContent = "Add a group"; save.textContent = "Add group"; cancel.hidden = true; startRow.hidden = false;
-    prefix.value = ""; count.value = "3"; entry.selectedIndex = 0; room.value = "any"; roomArg.value = ""; skill.value = "";
+    prefix.value = ""; count.value = "3"; entry.selectedIndex = 0; room.value = "any"; roomArg.value = ""; skill.value = ""; style.value = "classic";
     loadout.set(""); enabled.checked = true; drawChans(null); syncRoom();
   }
   entry.addEventListener("change", () => drawChans(null));
@@ -824,14 +840,14 @@ function groupForm(d, saved, guns) {
   const form = $("form", { class: "bform" },
     field("Name prefix", prefix), field(`Bots (1 to ${d.per_group})`, count), field("Server", entry),
     field("Channels (bot 1 takes the first, bot 2 the next, ...)", chans, "wide"),
-    field("Room", room), roomArgField, followHelp, field("Skill (0 to 100, or a range)", skill),
+    field("Room", room), roomArgField, followHelp, roamHelp, field("Skill (0 to 100, or a range)", skill), field("Play style", style),
     $("div", { class: "wide" }, $("p", { class: "quiet" }, "Loadout (leave every list on Keep to leave their guns alone)"), loadout.el),
     $("div", { class: "row wide" }, startRow, save, cancel), $("div", { class: "wide" }, msg));
   form.addEventListener("submit", async e => {
     e.preventDefault();
     const channels = [...chans.querySelectorAll("input:checked")].map(b => Number(b.value));
     const body = { prefix: prefix.value.trim(), count: Number(count.value), server_id: Number(entry.value), channels,
-      room: room.value, room_arg: room.value === "any" ? "" : roomArg.value.trim(), skill: skill.value.trim(), loadout: loadout.get() };
+      room: room.value, room_arg: room.value === "any" ? "" : roomArg.value.trim(), skill: skill.value.trim(), style: style.value, loadout: loadout.get() };
     if (editing) body.id = editing; else body.enabled = enabled.checked;
     try {
       const r = await post("/ops/bots/group", body);
@@ -846,7 +862,7 @@ function groupForm(d, saved, guns) {
     edit(g) {
       editing = g.id; title.textContent = "Change " + g.prefix; save.textContent = "Save changes"; cancel.hidden = false; startRow.hidden = true;
       prefix.value = g.prefix; count.value = String(g.count); entry.value = String(g.server_id); drawChans(g.channels);
-      room.value = g.room; roomArg.value = g.room_arg; skill.value = g.skill; loadout.set(g.loadout); syncRoom();
+      room.value = g.room; roomArg.value = g.room_arg; skill.value = g.skill; style.value = g.style || "classic"; loadout.set(g.loadout); syncRoom();
       msg.className = "quiet"; msg.textContent = "Saving restarts only the bots whose settings change.";
       title.scrollIntoView({ block: "start" }); prefix.focus({ preventScroll: true });
     },

@@ -65,6 +65,11 @@ pub fn free_ports(from: u16, count: u16) -> Option<u16> {
     None
 }
 
+/// Whether the lobby in `dir` ended because one of its ports was taken (its `lobby.out` says "cannot listen").
+pub fn lobby_port_taken(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("lobby.out")).is_ok_and(|t| t.contains("cannot listen"))
+}
+
 fn kill(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -383,5 +388,35 @@ impl BotProc {
             kill(&mut c);
             self.exit = Some(-9);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BOT-247: a lobby that ended because a port was taken says "cannot listen" in its `lobby.out`; any other end
+    /// (or no file) is not a taken port.
+    #[test]
+    fn bot247_a_taken_port_is_read_from_the_lobby_output() {
+        let dir = std::env::temp_dir().join(format!("dc-netlab-port-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("lobby.out"));
+        assert!(!lobby_port_taken(&dir));
+        std::fs::write(
+            dir.join("lobby.out"),
+            "dc-lobby-server: no ROM
+",
+        )
+        .unwrap();
+        assert!(!lobby_port_taken(&dir));
+        std::fs::write(
+            dir.join("lobby.out"),
+            "dc-lobby-server: cannot listen on 127.0.0.1:29680: Only one usage of each socket address
+",
+        )
+        .unwrap();
+        assert!(lobby_port_taken(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

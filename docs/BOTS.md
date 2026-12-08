@@ -26,6 +26,7 @@ ends. Its name in the game is the seat's: `PoolBot17`.
 ```text
 dc-botclient swarm --server <host[:port]> --rom <client folder> [--count 1..7] [--server-id N] [--channel N]
                    [--room any | <part of a title>] [--follow <nick>] [--room-password <p>] [--skill off | 0..100 | lo-hi, default 30-65]
+                   [--style classic | human, default classic]
                    [--mod-cache <dir>] [--mod-set-hash <hex>] [--content-hash <hex|0>] [--dir <folder>]
 dc-botclient swarm list | stop
 ```
@@ -37,6 +38,29 @@ dc-botclient swarm list | stop
   `--follow` waits for that player's room and leaves when they do. To find them a bot enters each listed room for a
   moment, as a filler bot does.
 - Without `--rom` (or `CA_ROM`) the bots have no map to walk on: they stand still and hold fire.
+- `--style human` turns on the newer rules that make a bot move and aim more like a person (BOT-203 and up in
+  `DC_DEFAULTS.md`): its crosshair is a hand that follows, lags and overshoots, it taps far and holds the trigger
+  close, it holds a strafe for a reason, and hit or reloading in the open it walks to cover and peeks from there.
+  It reloads when it is quiet or just after a kill, and with a magazine run dry in a fight it first runs to a cover
+  that is near (BOT-220, BOT-221).
+  It turns toward the shot of a foe it hears but does not see (BOT-222), and toward the steps of one running or
+  jumping near it (a walk or a crouch is silent, BOT-231).
+  It knows of an enemy only by sight (a clear line inside its view cone) and hearing: it remembers where it saw or
+  heard him, pre-aims there and goes to check, then gives up; it never turns to, aims at or walks to a place the
+  server streams for a player it cannot see (BOT-226, BOT-227; the run report's `shooter.blind` counts any such act,
+  BOT-228). Walking toward a bend of its way it looks round the corner, earlier and more exactly the better it is
+  (BOT-229); along a wall it glances into a doorway or an alley it is about to pass (BOT-230).
+  It sprints on a long walk while it knows of no enemy and walks (no steps) near one it heard (BOT-235).
+  It moves more like a player: running jumps on straight stretches (BOT-236), jumps and crouches in a fight
+  (BOT-237), a view that rests and then turns, short stops (BOT-238) and a settled first shot (BOT-239). Its
+  level 50 is the median of recorded people (BOT-240, `dc-botclient/src/people.rs`, refit with
+  `tools/match_recording.py fit`).
+  Its trigger fires a burst at the gun's own rate, starts one only with the crosshair on the target and stays on
+  while it hits (BOT-242..244); it sprints on its walks (BOT-245) and walks quietly only near an enemy it just
+  heard (BOT-246). It takes its time over the first shot at a foe who has not seen it and fires sooner at one
+  who aims at it or hits it (BOT-248); its view is loose between bursts and on the foe when it fires (BOT-249).
+  `--style classic`, the default, is the bot as it was before them. A single bot started by hand
+  (`dc-botclient --lobby ...`) takes the same option.
 - `DC_SERVER_FINGERPRINT` pins the lobby's certificate. Otherwise the first one seen is remembered in the client's own
   `known_servers.txt`.
 
@@ -158,12 +182,19 @@ it says `(MISSING: no bot can start)` when `dc-botclient` is not beside `dc-lobb
   group starts with the first channel ticked. Bot 1 takes the first ticked channel, bot 2 the next, and so on
   round the list: three channels and seven bots give 3, 2 and 2 bots;
 - the room: any room with a person in it, the room of one player (they follow that player and leave with them, see
-  "Following a player" below), or the first room whose title holds a text;
+  "Following a player" below), the first room whose title holds a text, or **Roam every server and channel** (see
+  "Roaming" below; the server and channels ticked are then only where the bots wait while nobody plays);
 - the skill: a level 0..100, a range such as `30-65` (each bot gets its own level from its name), or `off`. Three bands
   (BOT-170 in DC_DEFAULTS.md): up to 30 a beginner (about 1 s to react, few hits, stands while it fires), 30..65 an average
   player (the default range), from 65 a good player (0.3 s to react, tracks a strafing target, long bursts, pushes and
   crouch-strafes, keeps firing at a target that ducks behind cover for a moment). 80 and up is meant to be dangerous;
   20 is meant to be easy;
+- the play style (next to the skill): **Classic** (the default; the bots play as they always have) or **Human (new)**,
+  which starts its bots with `--style human`, a newer aim and fight model of `dc-botclient`. A classic group passes no
+  `--style` at all, so its command line is the one from before the option. A group saved before the option, and a write
+  that sends no `style`, stays classic; an edit that sends none keeps the group's style. The card shows `play style human`
+  for a human group. Changing it restarts the group's running bots at once, as any edit that changes their settings does.
+  Bots of the pool (`PoolBot<n>`) are not started by the lobby and take no style from it (LG-452);
 - a loadout, or nothing to leave their guns alone: a dropdown of gun names per slot (primary, secondary, melee, throwing; the ROM's
   weapons and the camo variants of the loaded mod sets), or typed below them: `random`, or the items as `account loadout` takes
   them (`0:27` is the L96A1 in slot 0). Each bot gets it once, after its first login made the account (or at once when it has one), and
@@ -173,6 +204,27 @@ it says `(MISSING: no bot can start)` when `dc-botclient` is not beside `dc-lobb
   guns (`random,8:random`). The vest sets the bot's body as it does a player's: a light vest's body is faster, a heavy one's slower, and
   the bot moves at that speed (BOT-174). The status names it: `loadout 0:27,8:<n> (vest <name>)` (LG-438). The operator gives the gear;
   bots earn nothing and do not buy it.
+
+**Random guns** (`random` here, `random` in `bots.pool_kit`, `account loadout <name> random`, and the kit a new bot account gets)
+are ordinary guns a player buys with GP: guns the shop sells for NX only, the specialists' backpack items (flamethrower, M32 and the
+like), launchers and rows the GP shop does not list (the Spy Hunt agent's minigun) are never drawn. The draw first picks a gun class,
+then a gun of it alike (LG-453 in DC_DEFAULTS.md; the shares are one table, `GUN_SHARES` in the lobby's `rom.rs`):
+
+| slot | class | share |
+|---|---|---|
+| primary | assault rifles | 40 |
+| primary | submachine guns | 25 |
+| primary | sniper rifles | 15 |
+| primary | shotguns | 10 |
+| primary | machine guns | 10 |
+| secondary | pistols | 85 |
+| secondary | shotguns | 15 |
+
+A class the ROM's GP shop has no gun of gives its share to the others of its slot. A new account's kit is drawn by its name (the same
+name, the same kit); a group's or the pool's `random` is drawn once per spec, `account loadout ... random` anew each time. Bots that got
+a gun under the older draw need nothing from the operator: a group or pool spec with `random` is drawn once more at the bot's next check,
+and a pool seat or a bot of a group without a loadout that holds such a gun gets a new random kit at the lobby's start or its first
+check. To draw a bot's guns again by hand: `account loadout <name> random` on the lobby's machine, then restart the bot.
 
 The tab lists each group and its bots: the process (running, restarting with the seconds left, stopped), how long it has
 run, its restarts and last exit, its channel, and from the lobby whether it is logged in and in which room or match.
@@ -195,9 +247,26 @@ that they are waiting. A group follows within its own lobby only: the lobby sees
 of another lobby (the modded instance) is "not online on this lobby"; to follow them there, make the group in that
 instance's Bots tab. Rule: OPS-15 in DC_DEFAULTS.md.
 
+**Roaming.** A roaming group's bots go to the rooms with a person on every entry and channel of this lobby (another
+lobby's entries and the clan lobby are out of reach; the card says so). Every 3 s the lobby looks at its own rooms: a
+room wants the group's bots when a person is in it (bots of any group do not count), it has no password, the bot's guns
+pass its weapon limit, and it has a free seat left after the bots: the last free seat always stays a person's. A free bot
+goes to the room with the fewest of the group's bots per seat not held by a person, up to the group's **Bots per room**
+(empty: half the room's seats). A room opened while every bot already sits elsewhere still gets its part: while it
+spreads them better, a bot of the room with the most of the group's bots per free seat moves to it. Otherwise a bot stays
+while a person is in its room; it moves when no person is left, when the room
+sent it away (a seat for a person), when it did not get in within 60 s (that room is not offered to it again for 2
+minutes), or when the room has more than the group's number. A move restarts the bot there (`--server-id`, `--channel`,
+`--room <number>`); at most two bots of a group move every 3 s, so a burst of rooms does not restart the whole group at
+once, and starts stay 2 s apart. With no room that wants it a bot waits logged in on the channel with the most people, in
+no room (`--room wait`), else on the group's server and first channel. Each bot's line in the table says
+`roaming: room "<title>" (<channel>-<room>) on <server> / channel <n>` or `waiting: no room with a player (...)`; `GET
+/ops/bots` has the same as `roam`. Groups saved before the option keep their room choice. Rule: OPS-34 in DC_DEFAULTS.md.
+
 What each bot runs: `dc-botclient --parent-pipe --lobby 127.0.0.1:<auth port> --name <name> --room any --duration 3600
 --match-wait 3600 --shooter --hunt --respawn-after 0 --skill <skill> --matches 0 --filler <prefix>` (or `=<player>`),
-`--room-title <text>` for a title choice, `--server-id`, `--channel`, `--rom` (the lobby's ROM), `--mod-cache` (the
+`--style human` after `--matches 0` for a human group (nothing for a classic one),
+`--room-title <text>` for a title choice (a roaming bot: `--room <number>` or `--room wait` and no `--filler`), `--server-id`, `--channel`, `--rom` (the lobby's ROM), `--mod-cache` (the
 featured entries' packs, when there are any), `--mod-set-hash` / `--content-hash` on a modded lobby, `--log` and
 `--known-servers` in the bots' folder. That is what `bots.sh` passed. The output goes to `bots/<name>.out` and
 `bots/<name>.events.jsonl` beside the lobby's log (`/opt/decombat/logs/bots` on the VPS; above 5 MB a file is moved to
@@ -288,3 +357,27 @@ thresholds are constants at the top of the file:
   and the aim error scaled by the bot's skill; the vertical wander and recoil part of the error does not scale
   yet, which is why the share sits there); the scorer does not judge it, this is the value measured in the lab;
 - flow: dropped bots, failed joins, panics, refusals by the server.
+
+## Comparing the play styles
+
+The A / B of `--style classic` and `--style human` (BOT-203): one room of 16 bots, the two styles on the two teams
+and the same levels on both sides, the game server's match recorder on ([MATCH_RECORDING.md](MATCH_RECORDING.md)),
+then `tools/style_ab.py` pools the recordings by style and level. With the ROM in `CA_ROM` and release builds:
+
+```text
+dc-netlab run --mix good:16 --mode TDM --map 2 --minutes 5 --skills 30,30,50,50,70,70,90,90 --styles classic,human \
+    --seed 7 --out <dir>/junkflea --dserver-args "-recorddir <dir>/junkflea/rec"
+dc-netlab run ... --map 8 ... --out <dir>/warhead --dserver-args "-recorddir <dir>/warhead/rec"
+python -I tools/style_ab.py <dir>/junkflea <dir>/warhead
+```
+
+The level list repeats in join order and the style list alternates, so each team holds two bots of each level and
+the bots of one style meet the same mix of levels. `--dserver-args` needs absolute folders. The table gives per style
+and level: shots, accepted hits per shot, kills a minute, deaths, the first contact to first shot median, the flat
+aim error median, the reloads and their shares (a foe in sight, after a kill, on an empty magazine) and of the foe
+shots a bot could hear but not see, the share it turned toward next to the same share at moments with no shot (the
+reader's control: a moving bot's view sweeps past bearings anyway), and the first shot median of the near first
+contacts (within 1200 units). Against people's play, `tools/match_recording.py compare` (MATCH_RECORDING.md) groups the
+bots by style. A level should mean about the same strength in both
+styles (BOT-219). Two rooms of 5 minutes give four bots a cell, a few hundred shots: differences under about a fifth
+are within the noise of one run.

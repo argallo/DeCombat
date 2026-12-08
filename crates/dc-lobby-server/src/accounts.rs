@@ -501,6 +501,61 @@ fn list(c: &Connection, now: i64) -> rusqlite::Result<String> {
     Ok(out.trim_end().to_string())
 }
 
+/// LG-453: a bot account whose primary or secondary slot holds a gun an older random draw gave and today's would not
+/// (a specialist's item, a launcher, a gun the GP shop does not list; the starter kit's guns are kept) gets a new
+/// random kit, as `account loadout <name> random` gives it. Only for a kit that came from a draw: an account whose
+/// recorded loadout names items (a group's or the pool's fixed kit) is left alone. `Ok(None)`: nothing to change (or
+/// no account, no character, no shop to draw from).
+// DC-DEFAULT: LG-453 (proposed)
+pub(crate) fn repair_bot_kit(
+    c: &Connection,
+    rom: &crate::rom::RomData,
+    login: &str,
+) -> Result<Option<String>, String> {
+    let e = |e: rusqlite::Error| e.to_string();
+    if rom.shop.catalog.is_none() {
+        return Ok(None);
+    }
+    // a recorded spec that names the primary or secondary slot (or a bare item) fixed the guns: leave them
+    let given = crate::botgroups::applied_loadout(c, &login.to_ascii_lowercase()).map_err(e)?;
+    let fixed = given
+        .split(" @")
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("random"))
+        .any(|p| match p.split_once(':') {
+            Some((slot, _)) => matches!(slot.trim(), "0" | "1"),
+            None => true,
+        });
+    if fixed {
+        return Ok(None);
+    }
+    let Some(acc) = db::account_by_login(c, login).map_err(e)? else {
+        return Ok(None);
+    };
+    if db::character(c, acc.user_no).map_err(e)?.is_none() {
+        return Ok(None);
+    }
+    let mut q = c
+        .prepare("SELECT item_no FROM items WHERE user_no = ?1 AND equip_slot IN (0, 1)")
+        .map_err(e)?;
+    let held: Vec<i64> = q
+        .query_map([acc.user_no as i64], |r| r.get(0))
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)?;
+    let starter = |i: i64| rom.starter.iter().any(|s| s.item_no == i);
+    let bad = held
+        .iter()
+        .any(|&i| rom.weapon_kinds.contains_key(&i) && !rom.random_gun_ok(i) && !starter(i));
+    if !bad {
+        return Ok(None);
+    }
+    equip_loadout(c, rom, login, "random", None).map(Some)
+}
+
 /// `loadout`: gives the existing account the items of `spec` (permanent, or `days` long) and equips them; what the
 /// slots held before stays in the inventory, unequipped. Returns the output line.
 pub(crate) fn equip_loadout(
@@ -1168,6 +1223,69 @@ mod tests {
     }
 
     // LG-251: loadout gives an existing character the listed items and equips them over what the slots held
+    /// LG-453: a bot whose old random kit holds a gun today's draw would not give (a specialist's item) gets a new
+    /// draw; one that holds a drawable gun, or whose recorded loadout fixed its primary, keeps it.
+    #[test]
+    fn an_old_random_kit_with_a_specialist_item_is_drawn_again() {
+        let p = temp_db("redraw");
+        let c = db::open(&p).unwrap();
+        let rom = crate::rom::shop_fixture();
+        let held = |login: &str| -> Vec<i64> {
+            let acc = db::account_by_login(&c, login).unwrap().unwrap();
+            let mut q = c
+                .prepare("SELECT item_no FROM items WHERE user_no = ?1 AND equip_slot = 0")
+                .unwrap();
+            q.query_map([acc.user_no as i64], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        for (login, item) in [("oldbot1", 2901i64), ("goodbot1", 1), ("fixbot1", 2901)] {
+            let no = db::create_account(&c, login, 1).unwrap();
+            db::create_character(
+                &c,
+                &db::NewCharacter {
+                    user_no: no,
+                    nick: login,
+                    face: 0,
+                    exp: 0,
+                    gp: 0,
+                    nx: 0,
+                    now: 0,
+                },
+                true,
+            )
+            .unwrap();
+            db::add_item(
+                &c,
+                &db::NewItem {
+                    user_no: no,
+                    item_no: item,
+                    start_time: 0,
+                    end_time: 0,
+                    slot: 0,
+                    default_type: 0,
+                },
+            )
+            .unwrap();
+        }
+        crate::botgroups::set_applied_loadout(&c, "fixbot1", "0:2901", 1).unwrap();
+        assert!(repair_bot_kit(&c, &rom, "oldbot1").unwrap().is_some());
+        let now = held("oldbot1");
+        assert_eq!(now.len(), 1, "{now:?}");
+        assert!(rom.random_gun_ok(now[0]), "{now:?}");
+        assert!(
+            repair_bot_kit(&c, &rom, "oldbot1").unwrap().is_none(),
+            "once"
+        );
+        assert!(repair_bot_kit(&c, &rom, "goodbot1").unwrap().is_none());
+        assert_eq!(held("goodbot1"), vec![1]);
+        assert!(repair_bot_kit(&c, &rom, "fixbot1").unwrap().is_none());
+        assert_eq!(held("fixbot1"), vec![2901]);
+        drop(c);
+        remove(&p);
+    }
+
     #[test]
     fn loadout_equips_an_existing_character_with_a_weapon_by_number() {
         let p = temp_db("loadout");

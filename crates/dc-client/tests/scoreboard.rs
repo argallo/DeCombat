@@ -553,6 +553,7 @@ fn loopback_result_screen_lists_every_player_with_ranks_and_totals() {
             title: "board test".into(),
             mode: tdm,
             map: None,
+            goal: None,
             start_after: 4,
         },
         matches: 1,

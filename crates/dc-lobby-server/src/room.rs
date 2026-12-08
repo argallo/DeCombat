@@ -1370,7 +1370,7 @@ const WEAPON_EQUIP_SLOTS: [std::ops::RangeInclusive<i64>; 2] = [0..=3, 10..=13];
 // DC-DEFAULT: LG-66 (proposed) the lobby repeats the client's check and refuses a failing Ready / Start / late join
 // with 0x393 {fail, 0, 0}; the 2009 client does not send it at all
 // DC-DEFAULT: LG-67 (proposed) a player with a passing weapon anywhere in the inventory is not refused
-fn arms_ok(st: &Core, key: RoomKey, account: u32) -> bool {
+pub(crate) fn arms_ok(st: &Core, key: RoomKey, account: u32) -> bool {
     let limit = st.rooms.get(&key).map_or(0, |r| r.weapon_limit);
     if limit == 0 || st.rom.weapon_kinds.is_empty() {
         return true;

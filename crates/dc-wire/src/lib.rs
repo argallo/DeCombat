@@ -24,6 +24,7 @@ pub mod filetime;
 pub mod flagrefusal;
 pub mod gungame;
 pub mod killcard;
+pub mod lightgroups;
 pub mod linkmove;
 pub mod loginmods;
 pub mod moddedlist;

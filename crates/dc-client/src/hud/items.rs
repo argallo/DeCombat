@@ -878,6 +878,8 @@ pub fn build_marked(
         .as_ref()
         .map_or(&[], |r| r.small.as_slice());
     super::death::items(&mut out, &layout.death, s, small);
+    // CLI-1964: the death panel's co-op parts (no more respawns / the respawn count), class 5 only
+    super::coopscore::lives_items(&mut out, &layout.top.coop.lives, s);
     // CLI-1957: the kill card over the kill zoom
     super::killcard::items(&mut out, s.kill_card.as_ref());
     elems.push(("kill_feed", out.len()));
@@ -976,6 +978,8 @@ pub fn build_marked(
         // DC-DEFAULT: CLI-1881, CLI-1883 (proposed) the class-5 score and the drop-item notes, with the note layer
         super::coopscore::draw(&mut out, &layout.top.coop, s);
     }
+    // DC-DEFAULT: CLI-1965 (proposed) the co-op result panel on every layer (the 2009 element's layer is not traced)
+    super::coopresult::draw(&mut out, &layout.top.coop_result, s);
     elems.push(("team_counters", out.len()));
     // ---- team counters (classes 1, 4, 7, 8, 10 show the 0xb5 pair; 2, 3, 12, 13 the round wins)
     // EVIDENCE: cshell+0x90a60 (+0x124 / +0x120 for classes 1, 4, 7, 8, 10; +0x138 / +0x13c for 2, 3, 12, 13)
@@ -1354,7 +1358,12 @@ pub fn build_marked(
     // EVIDENCE: cshell+0xc1a50 (0x46: header texture by the own team, shown flag, the result time), cshell+0xc02e0
     // (the board's draw waits 3000 ms after the result time), cshell+0xc2490 (the header is a child frame of the
     // board window at the result mark's place and size)
-    if s.result_board_shown() || (s.show_board && !s.result_board_held()) {
+    // CLI-1977: class 5 draws the co-op board instead (FIRETEAM_2009 §3.7, `super::coopboard`)
+    if s.mode_class == Some(5) {
+        if s.coop_board.shown {
+            super::coopboard::draw(&mut out, layout, s);
+        }
+    } else if s.result_board_shown() || (s.show_board && !s.result_board_held()) {
         board(&mut out, layout, s);
     }
     if s.result_board_shown() {
@@ -1525,7 +1534,16 @@ fn board(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
         .as_ref()
         .map_or(&[], |r| r.small.as_slice());
     let mut rows: Vec<&super::state::BoardRow> = s.roster.values().collect();
-    rows.sort_by(|a, b| b.kills.cmp(&a.kills).then(a.pid.cmp(&b.pid)));
+    // CLI-1969: the flag classes rank by captures first
+    let mission = |pid: u8| s.row_marks.get(&pid).map_or([0; 3], |m| m.mission);
+    rows.sort_by(|a, b| {
+        super::board::rank_order(
+            (a.kills, mission(a.pid)),
+            (b.kills, mission(b.pid)),
+            s.mode_class,
+        )
+        .then(a.pid.cmp(&b.pid))
+    });
     let mut n = [0i32; 2];
     let single = s
         .mode_class

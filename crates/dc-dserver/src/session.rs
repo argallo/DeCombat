@@ -42,6 +42,9 @@ pub const SECRET_ENTRY_FALLBACK_PLAYERS: usize = 32;
 /// First object id handed out (lowest free id from here, CD-66 proposed). 0 is avoided as a DeCombat choice.
 // DC-DEFAULT: CD-66 (proposed) lowest free id; start value DSV-3 (staged proposal, dserver-slice1)
 pub const FIRST_OBJECT_ID: u16 = 1;
+/// DSV-740: how often a Quarantine room's player-triggerable trigger fires again while a player stays in it.
+// DC-DEFAULT: DSV-740 (proposed) 1000 ms
+pub const QUARANTINE_REFIRE_MS: u32 = 1000;
 /// The length of a hazard volume's damage step (a player inside takes one step on entering and one per period).
 // DC-DEFAULT: DSV-607 (proposed) 500 ms
 pub const HAZARD_STEP_MS: u32 = 500;
@@ -198,6 +201,9 @@ pub struct ServerTuning {
     /// The world's camera objects are created and the room's trigger scripts move them (`-camshot on|off`).
     // DC-DEFAULT: DSV-112 (proposed) on
     pub cam_shot: bool,
+    /// The match recorder's options (`-recorddir <folder>` or `dserver.record_dir`); `None`: no recorder.
+    // DC-DEFAULT: DSV-671 (proposed; OWNER REQUEST 2026-12-07) off
+    pub record: Option<crate::game::record::RecordOptions>,
 }
 
 impl Default for ServerTuning {
@@ -232,6 +238,7 @@ impl Default for ServerTuning {
             world_north: Some(crate::clientvars::DEFAULT_WORLD_NORTH),
             world_sounds: true,
             cam_shot: true,
+            record: None,
         }
     }
 }
@@ -368,6 +375,8 @@ pub struct Client {
     leave_how: Option<pipe::LeaveHow>,
     /// `@linksum` went out for this link.
     sum_reported: bool,
+    /// The light groups' states this client was last sent (DSV-742).
+    lights_sent: Option<Vec<bool>>,
 }
 
 impl Client {
@@ -434,6 +443,9 @@ pub struct Server<A: Ord + Clone + Display> {
     drop_records: BTreeMap<u32, BitWriter>,
     /// Death effects of destroyed breakables on the clients: effect key -> object id (DSV-118).
     world_fx: BTreeMap<u32, u16>,
+    /// What world statements switched on (DSV-693): placed effects created, effect names the world does not place,
+    /// explosions set off.
+    statement_switches: [u32; 3],
     /// The planted bomb's names out of the ROM, found when a bomb room plans its world (DSV-220).
     bomb_look: Option<crate::bomblook::BombLook>,
     /// The planted bomb's objects on the clients (model, indicator effect, defuse point) and their create records for
@@ -450,6 +462,8 @@ pub struct Server<A: Ord + Clone + Display> {
     flag_carried: BTreeMap<u16, (u8, u32)>,
     /// The brush of each breakable as the world created it, kept at its death for the round restore (RND-5).
     broken_brushes: BTreeMap<u16, crate::world::BrushInfo>,
+    /// How far each attached model (lower-case name) is from its place in the file: its door moved it (DSV-743).
+    attach_shift: BTreeMap<Vec<u8>, [f32; 3]>,
     /// Event sound tracks on the clients and when each one is removed (DSV-64).
     event_tracks: Vec<(u16, Millis, Vec<A>)>,
     /// Visibility culling state (VIS-1, proposed).
@@ -461,6 +475,8 @@ pub struct Server<A: Ord + Clone + Display> {
     kill_active: Vec<usize>,
     /// The kill volumes a mission world's statements switched off (DSV-571).
     kill_off: BTreeSet<usize>,
+    /// The models the statements made solid or not, by lower-case name (the navigation gates' state, DSV-681).
+    nav_model_solid: BTreeMap<Vec<u8>, bool>,
     kill_inside: BTreeMap<(u8, usize), Millis>,
     /// The hazard volumes that act (indexes into the world's hazards: the ones the room's start scripts left on),
     /// the ones a mission world's statements switched off, and per player and volume when its next damage step is
@@ -543,6 +559,10 @@ impl<A: Ord + Clone + Display> Server<A> {
             name: world.announce.as_bytes().to_vec(),
         }];
         let mut game = Game::new(cfg.game.clone(), &world, tables);
+        // DSV-671: the recorder exists only when the operator gave it a folder
+        if let Some(r) = cfg.record.clone() {
+            game.start_recorder(r, cfg.tick_hz);
+        }
         // DC-DEFAULT: DSV-480 (proposed) other players' health only where culling is off (a wallhacks room)
         game.set_remote_health(!cfg.vis.enabled);
         let spawn_points: Vec<[f32; 3]> = world.spawns.iter().map(|s| s.pos).collect();
@@ -585,6 +605,7 @@ impl<A: Ord + Clone + Display> Server<A> {
             drops: BTreeMap::new(),
             drop_records: BTreeMap::new(),
             world_fx: BTreeMap::new(),
+            statement_switches: [0; 3],
             bomb_look: None,
             bomb_objs: Vec::new(),
             bomb_records: Vec::new(),
@@ -593,11 +614,13 @@ impl<A: Ord + Clone + Display> Server<A> {
             fx_extra: BTreeMap::new(),
             flag_carried: BTreeMap::new(),
             broken_brushes: BTreeMap::new(),
+            attach_shift: BTreeMap::new(),
             event_tracks: Vec::new(),
             vis,
             corpses: Vec::new(),
             kill_active: Vec::new(),
             kill_off: BTreeSet::new(),
+            nav_model_solid: BTreeMap::new(),
             kill_inside: BTreeMap::new(),
             hazard_active: Vec::new(),
             hazard_off: BTreeSet::new(),
@@ -718,6 +741,14 @@ impl<A: Ord + Clone + Display> Server<A> {
                     .copied()
                     .unwrap_or_default()
             };
+            // DC-DEFAULT: DSV-740 (proposed) a Quarantine room runs the world's statements: a sliding door no player
+            // opens that a world trigger switches on or off moves by those messages (not by the near-player rule), along
+            // its direction turned by the object's whole rotation
+            let statement_doors = if self.game.is_infect() {
+                crate::doors::trigger_switched(&self.world.triggers)
+            } else {
+                Vec::new()
+            };
             for d in &self.world.doors {
                 let Some(b) = self
                     .world
@@ -748,14 +779,34 @@ impl<A: Ord + Clone + Display> Server<A> {
                         id
                     }
                 };
-                self.doors.push(crate::doors::Door::new(obj, d.clone()));
+                let mut d = d.clone();
+                if d.open_by == crate::doors::OpenBy::Near
+                    && !d.usable
+                    && statement_doors.contains(&d.name.to_ascii_lowercase())
+                {
+                    d.open_by = crate::doors::OpenBy::Message;
+                    if let Some((_, dir)) = self
+                        .world
+                        .mission
+                        .door_dirs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(&d.name))
+                    {
+                        d.dir = *dir;
+                    }
+                }
+                self.doors.push(crate::doors::Door::new(obj, d));
             }
             // DC-DEFAULT: DOOR-4 (proposed, w1-doors) the rotating doors players may open and the rotating switches
             let coop = self.game.is_coop();
             for d in &self.world.turns {
-                // DSV-500: a co-op room keeps the message doors out: its mission triggers that turn them at run time
-                // are not run, and a door that never opens would be a wall in the mission's way
+                // DSV-500: a co-op room keeps the message doors out when the world's statements do not run (a door
+                // that never opens would be a wall in the mission's way); a room that runs them (DSV-570 / DSV-576)
+                // keeps its message doors, which its statements turn (DSV-681: Cabin Fever's basement door)
+                // DC-DEFAULT: DSV-681 (proposed; amends DSV-500 for co-op rooms that run the world's statements)
+                let runs = self.game.coop().is_some_and(|c| c.network);
                 if coop
+                    && !runs
                     && d.open_by == crate::doors::OpenBy::Message
                     && d.kind == crate::doors::TurnKind::Door
                 {
@@ -803,7 +854,10 @@ impl<A: Ord + Clone + Display> Server<A> {
             }
             self.door_marks = self.door_entries().into_iter().collect();
             // DC-DEFAULT: DSV-562 (proposed) the world's triggers for the doors' and switches' statements
+            // DSV-680: a statement trace asked for before the world loaded goes on
+            let trace = self.door_triggers.net.trace.take();
             self.door_triggers = crate::doors::Triggers::new(self.world.triggers.clone());
+            self.door_triggers.net.trace = trace.clone();
             // DSV-562: the triggers the start scripts fired count as fired
             self.door_triggers.seed(&start_fired);
             self.door_start_fired = start_fired;
@@ -812,10 +866,35 @@ impl<A: Ord + Clone + Display> Server<A> {
             // triggers, the controller's start command) once more with every statement form (their visible / solid
             // switches are in the plan already)
             // DC-DEFAULT: DSV-576 (proposed) also on a round world, whose round counter starts its rounds
-            if self.game.coop().is_some_and(|c| c.network) {
+            // DC-DEFAULT: DSV-740 (proposed) and a Quarantine room (its elevator doors, their lock and the bars)
+            if self.game.coop().is_some_and(|c| c.network) || self.game.is_infect() {
                 let seed = self.cfg.game.rng_seed ^ 0x9e37_79b9_7f4a_7c15;
                 self.door_triggers.net =
                     crate::script::Network::new(self.world.mission.clone(), seed);
+                self.door_triggers.net.trace = trace;
+                if self.game.is_infect() {
+                    // DSV-740: the activation boxes start on the use key; a box naming another game type stays out,
+                    // one naming the humans' team is the humans' only; a box a player stays in fires again each 1000 ms
+                    let acts = &self.world.mission.activates;
+                    let net = &mut self.door_triggers.net;
+                    net.use_start = true;
+                    net.box_off = acts
+                        .iter()
+                        .map(|a| {
+                            a.game_type
+                                .is_some_and(|g| g != crate::world::WORD_GAME_QUARANTINE)
+                        })
+                        .collect();
+                    net.box_team = acts
+                        .iter()
+                        .map(|a| {
+                            a.team
+                                .filter(|t| *t == crate::world::WORD_TEAM_HUMANS)
+                                .map(|_| crate::game::infect::HUMANS)
+                        })
+                        .collect();
+                    self.door_triggers.refire_ms = QUARANTINE_REFIRE_MS;
+                }
                 if self.game.coop().is_some_and(|c| c.round_world) {
                     self.door_triggers.net.round_counter = self
                         .world
@@ -1140,6 +1219,12 @@ impl<A: Ord + Clone + Display> Server<A> {
         &self.game
     }
 
+    /// The game, to change (tests).
+    #[doc(hidden)]
+    pub fn game_mut(&mut self) -> &mut Game {
+        &mut self.game
+    }
+
     /// Server game time in seconds since the first client of the current empty-to-occupied span connected.
     // SPEC: UDP_SESSION_2009_B.md §9.1 (the same value S2C_LOAD_WORLD carries; seconds PLAUSIBLE)
     pub fn server_time(&self, now: Millis) -> f32 {
@@ -1443,7 +1528,8 @@ impl<A: Ord + Clone + Display> Server<A> {
             Control::Room(r) => {
                 self.log(format!("room settings: {:?}", r.pairs));
                 self.game.set_room(&r);
-                self.room = r;
+                // DSV-687: the room line as the game rewrote it (a co-op `-goal` changes its difficulty values)
+                self.room = self.game.room_settings().clone();
             }
             Control::Console(c) => {
                 self.log(format!("console line ignored (no engine console): {c}"))
@@ -1475,6 +1561,10 @@ impl<A: Ord + Clone + Display> Server<A> {
         self.check_deadlines(now);
         if !self.finished {
             self.game.tick(now);
+            // DSV-671: the match recorder (off: one branch)
+            if self.game.recording() {
+                self.game.tick_record(now, Some(&self.vis));
+            }
             self.apply_game(now);
         }
         if !later(self.next_tick, now) {
@@ -1744,6 +1834,7 @@ impl<A: Ord + Clone + Display> Server<A> {
             watch: Default::default(),
             leave_how: None,
             sum_reported: false,
+            lights_sent: None,
         };
         c.mark(Step::Linked, now);
         if self.cfg.game.start_order == StartOrder::Reference {
@@ -3269,10 +3360,25 @@ impl<A: Ord + Clone + Display> Server<A> {
     // DC-DEFAULT: DSV-117, DSV-118 (proposed)
     fn on_world_break(&mut self, b: &crate::game::destruct::BreakOut) {
         let mut recs = Vec::new();
+        let infect = self.game.is_infect();
+        let mut statements = Vec::new();
         if let Some(objs) = self.world_objs.as_mut() {
             for o in objs.iter_mut() {
                 if let crate::worldobj::WorldObject::Brush { obj, brush } = o {
-                    if *obj == b.obj {
+                    if Some(*obj) == b.obj {
+                        // DC-DEFAULT: DSV-743 (proposed) in a Quarantine room the rest of its death command runs
+                        // with the world's statements (the next bar stage, the switch box's lock)
+                        if infect {
+                            if let Some((_, cmd)) = self
+                                .world
+                                .mission
+                                .break_cmds
+                                .iter()
+                                .find(|(n, _)| n.eq_ignore_ascii_case(&brush.name))
+                            {
+                                statements.push(cmd.clone());
+                            }
+                        }
                         // DC-DEFAULT: RND-5 (staged) the created form is kept for the round restore
                         self.broken_brushes
                             .entry(*obj)
@@ -3283,7 +3389,13 @@ impl<A: Ord + Clone + Display> Server<A> {
                 }
             }
         }
+        for s in statements {
+            if self.script_texts.len() < crate::doors::DELAYED_MAX {
+                self.script_texts.push(s);
+            }
+        }
         let pbox = self.pos_box();
+        let mut switched = Vec::new();
         for (key, name) in &b.effects {
             let Some(e) = self
                 .world
@@ -3292,9 +3404,23 @@ impl<A: Ord + Clone + Display> Server<A> {
                 .find(|e| e.name.eq_ignore_ascii_case(name))
                 .cloned()
             else {
+                if b.obj.is_none() {
+                    self.statement_switches[1] += 1;
+                    switched.push(format!(
+                        "world statement: effect {} is not placed in the world",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
                 continue;
             };
             let obj = self.free_object_id();
+            if b.obj.is_none() {
+                self.statement_switches[0] += 1;
+                switched.push(format!(
+                    "world statement: effect {} on (object {obj})",
+                    String::from_utf8_lossy(name)
+                ));
+            }
             self.world_fx.insert(*key, obj);
             recs.push(crate::worldobj::effect_record(obj, &e, &pbox));
         }
@@ -3302,6 +3428,10 @@ impl<A: Ord + Clone + Display> Server<A> {
             for v in self.world_viewers() {
                 self.send(&v, g.clone());
             }
+        }
+        // DSV-693: one log line per effect the statements switched on (test runs read them)
+        for line in switched {
+            self.log(line);
         }
     }
 
@@ -3944,6 +4074,8 @@ impl<A: Ord + Clone + Display> Server<A> {
                     .map(|p| p.pos);
                 let is_drop = self.drops.values().any(|o| *o == *target);
                 if let (Some(at), false) = (at, is_drop) {
+                    // DSV-740: the activation boxes that start on the use key
+                    self.door_triggers.net.pressed.push(pid);
                     if crate::doors::use_key(&mut self.doors, &mut self.turns, at, now) {
                         self.log(format!("client {id}: use key on a door"));
                     }
@@ -4466,11 +4598,18 @@ impl<A: Ord + Clone + Display> Server<A> {
             .collect();
         let mut recs = Vec::new();
         let mut moved = Vec::new();
+        let mut carried = Vec::new();
         for d in &mut self.doors {
             if let Some((pos, vel)) = d.step(now, dt, &near) {
                 recs.push(crate::doors::door_move_record(d.obj, pos, vel));
                 moved.push((d.obj, pos));
+                let shift = [0, 1, 2].map(|k| pos[k] - d.info.closed[k]);
+                carried.push((d.info.name.clone(), shift, vel));
             }
+        }
+        // DC-DEFAULT: DSV-743 (proposed) the models a door lists as attached move with it
+        for (door, shift, vel) in carried {
+            self.carry_attachments(&door, shift, vel, &mut recs);
         }
         // DC-DEFAULT: DOOR-4, DOOR-5 (proposed, w1-doors)
         for t in &mut self.turns {
@@ -4481,8 +4620,9 @@ impl<A: Ord + Clone + Display> Server<A> {
         // DSV-270: the commands of the doors that changed state and the delayed statements due now
         // DC-DEFAULT: DSV-563 (proposed) a co-op room runs the triggers its living players walk into (their door,
         // trigger and model statements: the mission's door unlocks); other rooms do not
-        let mut touched = if self.game.is_coop() {
-            self.door_triggers.touch(&near)
+        // DC-DEFAULT: DSV-740 (proposed) and a Quarantine room
+        let mut touched = if self.game.is_coop() || self.game.is_infect() {
+            self.door_triggers.touch_at(&near, now)
         } else {
             Vec::new()
         };
@@ -4495,12 +4635,19 @@ impl<A: Ord + Clone + Display> Server<A> {
                 .filter(|p| p.life == crate::game::Life::Alive && p.visible)
                 .map(|p| (p.pid, p.pos))
                 .collect();
+            self.door_triggers.net.teams = self
+                .game
+                .players()
+                .values()
+                .map(|p| (p.pid, p.team))
+                .collect();
             self.door_triggers.net.activate_tick(&living, now);
         }
         touched.append(&mut self.script_texts);
         self.run_door_statements(touched, now);
         // DSV-340: a changed activate entry goes to every in-world client as the door's object notes
         self.door_notes();
+        self.send_light_groups();
         // DSV-302: the sounds of the moves that started, at the door plus its sound offset
         let mut played = false;
         for d in &mut self.doors {
@@ -4586,6 +4733,22 @@ impl<A: Ord + Clone + Display> Server<A> {
             ));
         }
         if !models.is_empty() {
+            // DC-DEFAULT: DSV-693 (proposed) a placed effect the statements switched on goes when one hides or
+            // removes it
+            let mut took = false;
+            for m in models.iter().filter(|m| m.visible == Some(false)) {
+                if self
+                    .world
+                    .effects
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&m.name))
+                {
+                    took |= self.game.statement_switch(&m.name, false, true, now);
+                }
+            }
+            if took {
+                self.apply_game(now);
+            }
             self.on_model_switches(&models);
         }
         // DC-DEFAULT: DSV-571 (proposed) a mission world's `on` / `off` messages switch its kill volumes of that name
@@ -4611,6 +4774,22 @@ impl<A: Ord + Clone + Display> Server<A> {
                         }
                     }
                 }
+                // DC-DEFAULT: DSV-693 (proposed) and its explosion object or placed client effect of that name
+                let effect = self
+                    .world
+                    .effects
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&name));
+                if self.game.statement_switch(&name, on, effect, now) {
+                    if !effect {
+                        self.statement_switches[2] += 1;
+                        self.log(format!(
+                            "world statement: explosion {} set off",
+                            String::from_utf8_lossy(&name)
+                        ));
+                    }
+                    self.apply_game(now);
+                }
             }
         }
         // DC-DEFAULT: DSV-579..DSV-581 (proposed) what a mission or round world's statements show: the camera
@@ -4634,6 +4813,65 @@ impl<A: Ord + Clone + Display> Server<A> {
             self.game.coop_effects(effects, now);
             self.apply_game(now);
         }
+        self.sync_coop_nav();
+    }
+
+    /// What closes a way for the co-op AI now, handed to their navigation (DSV-681 / DSV-682): each navigation gate
+    /// shut (a message door on the clients not fully open; one the room did not create is no wall; a switched model
+    /// solid), the kill volumes the statements switched off,
+    /// the AI volumes the statements disabled.
+    // DC-DEFAULT: DSV-681, DSV-682 (proposed)
+    fn sync_coop_nav(&mut self) {
+        let c = &self.world.coop;
+        if !self.game.is_coop() || (c.gates.is_empty() && c.ai_volumes.is_empty()) {
+            return;
+        }
+        let shut = c
+            .gates
+            .iter()
+            .map(|g| {
+                let is = |n: &[u8]| n.eq_ignore_ascii_case(&g.name);
+                match g.kind {
+                    crate::world::GateKind::Turn => self
+                        .turns
+                        .iter()
+                        .find(|t| is(&t.info.name))
+                        .is_some_and(|t| t.frac < 1.0),
+                    crate::world::GateKind::Slide => self
+                        .doors
+                        .iter()
+                        .find(|d| is(&d.info.name))
+                        .is_some_and(|d| d.offset < d.info.dist - 0.5),
+                    crate::world::GateKind::Model => self
+                        .nav_model_solid
+                        .get(&g.name.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(g.solid),
+                }
+            })
+            .collect();
+        let volumes_off = self
+            .door_triggers
+            .net
+            .ai_volumes_off
+            .iter()
+            .filter(|n| c.ai_volumes.iter().any(|v| v.name.eq_ignore_ascii_case(n)))
+            .cloned()
+            .collect();
+        let state = crate::game::coop::NavState {
+            shut,
+            kill_off: self.kill_off.clone(),
+            volumes_off,
+        };
+        if self.game.set_coop_nav_state(&state) {
+            self.log(format!(
+                "co-op navigation: {} of {} gates shut, {} kill volumes off, {} AI volumes disabled",
+                state.shut.iter().filter(|s| **s).count(),
+                state.shut.len(),
+                state.kill_off.len(),
+                state.volumes_off.len()
+            ));
+        }
     }
 
     /// A new round (round modes reuse the server, GMD-24): the triggers as at the start (no fires but the start
@@ -4648,6 +4886,8 @@ impl<A: Ord + Clone + Display> Server<A> {
         self.script_texts.clear();
         self.kill_off.clear();
         self.hazard_off.clear();
+        self.nav_model_solid.clear();
+        self.game.reset_sight_models();
         // DC-DEFAULT: DSV-571 (proposed) a mission world's start texts again
         if !self.mission_start.is_empty() {
             let texts = self.mission_start.clone();
@@ -4698,7 +4938,10 @@ impl<A: Ord + Clone + Display> Server<A> {
         }
         for o in &gone {
             self.objects_used.remove(o);
+            self.broken_brushes.remove(o);
         }
+        // DSV-743: a breakable a statement created goes with its object
+        self.game.unbind_breakables(&gone);
         if !gone.is_empty() {
             self.send_world_removal(&gone);
         }
@@ -4721,6 +4964,14 @@ impl<A: Ord + Clone + Display> Server<A> {
     // SPEC: UDP_SESSION_2009_B.md §4.2 item 3 (flag words of a change record), §3.3 (kind 2 create)
     // DC-DEFAULT: DSV-562 (proposed)
     fn on_model_switches(&mut self, switches: &[crate::doors::ModelSwitch]) {
+        // DC-DEFAULT: DSV-681 (proposed) the solid state of the models for the co-op AI navigation
+        for sw in switches {
+            if let Some(v) = sw.solid {
+                self.nav_model_solid.insert(sw.name.to_ascii_lowercase(), v);
+            }
+            // DC-DEFAULT: DSV-761 (proposed) the AI's sight world follows the statement
+            self.game.switch_sight_model(&sw.name, sw.visible, sw.solid);
+        }
         if !matches!(
             self.cfg.world_objects,
             crate::worldobj::WorldObjects::World | crate::worldobj::WorldObjects::All
@@ -4780,13 +5031,18 @@ impl<A: Ord + Clone + Display> Server<A> {
             }
             for file in files {
                 // a door or switch the plan left out stays out (its object belongs to the door code); a breakable
-                // is not created by a statement (it would have no hit points)
+                // is not created by a statement (it would have no hit points), but in a Quarantine room, whose bar
+                // stages are breakables a statement shows, with the hit points of the file (DSV-743)
+                // DC-DEFAULT: DSV-743 (proposed)
+                let breakable = file.class == crate::world::BrushClass::Breakable;
+                let bind = breakable
+                    && self.game.is_infect()
+                    && self.world.destructibles.breakable(&file.name).is_some();
                 if matches!(
                     file.class,
-                    crate::world::BrushClass::Door
-                        | crate::world::BrushClass::Switch
-                        | crate::world::BrushClass::Breakable
-                ) {
+                    crate::world::BrushClass::Door | crate::world::BrushClass::Switch
+                ) || (breakable && !bind)
+                {
                     continue;
                 }
                 let mut b = file.clone();
@@ -4794,7 +5050,16 @@ impl<A: Ord + Clone + Display> Server<A> {
                 if !(b.visible || b.solid) {
                     continue;
                 }
+                let shift = self
+                    .attach_shift
+                    .get(&file.name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or([0.0; 3]);
+                b.pos = [0, 1, 2].map(|k| file.pos[k] + shift[k]);
                 let obj = self.free_object_id();
+                if bind {
+                    self.game.bind_breakable(obj, &file.name, file.pos, shift);
+                }
                 recs.push(crate::worldobj::brush_record(obj, &b, &pbox));
                 self.model_start.insert(obj, None);
                 if let Some(objs) = self.world_objs.as_mut() {
@@ -4815,6 +5080,94 @@ impl<A: Ord + Clone + Display> Server<A> {
     /// The object notes of the doors whose activate entry changed since the clients got it (DSV-340): sub 1 for the
     /// disabled flag, sub 2 for the state, reliable, to every in-world client.
     // DC-DEFAULT: DSV-340 (proposed)
+    /// The light groups' states to every in-world client that has not seen them (DSV-742): at its entry into the
+    /// world and after a change. Only a room whose world network knows light groups sends them (co-op, Quarantine).
+    // DC-DEFAULT: DSV-742 (proposed)
+    fn send_light_groups(&mut self) {
+        let net = &self.door_triggers.net;
+        if net.objects.lights.is_empty() {
+            return;
+        }
+        let now_on = net.lights_on.clone();
+        let viewers: Vec<A> = self
+            .world_viewers()
+            .into_iter()
+            .filter(|v| {
+                self.clients
+                    .get(v)
+                    .is_some_and(|c| c.lights_sent.as_ref() != Some(&now_on))
+            })
+            .collect();
+        if viewers.is_empty() {
+            return;
+        }
+        let groups: Vec<(Vec<u8>, bool)> = net
+            .objects
+            .lights
+            .iter()
+            .zip(&now_on)
+            .map(|(l, on)| (l.name.clone(), *on))
+            .collect();
+        let mut b = BitWriter::new();
+        dc_wire::lightgroups::write_body(&mut b, &groups);
+        let m = crate::msg::s2c_shell_msg(dc_wire::lightgroups::SHELL_ID, &b);
+        for v in viewers {
+            if let Some(c) = self.clients.get_mut(&v) {
+                c.lights_sent = Some(now_on.clone());
+            }
+            self.send(&v, m.clone());
+        }
+    }
+
+    /// The models the door `door` lists as attached (DSV-743) are `shift` away from their places in the file: each
+    /// created one gets a position record (moving at `vel`) and keeps the place for later joiners; a bound breakable
+    /// among them is hit at its new place; a model created later (a statement shows it) is created there.
+    // SPEC: UDP_SESSION_2009_B.md §4.2 item 6 (the position change record, as a moving door's, DSV-46)
+    // DC-DEFAULT: DSV-743 (proposed)
+    fn carry_attachments(
+        &mut self,
+        door: &[u8],
+        shift: [f32; 3],
+        vel: [f32; 3],
+        recs: &mut Vec<dc_wire::udp::BitWriter>,
+    ) {
+        let Some((_, names)) = self
+            .world
+            .mission
+            .door_attach
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(door))
+        else {
+            return;
+        };
+        let names = names.clone();
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            self.attach_shift.insert(lower.clone(), shift);
+            self.game.shift_breakables(&lower, shift);
+            let Some(file) = self
+                .world
+                .brushes
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&name))
+                .map(|b| b.pos)
+            else {
+                continue;
+            };
+            let at = [0, 1, 2].map(|k| file[k] + shift[k]);
+            if let Some(objs) = self.world_objs.as_mut() {
+                for o in objs.iter_mut() {
+                    if let crate::worldobj::WorldObject::Brush { obj, brush } = o {
+                        if brush.name.eq_ignore_ascii_case(&name) {
+                            brush.pos = at;
+                            recs.push(crate::doors::door_move_record(*obj, at, vel));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn door_notes(&mut self) {
         let mut notes = Vec::new();
         for (obj, (off, state)) in self.door_entries() {
@@ -4909,10 +5262,48 @@ impl<A: Ord + Clone + Display> Server<A> {
         &self.door_triggers
     }
 
+    /// What the world's statements switched on so far (DSV-693): placed effects created, effect names not placed,
+    /// explosions set off.
+    pub fn statement_switches(&self) -> [u32; 3] {
+        self.statement_switches
+    }
+
+    /// Starts keeping every `msg` statement of the world's runs (tests, DSV-680).
+    pub fn trace_world_statements(&mut self) {
+        self.door_triggers.net.trace.get_or_insert_with(Vec::new);
+    }
+
+    /// The `msg` statements kept since the last call (empty while nothing is kept).
+    pub fn take_statement_trace(&mut self) -> Vec<crate::script::MsgTrace> {
+        self.door_triggers
+            .net
+            .trace
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Harness entry of the mission tests: the AI of this slot dies as if client `pid` had shot it.
     pub fn harness_kill_ai(&mut self, now: Millis, slot: usize, pid: u8) {
         self.game.coop_kill_ai(slot, pid, now);
         self.apply_game(now);
+    }
+
+    /// Harness entry of the blackout test: client `pid` presses the use key (as `Up::Use` phase 0 on no drop).
+    pub fn harness_use(&mut self, now: Millis, pid: u8) -> bool {
+        let Some(at) = self
+            .game
+            .players()
+            .get(&pid)
+            .filter(|p| p.life == crate::game::Life::Alive)
+            .map(|p| p.pos)
+        else {
+            return false;
+        };
+        self.door_triggers.net.pressed.push(pid);
+        let turned = crate::doors::use_key(&mut self.doors, &mut self.turns, at, now);
+        self.run_door_statements(Vec::new(), now);
+        turned
     }
 
     /// Harness entry of the recovery tests: client `pid` dies at once (as in a kill volume).
@@ -4931,6 +5322,13 @@ impl<A: Ord + Clone + Display> Server<A> {
         let hit = self.game.break_named(name, now);
         self.apply_game(now);
         hit
+    }
+
+    /// Whether the statements left the named world model solid (`None`: no statement switched it; tests, DSV-681).
+    pub fn statement_model_solid(&self, name: &[u8]) -> Option<bool> {
+        self.nav_model_solid
+            .get(&name.to_ascii_lowercase())
+            .copied()
     }
 
     /// The rotating doors and switches on the clients (tests).

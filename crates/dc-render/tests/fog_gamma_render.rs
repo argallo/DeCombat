@@ -121,6 +121,7 @@ fn lightmapped_wall_past_the_far_plane_shows_only_the_fog_colour() {
         width: 2,
         height: 2,
         rgba: [100u8, 150, 200, 255].repeat(4),
+        layers: None,
     });
     // the lightmap pass and the multiply pass over the same quad, 300 units away (past fog far = 200)
     let a = quad(&mut mesh, 300.0, [255; 4]);

@@ -241,6 +241,9 @@ send_budget_bits = 0            # CD-65: 0 = transport window share
 echo_own_rotation = false       # CD-67
 loadout_tokens = true           # LDO-1 (proposed): `user` line carries loadout= / face=
 send_gain_lines = true          # DSV-35 (proposed): lobby sends `gain <uid> <exp> <gp>` after a stored @result
+record_dir = ""                 # DSV-671 (proposed): the match recorder's absolute folder; "" = off (docs/MATCH_RECORDING.md)
+record_max_mb = 1024            # DSV-673 (proposed): all recordings of that folder, MiB (the oldest go first)
+record_file_mb = 64             # DSV-673 (proposed): one recording, MiB
 
 [combat]                        # DSV-30 / DSV-34 (proposed): damage and tuning of dc-dserver; `-combat k=v` wins
 head_factor = 2.0               # multiplier of a hit in the head fraction (when no ROM node factor applies)

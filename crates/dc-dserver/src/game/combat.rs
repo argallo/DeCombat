@@ -224,6 +224,12 @@ impl Game {
         // an accepted claim is counted before its damage (a lethal hit may end the round and log the counters)
         if !v.accepted() {
             self.hit_counts.add(v);
+            // DSV-672: a refused claim on a player, with the hit counters' word
+            if self.rec.is_some() {
+                if let Some(vpid) = self.players.values().find(|p| p.obj == obj).map(|p| p.pid) {
+                    self.record_hit(Some(pid), vpid, 0, 0.0, f.weapon_id, v.name(), false, now);
+                }
+            }
         }
         if self.cfg.verbose_hits && !v.accepted() {
             self.log(format!(
@@ -707,6 +713,12 @@ impl Game {
         let armor_before = v.armor;
         let armor = (v.armor - to_armor).max(0.0);
         let health = (v.health - to_health).max(0.0);
+        // DSV-672: the recorder's accepted hit (what it took off health and armour), on a living victim only (a
+        // blast or a bomb can reach a player who is already dying)
+        if self.rec.is_some() && v.life == Life::Alive {
+            let taken = (v.health - health) + (armor_before - armor);
+            self.record_hit(killer, vpid, zone, taken, src.weapon, "accepted", true, now);
+        }
         if let Some(v) = self.players.get_mut(&vpid) {
             v.armor = armor;
             v.health = health;
@@ -727,13 +739,36 @@ impl Game {
         // DC-DEFAULT: DC-KILL-2 (proposed); DSV-33 (proposed, 0x74 correction staged by capval-tdm6)
         let dtype = src.dtype;
         let scale = (to_health / 100.0).min(1.0);
+        // the 2009 client starts its knockback window on a 0x74 that names an ammunition row while its own character
+        // carries the infected flag (the row's DamageMovePenalty as the strength, its DamageMovePenaltyDuration as
+        // the length): the infected stop when shot
+        // EVIDENCE: cshell+0x1f7d20 (the 0x74 reader: `ammo_kind` below the ammunition count -> its row +0xe0 / +0xe4,
+        // the `part` row's two factors on top -> cshell+0x1fd670), cshell+0x174d30 (the ammunition row reader:
+        // +0xe0 DamageMovePenalty, +0xe4 DamageMovePenaltyDuration), cshell+0x1fd670 (only with the infected flag
+        // +0x5bc of the own character: the window start, length, strength mover+0x308..+0x318, MOVEMENT_2009.md §6.9)
+        // DC-DEFAULT: DSV-745 (proposed; OWNER REPORT 2026-12-07 "when shot they can't move") the row on every hit with
+        // an attacker on an infected player, blasts included (their ammunition rows carry a stop in the data),
+        // `combat.infected_hit_stop`
+        let infected_victim = self.is_infect()
+            && self
+                .players
+                .get(&vpid)
+                .is_some_and(|p| p.team == super::infect::INFECTED);
+        let ammo_kind = if self.cfg.infected_hit_stop && infected_victim && killer.is_some() {
+            self.tables
+                .weapons
+                .ammo_of(src.weapon)
+                .unwrap_or(super::DAMAGE_NO_AMMO_ROW)
+        } else {
+            super::DAMAGE_NO_AMMO_ROW
+        };
         self.send(
             vpid,
             gs::damage_taken(&gs::Damage {
                 from_dir: [dir[0] * scale, dir[1] * scale, dir[2] * scale],
                 unused: dtype,
                 mode: TODO_DAMAGE_MODE,
-                ammo_kind: super::DAMAGE_NO_AMMO_ROW,
+                ammo_kind,
                 dmg_kind,
                 zone: dtype,
                 part: TODO_DAMAGE_PART,
@@ -757,7 +792,7 @@ impl Game {
         if lethal {
             // co-op: the new lives count before the death states (FIRETEAM_2009.md §2.3)
             if self.is_coop() {
-                self.coop_on_human_death(vpid);
+                self.coop_on_human_death(vpid, now);
             }
             self.death_states(vpid);
             self.death_presentation(vpid, zone == gs::KILL_ZONE_HEAD, dir);
@@ -872,6 +907,8 @@ impl Game {
             // DC-DEFAULT: VIS-14 (proposed) the killer stays shown to the dead viewer
             v.killed_by = killer.filter(|&k| k != vpid);
         }
+        // DSV-672: the recorder's death
+        self.record_death(vpid, killer, weapon, zone, now);
         // DC-DEFAULT: DSV-652 (proposed) the victim's kill card
         self.kill_card(vpid, killer);
         let head = zone == gs::KILL_ZONE_HEAD;
@@ -1069,6 +1106,7 @@ impl Game {
         let goal = self.rules.goal;
         if goal > 0 && self.scores.iter().any(|&s| s >= goal) {
             let win = if self.scores[0] >= goal { 1 } else { 2 };
+            self.record_round_end(win, "goal", now);
             self.end_round(now, win);
             return;
         }

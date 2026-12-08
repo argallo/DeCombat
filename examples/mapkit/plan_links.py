@@ -440,6 +440,21 @@ def drops_table(drops):
     return "local DROPS = {\n" + "\n".join(rows) + "\n}"
 
 
+def read_gen(path):
+    """The generator's text with "\\n" line ends (what the BEGIN / END patterns match) and the line end the file
+    uses, so write_gen keeps it: Python's text mode writes "\\n" as "\\r\\n" on Windows, and a rewrite then changed
+    every line of an LF file."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    newline = "\r\n" if b"\r\n" in raw else "\n"
+    return raw.decode("utf-8").replace("\r\n", "\n"), newline
+
+
+def write_gen(path, text, newline):
+    with open(path, "w", encoding="utf-8", newline=newline) as f:
+        f.write(text)
+
+
 def lua_table(links):
     rows = []
     for l in links:
@@ -509,7 +524,7 @@ def main():
         print(f"{len(added)} rails added, {len(rails)} in all")
     if "--write" in sys.argv:
         path = gen_path
-        src = open(path).read()
+        src, newline = read_gen(path)
         new = re.sub(r"-- LINKS BEGIN\n.*?\n-- LINKS END", "-- LINKS BEGIN\n" + lua_table(links) + "\n-- LINKS END",
                      src, count=1, flags=re.S)
         if "--rails" in sys.argv:
@@ -534,7 +549,7 @@ def main():
             print(f"{added} spawns left out, {sum(len(v) for v in drops.values())} in all")
             new = re.sub(r"-- DROPS BEGIN\n.*?\n-- DROPS END", "-- DROPS BEGIN\n" + drops_table(drops) + "\n-- DROPS END",
                          new, count=1, flags=re.S)
-        open(path, "w").write(new)
+        write_gen(path, new, newline)
         print("written into", path)
 
 

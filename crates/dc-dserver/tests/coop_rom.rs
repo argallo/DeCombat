@@ -259,7 +259,13 @@ fn rom_coop_worlds_spawn_ai_from_their_spawners() {
             assert_eq!(team, 2);
             assert!(kind == 1 || kind == 2);
             r.read_u32();
-            assert!(!r.read_zstr8().is_empty(), "a caption (the bar needs one)");
+            // DSV-695: a caption for the boss (kind 2) only; the others carry none (no marker entry on a 2009 client)
+            let caption = r.read_zstr8();
+            assert_eq!(
+                !caption.is_empty(),
+                kind == 2,
+                "a caption for the boss only"
+            );
             assert!(matches!(
                 a.state,
                 dc_dserver::game::coop::AiState::Alive

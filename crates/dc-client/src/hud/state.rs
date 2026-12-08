@@ -334,6 +334,8 @@ pub struct HudState {
     pub points_popup: Option<super::npcbar::PointsPopup>,
     /// Fire Team: the own score shown, the drop-item notes and the kill run (CLI-1881..1883).
     pub coop: super::coopscore::CoopScoreHud,
+    /// The Fire Team result panel from the last 0x46 (CLI-1965); cleared by 0x48 and 0x45.
+    pub coop_result: Option<super::coopresult::CoopResultPanel>,
     pub mode_class: Option<u8>,
     pub roster: BTreeMap<u8, BoardRow>,
     pub feed: VecDeque<FeedLine>,
@@ -365,6 +367,9 @@ pub struct HudState {
     /// When the result mark was set (the board waits [`RESULT_BOARD_DELAY_MS`] after it) and the 0x46 winner.
     pub result_mark_at: Option<u32>,
     pub round_winner: Option<i8>,
+    /// CLI-1975: the result code of the last 0x46 co-op block (kept after 0x48 closes the panel: the result screen
+    /// picks its co-op mark by it); cleared by 0x45.
+    pub coop_stage: Option<u8>,
     /// The kill goal of 0x7d (the top block shows it for TDM).
     pub goal: Option<u32>,
     /// Multi-kill notes, newest last.
@@ -387,6 +392,10 @@ pub struct HudState {
     pub spawn_mark: Option<u32>,
     /// 0x65 rows by client id and the result screen of 0x3f.
     pub summary: BTreeMap<u8, SummaryRow>,
+    /// Fire Team: each player's co-op row values (0x6b field 21, 0xd7 sub 1, the 0x65 co-op block), by client id.
+    pub coop_rows: BTreeMap<u8, super::coopresult::CoopRowValues>,
+    /// CLI-1977: the Fire Team score board's open / shown state.
+    pub coop_board: super::coopboard::CoopBoardShow,
     pub result_screen: Option<ResultScreen>,
     /// The client texts the lines are formed from.
     pub texts: HudTexts,
@@ -403,6 +412,12 @@ pub struct HudState {
     /// Death time (0x67 state 2) and the wait the client armed for it.
     pub death_at: Option<u32>,
     pub respawn_wait_ms: Option<u32>,
+    /// When the running respawn wait was armed (`None`: at the death; CLI-1964: a co-op re-arm by 0xd7 sub 2 starts
+    /// it again later).
+    pub respawn_armed_at: Option<u32>,
+    /// Fire Team: the own lives counting the current one (own record +0x1f8), from 0xd7 sub 2 `b` or the own 0x6b
+    /// `m1` (CLI-1964); `None` until either came.
+    pub coop_lives: Option<u8>,
     pub chat: VecDeque<LogLine>,
     /// The chat input element (open state, typed line, repeat guard; [`super::chat::ChatInput`]).
     pub chat_input: super::chat::ChatInput,
@@ -635,15 +650,20 @@ impl HudState {
             1 => {
                 self.death_at = None;
                 self.respawn_wait_ms = None;
+                self.respawn_armed_at = None;
                 self.death = None;
                 self.revenge = None;
                 self.hit_flash_at = None;
             }
             2 => {
                 self.death_at = Some(now);
+                self.respawn_armed_at = None;
+                // class 5 arms only while the own lives value is above 0 (CLI-1964; before: always 0, never armed)
+                // DISASM: cshell+0x60ac0..0x60bcc (FIRETEAM_2009.md §2.3: own record +0x1f8, unsigned, 0 = no wait)
+                let lives = self.coop_lives.unwrap_or(0);
                 self.respawn_wait_ms = self
                     .mode_class
-                    .and_then(|c| dc_botclient::lifecycle::self_arm_wait(c, 0));
+                    .and_then(|c| dc_botclient::lifecycle::self_arm_wait(c, lives));
                 self.damage = [0.0; DAMAGE_SECTORS];
                 self.fall_border = 0.0;
             }
@@ -787,6 +807,11 @@ impl HudState {
         if Some(r.pid) == self.own_pid {
             let now = self.now_ms;
             self.gun_game_on_own_record(r.kills as i32, now);
+            // the own record's field 21 `m1` is the co-op lives value 0xd7 sub 2 also writes (record +0x1f8)
+            // SPEC: FIRETEAM_2009.md §2.1 row 0x6b (cshell+0x2a950); DC-DEFAULT: CLI-1964 (proposed) kinds 0..2
+            if matches!(r.kind, 0..=2) && r.complete {
+                self.coop_lives = Some(r.mode_m1);
+            }
         }
         let row = self.roster.entry(r.pid).or_default();
         // the record's dead state (flag_b) replaces the board's and the marker's: the respawn refresh clears the
@@ -802,6 +827,13 @@ impl HudState {
         // w2-board: the clan, name colour, level index and mission values of the board row and the death panel
         self.row_marks
             .insert(r.pid, super::board::RowMark::of_record(r));
+        // CLI-1970: the record's co-op row values of field 21 (a full record only)
+        if r.complete {
+            let v = self.coop_rows.entry(r.pid).or_default();
+            v.total = r.mode_m2;
+            v.lifetime_ms = r.mode_m3;
+            v.kill_score = u32::from(r.mode_m4);
+        }
     }
 
     /// 0x6c: the record goes, unless the result screen 0x3f already came: then the row stays for the result.
@@ -950,6 +982,9 @@ impl HudState {
         self.between_rounds = false;
         self.feed.clear();
         self.result_mark = None;
+        // CLI-1977: the co-op board closes (DISASM cshell+0x49d5c..0x49d60: the dispatcher's 0x44 case pushes 0, 0 and
+        // calls cshell+0x7caf0)
+        self.coop_board.close();
         self.set_clock(secs, now, true, true);
         // CLI-1051: a new round has no bomb timer, gauge or carrier mark
         self.bomb_round_reset();
@@ -968,6 +1003,12 @@ impl HudState {
     // EVIDENCE: cshell+0x49f00..0x49f7b (own state 1: the first-spawn voice when the waiting flag is set, else the
     // round-start voice; any other state plays nothing; the voice has no latch)
     pub fn on_match_begin(&mut self, m: &MatchBegin, now: u32) {
+        // the co-op result panel closes (cshell+0x76db0(0, 0), GAME_MESSAGES_2009_S2C.md §2.1.1 item 9)
+        self.coop_result = None;
+        // CLI-1977: the co-op board closes (DISASM cshell+0x4a59a..0x4a59e: the dispatcher's 0x45 case pushes 0, 0 and
+        // calls cshell+0x7caf0)
+        self.coop_board.close();
+        self.coop_stage = None;
         if self.life_state == 1 {
             self.banner.voices.push(if m.waiting_banner {
                 Voice::FirstSpawn
@@ -1020,6 +1061,10 @@ impl HudState {
         self.bomb_round_end();
         if let Some(v) = self.round_win_voice(win_team) {
             self.banner.voices.push(v);
+        }
+        // CLI-1977: class 5 hides the co-op board, still open (cshell+0x7cac0(0) in the dispatcher's 0x46 case)
+        if self.mode_class == Some(5) {
+            self.coop_board.hide();
         }
         if self.mode_class != Some(5) {
             // EVIDENCE: cshell+0xc1a50 (class 11 with a non-zero win value: the humans' picture for 1, the
@@ -1081,6 +1126,8 @@ impl HudState {
     // SPEC: GAME_MESSAGES_2009_S2C.md §2.1 rows 0x48 (set, running, hidden) and 0x41 (set, hidden)
     pub fn on_round_close(&mut self, secs: u32, now: u32) {
         self.round_flow();
+        // CLI-1977: the co-op board is left as it is (the dispatcher's 0x48 case calls cshell+0x76db0 and not
+        // cshell+0x7caf0, DISASM cshell+0x4ab30..0x4ab38)
         self.set_clock(secs, now, true, false);
         self.bomb_round_end();
     }
@@ -1222,9 +1269,29 @@ impl HudState {
         }
     }
 
+    /// When the running respawn wait started: its arming, else the death.
+    pub fn respawn_from(&self) -> Option<u32> {
+        self.death_at?;
+        self.respawn_armed_at.or(self.death_at)
+    }
+
+    /// 0xd7 sub 2 `[a][b]`: the own lives value becomes `b`; to a dead player (states 2, 3, 5, 6) with `a == b` the
+    /// 7000 ms respawn wait is armed again from now (a life given back).
+    // SPEC: FIRETEAM_2009.md §2.2 (cshell+0x5df50: the dead / observer states and `a` == the stored value; +0x450 =
+    // 7000), §2.3
+    // DC-DEFAULT: CLI-1964 (proposed) the HUD keeps the value and the wait as the session's respawn machine does
+    // (dc-botclient `lifecycle::Respawn::on_coop_sub2`)
+    pub fn on_coop_lives(&mut self, a: u8, b: u8, now: u32) {
+        self.coop_lives = Some(b);
+        if a == b && matches!(self.life_state, 2 | 3 | 5 | 6) && self.death_at.is_some() {
+            self.respawn_wait_ms = Some(dc_botclient::lifecycle::RESPAWN_WAIT_MS);
+            self.respawn_armed_at = Some(now);
+        }
+    }
+
     /// The respawn wait: (ms left, fraction elapsed 0..1) while dead with an armed wait.
     pub fn respawn_left(&self) -> Option<(u32, f32)> {
-        let (at, wait) = (self.death_at?, self.respawn_wait_ms?);
+        let (at, wait) = (self.respawn_from()?, self.respawn_wait_ms?);
         if !matches!(self.life_state, 2 | 3) || wait == 0 {
             return None;
         }
@@ -1358,14 +1425,17 @@ pub enum HudEvent {
     RoundNumbers { round_no: u32, round_limit: u32 },
     /// 0x45 whole.
     MatchBegin(Box<MatchBegin>),
-    /// 0x46 head.
+    /// 0x46 head, and in class 5 its result block (CLI-1965).
     RoundResult {
         round_secs: u32,
         win_team: i8,
         wins: [u8; 2],
+        coop: Option<Box<super::coopresult::CoopResultMsg>>,
     },
     /// 0x48 or 0x41 (seconds; the clock is hidden).
     ClockStop(u32),
+    /// 0x48 read by the HUD: as [`HudEvent::ClockStop`], and the co-op result panel closes (CLI-1965).
+    RoundClose(u32),
     /// 0xd7 sub 4.
     CoopClock { running: bool, secs: u32 },
     /// 0xd7 sub 1 / 3 (`record`: sub 1).
@@ -1375,6 +1445,8 @@ pub enum HudEvent {
         total: u32,
         record: bool,
     },
+    /// 0xd7 sub 2 (the own co-op lives, CLI-1964).
+    CoopLives { a: u8, b: u8 },
     /// 0x3f.
     ResultScreen { flag: bool, value: u32 },
     /// 0x65 row.
@@ -1529,8 +1601,20 @@ impl HudState {
                 round_secs,
                 win_team,
                 wins,
-            } => self.on_round_result(*round_secs, *win_team, *wins, now),
+                coop,
+            } => {
+                self.on_round_result(*round_secs, *win_team, *wins, now);
+                if let Some(c) = coop {
+                    self.coop_stage = Some(c.stage);
+                    super::coopresult::on_result(self, c, now);
+                }
+            }
             HudEvent::ClockStop(secs) => self.on_round_close(*secs, now),
+            // DISASM: cshell+0x4ab30..0x4ab38 (0x48: cshell+0x76db0(0, 0) closes the co-op result panel)
+            HudEvent::RoundClose(secs) => {
+                self.on_round_close(*secs, now);
+                self.coop_result = None;
+            }
             HudEvent::CoopClock { running, secs } => self.on_coop_clock(*running, *secs, now),
             HudEvent::CoopPoints {
                 pid,
@@ -1538,9 +1622,17 @@ impl HudState {
                 total,
                 record,
             } => super::npcbar::on_points(self, *pid, *gained, *total, *record, now),
+            HudEvent::CoopLives { a, b } => self.on_coop_lives(*a, *b, now),
             HudEvent::ResultScreen { flag, value } => self.on_result_screen(*flag, *value, now),
             HudEvent::Summary(row) => {
                 self.summary.insert(row.pid, *row);
+                // CLI-1970: the co-op block writes the record's combo, total score and longest lifetime
+                if let Some([c1, _, c3, c4]) = row.coop {
+                    let v = self.coop_rows.entry(row.pid).or_default();
+                    v.combo = c1;
+                    v.total = c3;
+                    v.lifetime_ms = c4;
+                }
             }
             HudEvent::Goal(g) => {
                 self.goal = Some(*g as u32);
@@ -1913,6 +2005,34 @@ mod tests {
             }),
             ..MatchBegin::default()
         }
+    }
+
+    /// CLI-1977: 0x44 and 0x45 close the co-op board (cshell+0x7caf0 with 0 in both cases), 0x46 hides it in class 5,
+    /// 0x48 leaves it as it is.
+    #[test]
+    fn the_coop_board_closes_at_0x44_and_0x45_and_not_at_0x48() {
+        let mut h = HudState {
+            mode_class: Some(5),
+            ..HudState::default()
+        };
+        let open = |h: &mut HudState| {
+            h.coop_board = Default::default();
+            assert!(h.coop_board.key(true));
+        };
+        open(&mut h);
+        h.on_round_close(5, 0);
+        assert!(h.coop_board.shown && h.coop_board.open, "0x48 leaves it");
+        h.on_round_begin(0, 0);
+        assert!(!h.coop_board.open && !h.coop_board.shown, "0x44 closes it");
+        open(&mut h);
+        h.on_match_begin(&begin(0, false, ""), 0);
+        assert!(!h.coop_board.open && !h.coop_board.shown, "0x45 closes it");
+        open(&mut h);
+        h.on_round_result(0, 2, [0, 0], 0);
+        assert!(
+            h.coop_board.open && !h.coop_board.shown,
+            "0x46 hides it, still open"
+        );
     }
 
     /// The reference stack's start (0x44 0 then 0x45 0) leaves the clock hidden; a time limit shows it running; 0x46 / 0x48

@@ -243,6 +243,7 @@ mod tests {
             round_secs: 5,
             win_team: 1,
             wins: [2, 0],
+            coop: None,
         };
         s.banner_latch = true;
         s.apply(&result, 200, 0.0);

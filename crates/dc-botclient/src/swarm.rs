@@ -37,7 +37,7 @@ const DEFAULT_PORT: u16 = 10000;
 
 const USAGE: &str = "usage: dc-botclient swarm [--count <1..7>] [--server <host[:port]>] [--server-id <n>] [--channel <n>]
            [--room <any | part of a room's title>] [--follow <nick>] [--room-password <p>]
-           [--skill <off|0..100|lo-hi>]
+           [--skill <off|0..100|lo-hi>] [--style <classic|human>]
            [--rom <client folder>] [--mod-cache <dir>] [--mod-set-hash <hex>] [--content-hash <hex|0>]
            [--dir <folder>]
        dc-botclient swarm list [--dir <folder>]
@@ -55,6 +55,8 @@ pub struct Options {
     pub follow: Option<String>,
     pub room_password: Option<String>,
     pub skill: String,
+    /// BOT-203: the play style of the bots (`--style`, default classic).
+    pub style: crate::style::Style,
     pub rom: Option<PathBuf>,
     pub mod_cache: Option<PathBuf>,
     pub mod_set_hash: Option<String>,
@@ -104,6 +106,11 @@ pub fn parse_options(args: &[String]) -> Result<Options, String> {
             "--follow" => o.follow = Some(val()?),
             "--room-password" => o.room_password = Some(val()?),
             "--skill" => o.skill = val()?,
+            "--style" => {
+                let v = val()?;
+                o.style = crate::style::Style::parse(&v)
+                    .ok_or_else(|| format!("--style: classic or human, not {v:?}"))?;
+            }
             "--prefix" | "--invite" | "--web" => {
                 return Err(format!(
                     "{flag} is gone: bots take a seat of the lobby's bot pool and need no account of their own"
@@ -246,6 +253,10 @@ pub fn bot_args(o: &Options, server: &str, label: &str, known: Option<&Path>) ->
         Some(n) => add("--filler", format!("={n}")),
         // LG-318: every seat of the pool has the prefix: a member without it is a person
         None => add("--filler", dc_wire::loginmods::POOL_NICK_PREFIX.to_string()),
+    }
+    // BOT-203: named only when it is not the default (a classic bot's command line is as it was)
+    if o.style.human() {
+        add("--style", o.style.name().to_string());
     }
     if let Some(t) = &o.room_title {
         add("--room-title", t.clone());
@@ -683,6 +694,12 @@ mod tests {
         let o = Options { follow: None, ..o };
         let a = bot_args(&o, "h:1", "seat1", None);
         assert!(a.windows(2).any(|w| w[0] == "--filler" && w[1] == "PoolBot"));
+        // BOT-203: the style is passed on only when it is not classic
+        assert!(!a.iter().any(|x| x == "--style"));
+        let human = parse_options(&args(&["--style", "human"])).unwrap();
+        let h = bot_args(&human, "h:1", "seat1", None);
+        assert!(h.windows(2).any(|w| w[0] == "--style" && w[1] == "human"));
+        assert!(parse_options(&args(&["--style", "fast"])).is_err());
         assert!(a
             .windows(2)
             .any(|w| w[0] == "--room-title" && w[1] == "fun"));

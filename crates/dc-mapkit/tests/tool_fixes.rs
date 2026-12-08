@@ -89,6 +89,7 @@ fn wedge(rises: Option<WedgeRise>, kind: SolidSpec, rot_y_deg: f32) -> Op {
         brush: None,
         ground: false,
         rises,
+        light: None,
     }
 }
 
@@ -140,6 +141,7 @@ fn rises_names_the_side_a_wedge_climbs_toward() {
                 group: None,
                 brush: None,
                 rises: None,
+                light: None,
             }],
         )
         .unwrap();
@@ -156,6 +158,7 @@ fn rises_names_the_side_a_wedge_climbs_toward() {
                 group: None,
                 brush: None,
                 rises: Some(rise),
+                light: None,
             }],
         )
         .unwrap();

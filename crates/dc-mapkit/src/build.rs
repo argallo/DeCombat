@@ -72,6 +72,13 @@ pub struct BuildStats {
     pub pieces: usize,
     #[serde(default)]
     pub composed_bytes: usize,
+    /// Corners of solids with `light: "match"` that took a ROM piece's light (MAP-128); not written when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub light_matched: usize,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -737,8 +744,47 @@ pub fn build_with_sources(
         stats.lightmap_pages = b.pages.len();
         stats.lightmap_bytes = b.pages.iter().map(Vec::len).sum();
     }
+    // DC-DEFAULT: MAP-127, MAP-128 a solid's own light, with the light of the ROM pieces round a matched one (read
+    // from this machine's ROM; a map that bakes lightmaps lights its solids there, `light.ignored` in validate)
+    let own_light = baked.is_none() && p.solids.iter().any(|s| s.light.is_some());
+    let mut piece_light = None;
+    let wanted = crate::solid_light::match_boxes(p);
+    if own_light && !wanted.is_empty() && !p.pieces.is_empty() {
+        if let Some(read) = rom_read.as_mut() {
+            match crate::solid_light::PieceLight::load(&p.pieces, &mut **read, &wanted) {
+                Ok(l) => piece_light = Some(l),
+                Err(e) => diags.warn(Code::LightUnmatched, "pieces", e),
+            }
+        }
+    }
+    let report_unmatched = |lit: &crate::solid_light::Lit, diags: &mut Diagnostics| {
+        for id in &lit.unmatched {
+            diags.push(
+                Diagnostic::new(
+                    Code::LightUnmatched,
+                    format!("solids.{id}"),
+                    format!("{id} has light \"match\" but no ROM piece surface facing its way lies within {} units of it (or the ROM is not at hand): it keeps the bake", crate::solid_light::MATCH_FAR),
+                )
+                .with_severity(crate::diag::Severity::Warning)
+                .with_fix("move it next to a piece's ground, or give it a value: light = 0.75 (dc-mapkit light <dir> --at x,y,z tells the ground's light)"),
+            );
+        }
+    };
     let (level_render, counts) = match &baked {
         Some(b) => worldgen::render_world_lit(&level.polys, b, &textures, &level.sky_faces),
+        None if own_light => {
+            let sources: Vec<&str> = level.poly_sources.iter().map(String::as_str).collect();
+            let lit = crate::solid_light::light_polys(
+                &level.polys,
+                &sources,
+                p,
+                &bake_in,
+                piece_light.as_ref(),
+            );
+            report_unmatched(&lit, &mut diags);
+            stats.light_matched += lit.matched_corners;
+            worldgen::render_world(&lit.polys, &lit.colours, &textures, false, &level.sky_faces)
+        }
         None => {
             let colours = bake::bake_polys(&bake_in, &level.polys);
             worldgen::render_world(&level.polys, &colours, &textures, false, &level.sky_faces)
@@ -782,15 +828,32 @@ pub fn build_with_sources(
         if let Some(inside) = worldgen::brush_render(b.role) {
             // DC-DEFAULT: MAP-96 the sky is not lit: baking it shaded each side of the box by the sun, and the
             // box's edges showed as a dark rectangle in the sky
+            let lit = (own_light && b.role != BrushRole::Sky).then(|| {
+                let sources = vec![b.name.as_str(); b.polys.len()];
+                crate::solid_light::light_polys(
+                    &b.polys,
+                    &sources,
+                    p,
+                    &bake_in,
+                    piece_light.as_ref(),
+                )
+            });
+            if let Some(l) = &lit {
+                report_unmatched(l, &mut diags);
+                stats.light_matched += l.matched_corners;
+            }
             let colours = if b.role == BrushRole::Sky {
                 b.polys
                     .iter()
                     .map(|q| vec![SKY_COLOUR; q.corners.len()])
                     .collect()
+            } else if let Some(l) = &lit {
+                l.colours.clone()
             } else {
                 bake::bake_polys(&bake_in, &b.polys)
             };
-            let (w, counts) = worldgen::render_world(&b.polys, &colours, &textures, inside, &[]);
+            let polys = lit.as_ref().map_or(&b.polys, |l| &l.polys);
+            let (w, counts) = worldgen::render_world(polys, &colours, &textures, inside, &[]);
             stats.vertices += counts.vertices;
             stats.triangles += counts.triangles;
             stats.sections += counts.sections;

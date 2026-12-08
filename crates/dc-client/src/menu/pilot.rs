@@ -21,6 +21,9 @@ pub enum PilotRoom {
         mode: Option<i32>,
         /// The map row picked in the waiting room's map list before the start (`None`: the room's map).
         map: Option<i32>,
+        /// The goal (in Fire Team the difficulty) picked in the waiting room's goal list after the map (`None`: the
+        /// room's goal; CLI-1971).
+        goal: Option<i32>,
         start_after: usize,
     },
     /// Join room `n` (or the first listed room) and get ready.
@@ -246,6 +249,9 @@ pub struct Pilot {
     /// The planned map is the room's (or was given up on); list openings so far.
     map_done: bool,
     map_tries: u32,
+    /// CLI-1971: the planned goal is the room's (or was given up on); list openings so far.
+    goal_done: bool,
+    goal_tries: u32,
     /// What the scripted player could not do as planned (also printed when it happens).
     pub warnings: Vec<String>,
     /// MAP-88: the entry to enter on the server screen (`None`: the screen's own highlighted row).
@@ -273,6 +279,8 @@ impl Pilot {
             mode_list_opened: false,
             map_done: false,
             map_tries: 0,
+            goal_done: false,
+            goal_tries: 0,
             warnings: Vec::new(),
             entry: None,
             gave_up: None,
@@ -594,6 +602,51 @@ impl Pilot {
         }
     }
 
+    /// The waiting room as host: opens the goal list and picks the planned goal until the room has it, as a player
+    /// chooses a Fire Team room's difficulty there.
+    // DC-DEFAULT: CLI-1971 (proposed) amends PILOT-2: after the map, the goal list (the host's 0x38c type 8); a goal
+    // the list does not offer is reported and the room keeps its own
+    fn pick_goal(&mut self, menu: &Menu, want: i32) -> Vec<MenuInput> {
+        if menu.data.room.goal == want {
+            self.goal_done = true;
+            return vec![];
+        }
+        match menu.dropdown() {
+            Some(d) if d.list == "goal" => match Pilot::pick_row(d, want) {
+                Some((v, picked)) => {
+                    if picked {
+                        self.since = Instant::now();
+                    }
+                    v
+                }
+                None => {
+                    self.goal_done = true;
+                    self.warn(format!(
+                        "goal {want} is not offered for the room's mode (the goal list has {:?}); the room keeps its goal",
+                        d.items
+                    ));
+                    Pilot::click(menu, super::room::CMD_GOAL)
+                }
+            },
+            Some(_) => vec![],
+            None if self.goal_tries < 4 => {
+                if self.goal_tries > 0 && self.since.elapsed() < Duration::from_secs(2) {
+                    return vec![];
+                }
+                self.goal_tries += 1;
+                Pilot::click(menu, super::room::CMD_GOAL)
+            }
+            None => {
+                self.goal_done = true;
+                self.warn(format!(
+                    "goal {want}: the room did not take it (goal {} after {} tries)",
+                    menu.data.room.goal, self.goal_tries
+                ));
+                vec![]
+            }
+        }
+    }
+
     fn room_step(&mut self, menu: &Menu) -> Vec<MenuInput> {
         // every planned match was played: the waiting room is only looked at
         if self.matches >= self.plan.matches {
@@ -608,6 +661,12 @@ impl Pilot {
             } if d.host() && !self.map_done => {
                 let want = *want;
                 self.pick_map(menu, want)
+            }
+            PilotRoom::Create {
+                goal: Some(want), ..
+            } if d.host() && !self.goal_done => {
+                let want = *want;
+                self.pick_goal(menu, want)
             }
             PilotRoom::Create { start_after, .. } => {
                 let others_ready = d

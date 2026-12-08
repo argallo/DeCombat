@@ -105,6 +105,7 @@ pub const STRUCTS: &[(&str, &str, Fields)] = &[
             ("faces", "{face: material id}", "per-face override: top, bottom, north (+z), south (-z), east (+x), west (-x), back, slope, side_<i> or side"),
             ("group", "text|null", "a free grouping name (prefab source, GUI selection)"),
             ("brush", "\"world_model\" | \"kill_volume\" | \"ladder\" | \"breakable\" | \"sky\" | \"blocker\" | null", "the brush role, or null for level geometry; a blocker is an invisible wall for players only (MAP-124)"),
+            ("light", "num | [r, g, b] | \"match\" | \"bake\" (optional)", "the solid's own light instead of the map's bake: a value or rgb 0..2 (1 = neutral) at every corner (MAP-127), or \"match\": each corner takes the light of the nearest ROM piece surface facing the same way, blended into the bake from 24 to 256 units (MAP-128); absent = the bake; ignored in a map that bakes lightmaps"),
         ],
     ),
     (
@@ -248,6 +249,7 @@ pub const OPS: &[(&str, &str, Fields)] = &[
             ("brush", "role|null", "world_model, kill_volume, ladder, breakable, sky, blocker, or null"),
             ("ground", "bool", "rest the bottom on the floor (default false)"),
             ("rises", "\"north\" | \"east\" | \"south\" | \"west\" | null", "a wedge only: which way it climbs (north is +z, east is +x), instead of rot_y_deg; size stays [width across, height, run along the slope]"),
+            ("light", "num | [r, g, b] | \"match\" | \"bake\" | null", "the solid's own light (MAP-127, MAP-128; default the bake)"),
         ],
     ),
     (
@@ -263,6 +265,7 @@ pub const OPS: &[(&str, &str, Fields)] = &[
             ("group", "text|null", "grouping name"),
             ("brush", "role|null", "brush role"),
             ("rises", "\"north\" | \"east\" | \"south\" | \"west\" | null", "a wedge only: which way it climbs, instead of rot_y_deg"),
+            ("light", "num | [r, g, b] | \"match\" | \"bake\" | null", "the solid's own light; \"bake\" goes back to the map's bake (MAP-127, MAP-128)"),
         ],
     ),
     (
@@ -622,7 +625,14 @@ mod tests {
                 }),
             ),
             ("MaterialFlags", keys(&MaterialFlags::default())),
-            ("Solid", keys(&Solid::default())),
+            (
+                "Solid",
+                // `light` is left out of the file when it is not set
+                keys(&Solid {
+                    light: Some(crate::project::SolidLight::Value(1.0)),
+                    ..Default::default()
+                }),
+            ),
             ("PrefabInstance", keys(&PrefabInstance::default())),
             ("Import", keys(&Import::default())),
             ("MapObject", keys(&MapObject::default())),

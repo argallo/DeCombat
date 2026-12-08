@@ -185,6 +185,22 @@ impl Game {
         if let Some(s) = field("cmt", 0).filter(|s| !s.is_empty()) {
             i.notice_body = s.into_bytes();
         }
+        // the co-op class's mode caption: the room line's `map` picture (the GMS objective row's `MapName`, a co-op
+        // score-board operation picture in the ROM's co-op rows); the client shows it on the co-op score panel and as
+        // the title of the result screen's co-op window
+        // SPEC: GAME_MESSAGES_2009_S2C.md §2.1.1 row a (class 5: `hud_coop_score` cshell+0x7b370, copied to the
+        // client shell's +0x16e61 by cshell+0x47120); FIRETEAM_2009.md §2.6 (cshell+0x132b80: the title picture)
+        // DC-DEFAULT: DSV-685 (proposed) which ROM value is the caption is ours (no 2009 server evidence)
+        if self.rules.mode_class == gs::MODE_COOP {
+            if let Some(s) = self
+                .room
+                .get("map")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                i.mode_caption = s.as_bytes().to_vec();
+            }
+        }
         if let Some(s) = field("large", 0).filter(|s| !s.is_empty()) {
             i.map_image_a = s.into_bytes();
         }

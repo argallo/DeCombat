@@ -1544,6 +1544,23 @@ mod tests {
         dir
     }
 
+    /// `rom_atlas.lua` needs a ROM, so it cannot run here (the test below leaves it out): this guards two settings a
+    /// world that wide needs. Its corridor spawns stand at the body's centre (53 over the floor point; a spot on the
+    /// floor put every corridor spawn 52 deep in its floor, `spawn.clear`), and its sky sits at infinity
+    /// (`sky_inner = 0`, MAP-126c: the default 0.9 makes a painted sky swim across 30,000 units).
+    #[test]
+    fn the_rom_atlas_example_spawns_at_the_body_centre_and_keeps_the_sky_at_infinity() {
+        let text = include_str!("../../../examples/mapkit/rom_atlas.lua").replace("\r\n", "\n");
+        assert!(text.contains("spots[#spots + 1] = { pa[1], pa[2] + 53, pa[3] }"));
+        assert!(text.contains("spots[#spots + 1] = { pb[1], pb[2] + 53, pb[3] }"));
+        assert!(!text.contains("spots[#spots + 1] = pa\n"));
+        let at = text
+            .find("map.settings{")
+            .expect("the example sets the world settings");
+        let settings = &text[at..(at + 300).min(text.len())];
+        assert!(settings.contains("sky_inner = 0"), "{settings}");
+    }
+
     /// The committed generators: each runs against the flat template, applies through the CLI path and validates
     /// without errors; running twice gives the same ops (determinism).
     #[test]

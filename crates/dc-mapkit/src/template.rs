@@ -125,6 +125,7 @@ fn solid(
         brush,
         ground,
         rises: None,
+        light: None,
     }
 }
 

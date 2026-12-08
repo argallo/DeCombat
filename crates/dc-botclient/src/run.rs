@@ -394,6 +394,8 @@ pub struct BotConfig {
     pub hit_node: u8,
     /// Human-like aiming level 0..=100 (`--skill`, default 50); `None` = instant aim (`--skill off`).
     pub skill: Option<u8>,
+    /// BOT-203: the play style (`--style <classic|human>`, default classic).
+    pub style: crate::style::Style,
     /// Host only: the kill goal set after creating the room.
     pub goal: Option<GoalChoice>,
     /// Host only: ask for Gun Game after creating the room (BOT-99; the lobby refuses it off a featured entry).
@@ -411,6 +413,9 @@ pub struct BotConfig {
     pub filler: Option<String>,
     /// BOT-102 `--room-title PART`: with `--room any`, only rooms whose title holds this text.
     pub room_title: Option<String>,
+    /// OPS-34 `--room wait`: logged in on the channel, in no room, until `match_wait` passes (the lobby that runs
+    /// the bot restarts it with a room number when a room wants it).
+    pub room_wait: bool,
     /// `--game <dir>`: the content profile of this run (`None` without the flag).
     // DC-DEFAULT: ENG-3 (proposed)
     pub game: Option<std::sync::Arc<dc_config::game::GameProfile>>,
@@ -451,6 +456,7 @@ impl BotConfig {
             grenade_chance: crate::grenade::CHANCE,
             hit_node: crate::shooter::DEFAULT_HIT_NODE,
             skill: Some(crate::skill::STANDARD_LEVEL),
+            style: crate::style::Style::default(),
             goal: None,
             gun_game: false,
             possession: false,
@@ -459,6 +465,7 @@ impl BotConfig {
             matches: 1,
             filler: None,
             room_title: None,
+            room_wait: false,
             game: None,
         }
     }
@@ -487,7 +494,7 @@ impl BotConfig {
             "shooter",
             json!({"shot_period_ms": self.fire_interval_ms, "throw_every_ms": self.throw_every_ms,
                    "grenade_chance": if skill.is_some() { self.grenade_chance } else { 0.0 },
-                   "hit_node": self.hit_node, "loadout": loadout,
+                   "hit_node": self.hit_node, "loadout": loadout, "style": self.style.name(),
                    "rom_weapons": rom.as_ref().map(|r| r.rows.len()), "cone_table": table.source,
                    "skill": skill.map(|s| json!({"level": s.level, "turn_deg_s": s.turn_deg_s,
                        "fire_tolerance_deg": s.fire_tolerance_deg, "reaction_ms": s.reaction_ms,
@@ -519,6 +526,7 @@ impl BotConfig {
                 0.0
             },
             table: Some(table),
+            style: self.style,
             ..ShooterConfig::default()
         })
     }
@@ -653,7 +661,8 @@ pub fn session_report(c: &BotSession) -> Value {
             "target_ups": s.stats.target_ups, "target_unseen": s.stats.target_unseen,
             "target_seen": s.stats.target_seen, "hunt_decisions": c.hunter.decisions, "hunt_flips": c.hunter.flips,
             "skill": s.config().skill.map(|k| k.level), "hit_claims": s.stats.hit_claims,
-            "miss_reports": s.stats.miss_reports, "reactions": s.stats.reactions, "bursts": s.stats.bursts})),
+            "miss_reports": s.stats.miss_reports, "reactions": s.stats.reactions, "bursts": s.stats.bursts,
+            "blind": {"shots": s.blind.shots, "aims": s.blind.aims, "walks": s.blind.walks}})),
     })
 }
 
@@ -726,6 +735,14 @@ pub fn run_bot(cfg: &BotConfig, rec: &Recorder) -> BotResult<Value> {
             lobby.join_room_no(*n, &cfg.password)?;
             timeline_team(&mut lobby, cfg, rec)?;
             lobby.ready()?;
+        }
+        RoomChoice::Any if cfg.room_wait => {
+            lobby.idle(cfg.match_wait)?;
+            return Err(crate::bot_err!(
+                "{} {:?}",
+                crate::lobby::NO_ROOM_PREFIX,
+                cfg.match_wait
+            ));
         }
         RoomChoice::Any => {
             lobby.set_filler(cfg.filler.clone());
@@ -881,6 +898,7 @@ fn play_match(
     gc.update_hz = cfg.update_hz;
     gc.load_ms = cfg.load_ms;
     gc.aim_quat = cfg.aim_quat;
+    gc.style = cfg.style;
     gc.idle_exit_ms = cfg.idle_exit.as_millis().min(u32::MAX as u128) as u32;
     gc.join_timeout_ms = cfg.join_timeout.as_millis().min(u32::MAX as u128) as u32;
     gc.respawn_after_ms = cfg

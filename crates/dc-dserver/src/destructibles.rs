@@ -292,6 +292,36 @@ pub fn destructible_world(w: &World<'_>) -> DestructibleWorld {
     d
 }
 
+/// The statements of each breakable's death command other than the `msg <name> on` statements the destructibles run
+/// themselves ([`switched_on`]), by breakable name; breakables whose command has no other statement are left out. A
+/// room whose world statements run hands them to its statement network at the death (DSV-743).
+// OBSERVED: the ROM Quarantine world's bar breakables (their death commands show the next bar stage with
+// `msg <name> (visible 1)` / `(solid 1)` and lock the elevator's switch box with `msg <box> lock`)
+// DC-DEFAULT: DSV-743 (proposed)
+pub fn death_statements(w: &World<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for o in &w.objects {
+        if o.role != Some(dc_world::ObjectRole::Breakable) || w.brush_of(o).is_none() {
+            continue;
+        }
+        let Some(cmd) = prop_text(o, PROP_DEATH_COMMAND) else {
+            continue;
+        };
+        let mut rest: Vec<u8> = Vec::new();
+        for st in cmd.split(|&b| b == b';' || b == b'\n' || b == b'\r') {
+            let (on, skipped) = switched_on(st);
+            if on.is_empty() && skipped > 0 {
+                rest.extend_from_slice(st.trim_ascii());
+                rest.push(b';');
+            }
+        }
+        if !rest.is_empty() {
+            out.push((o.name().map(<[u8]>::to_vec).unwrap_or_default(), rest));
+        }
+    }
+    out
+}
+
 /// A breakable brush is bound when the server created it in a state a player can hit (visible, solid or ray-hit).
 pub fn bindable(b: &BrushInfo) -> bool {
     b.class == BrushClass::Breakable && (b.visible || b.solid || b.rayhit)

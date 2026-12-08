@@ -386,3 +386,107 @@ pub fn reader() -> impl FnMut(&str) -> Result<Vec<u8>, String> {
         }
     }
 }
+
+/// A map placing `bytes` (a world of the user's ROM at `path`, read at run time) as its one piece; `k` picks the
+/// placement: even, the world's play area grown and kept whole with its sky; odd, a region a fifth smaller on each
+/// side with a cut through its middle, a fill floor, raised light and no blockers (the clipping, fill and light
+/// paths). `None` when the world does not parse or has no play area. For the ROM tests of the composer's callers.
+pub fn rom_piece_map(path: &str, bytes: &[u8], k: usize) -> Option<Vec<u8>> {
+    let w = crate::World::parse(bytes).ok()?;
+    let info = super::piece_info(&w);
+    let play = info.play?;
+    let floor_y = info.floor.unwrap_or(play.min[1]);
+    let offset = [20_000.0 - play.min[0], 0.0, -play.min[2]];
+    let mut piece = Piece {
+        name: "piece_1".into(),
+        world: path.to_string(),
+        sha256: dc_core::sha256_hex(bytes),
+        offset,
+        region: Aabb::new(
+            [
+                play.min[0] - 500.0,
+                play.min[1] - 800.0,
+                play.min[2] - 500.0,
+            ],
+            [
+                play.max[0] + 500.0,
+                play.max[1] + 800.0,
+                play.max[2] + 500.0,
+            ],
+        )
+        .translated(offset),
+        cuts: Vec::new(),
+        spawns: Spawns::Ffa,
+        items: true,
+        sky: true,
+        blockers: true,
+        fill: None,
+        min_light: 0,
+        drop_spawns: Vec::new(),
+    };
+    if k % 2 == 1 {
+        // a region a fifth smaller on each side, a cut through its middle, a fill floor, raised light, no blockers
+        let (lo, hi) = (play.min, play.max);
+        let d = [(hi[0] - lo[0]) * 0.2, 0.0, (hi[2] - lo[2]) * 0.2];
+        piece.region = Aabb::new(
+            [lo[0] + d[0], lo[1] - 800.0, lo[2] + d[2]],
+            [hi[0] - d[0], hi[1] + 800.0, hi[2] - d[2]],
+        )
+        .translated(offset);
+        let c = piece.region.centre();
+        piece.cuts = vec![Aabb::new(
+            [c[0] - 200.0, piece.region.min[1], c[2] - 200.0],
+            [c[0] + 200.0, piece.region.max[1], c[2] + 200.0],
+        )];
+        piece.sky = false;
+        piece.blockers = false;
+        piece.min_light = 48;
+        piece.fill = Some(super::Fill {
+            y: floor_y - 64.0,
+            texture: "fixture/sand".into(),
+            tile: 512.0,
+            color: [128.0, 120.0, 110.0],
+            surface: 9,
+        });
+    }
+    let floor = Face {
+        corners: vec![
+            [-100.0, -3000.0, -100.0],
+            [-100.0, -3000.0, 100.0],
+            [100.0, -3000.0, 100.0],
+            [100.0, -3000.0, -100.0],
+        ],
+        flags: 1,
+        texflags: 7,
+    };
+    let objects = vec![
+        SynthObject::dc(
+            "dc.world_settings",
+            "world_settings",
+            [0.0; 3],
+            [0.0; 3],
+            &[("far_z", SynthValue::Real(20_000.0))],
+        ),
+        piece.to_object(),
+    ];
+    Some(
+        SynthWorld {
+            info: b"rom compose lean test".to_vec(),
+            extent_min: [-200.0, -3100.0, -200.0],
+            extent_max: [200.0, -2900.0, 200.0],
+            tree_shape: vec![false],
+            models: vec![model("level", 0, [0.0; 3], std::slice::from_ref(&floor))],
+            objects,
+            grid_origin: [-200.0, -3100.0, -200.0],
+            grid_cell: [400.0, 200.0, 400.0],
+            grid_dims: [1, 1, 1],
+            grid_rgb: vec![60, 60, 60],
+            render: SynthRenderWorld {
+                blocks: vec![block(&[floor], b"fixture/grass")],
+                models: Vec::new(),
+            },
+            ..SynthWorld::default()
+        }
+        .build(),
+    )
+}

@@ -50,6 +50,8 @@ pub struct ResultRow {
     pub rank: u32,
     /// The record's `v64`, `v68`, `v6c`: the mission column (captures / returns in the flag classes).
     pub mission: [u8; 3],
+    /// Fire Team: the co-op columns (total combo, kill score, longest lifetime, total score; CLI-1970).
+    pub coop: crate::hud::coopresult::CoopRowValues,
 }
 
 /// What the result screen shows.
@@ -69,6 +71,15 @@ pub struct MatchResult {
     /// w1-result: the moment the 2009 result screen would fill its rows (its focus, the lobby location 0xb); its
     /// 60 s exit timer counts from here. `None`: from the moment the screen opens.
     pub filled_at: Option<Instant>,
+    /// The mode caption of the last 0x45 intro (a picture path): in class 5 the co-op window's title picture
+    /// (CLI-1970).
+    // SPEC: GAME_MESSAGES_2009_S2C.md §2.1.1 row a (copied to the client shell's +0x16e61)
+    // EVIDENCE: cshell+0x47120 (the copy), cshell+0x132b80 (class 5: window 1 control 1 takes the picture of +0x16e61)
+    pub operation: Option<String>,
+    /// Class 5: the result code of the last 0x46 co-op block (2 complete, 3 / 4 failed, 5 timed out); it picks the co-op
+    /// window's mark (CLI-1975).
+    // SPEC: GAME_MESSAGES_2009_S2C.md §2.1.2 (`stage`)
+    pub coop_stage: Option<u8>,
 }
 
 /// Mode classes that count round wins instead of kills.
@@ -111,6 +122,7 @@ impl MatchResult {
                     gp_bonus: sum.map_or(0, |x| x.gp_bonus),
                     rank: s.ranks.get(&r.pid).copied().unwrap_or(0),
                     mission: s.row_marks.get(&r.pid).map_or([0; 3], |m| m.mission),
+                    coop: s.coop_rows.get(&r.pid).copied().unwrap_or_default(),
                 }
             })
             .collect();
@@ -124,6 +136,8 @@ impl MatchResult {
             flag: screen.flag,
             value: screen.value,
             filled_at: None,
+            operation: s.intro_block.as_ref().and_then(|b| b.caption.clone()),
+            coop_stage: s.coop_stage,
         })
     }
 
@@ -150,7 +164,7 @@ impl MatchResult {
     // breaks the remaining ties
     pub fn rows_of(&self, team: u8) -> Vec<&ResultRow> {
         let mut v: Vec<&ResultRow> = self.rows.iter().filter(|r| r.team == team).collect();
-        Self::rank(&mut v);
+        Self::rank(&mut v, self.mode_class);
         v
     }
 
@@ -166,14 +180,21 @@ impl MatchResult {
     // EVIDENCE: cshell+0x137720 (single list: team != 0xff), cshell+0x137240 (the sort)
     pub fn ranking(&self) -> Vec<&ResultRow> {
         let mut v: Vec<&ResultRow> = self.rows.iter().filter(|r| r.team != 0xff).collect();
-        Self::rank(&mut v);
+        Self::rank(&mut v, self.mode_class);
         v
     }
 
-    fn rank(v: &mut [&ResultRow]) {
+    // CLI-1969: the flag classes rank by captures first (the board's order)
+    // CLI-1970: the record's +0x1f4 (the co-op total score; 0 in the other classes) after the captures, before the
+    // kills
+    // EVIDENCE: cshell+0x135dd0 (sort keys: row +0x58, +0x5c, then +0x70 = record +0x1f4 greater, then kills)
+    fn rank(v: &mut [&ResultRow], mode_class: Option<u8>) {
         v.sort_by(|a, b| {
-            b.kills
-                .cmp(&a.kills)
+            // the 2009 order: the flag classes' captures, then the total, then the kills
+            let caps = crate::hud::board::rank_order((0, a.mission), (0, b.mission), mode_class);
+            let total = b.coop.total.cmp(&a.coop.total);
+            caps.then(total)
+                .then(b.kills.cmp(&a.kills))
                 .then(a.deaths.cmp(&b.deaths))
                 .then(b.exp_gain.cmp(&a.exp_gain))
                 .then(a.pid.cmp(&b.pid))
@@ -226,6 +247,7 @@ impl MatchResult {
                 gp_bonus: 0,
                 rank: 0,
                 mission: [0; 3],
+                coop: Default::default(),
             };
         MatchResult {
             winner: 2,
@@ -242,6 +264,8 @@ impl MatchResult {
             flag: false,
             value: 2,
             filled_at: None,
+            operation: None,
+            coop_stage: None,
         }
     }
 }
@@ -300,6 +324,38 @@ mod tests {
         }
     }
 
+    /// CLI-1969: on a capture-the-flag result the player with the most captures leads, not the most kills; a team
+    /// deathmatch result keeps the kills order.
+    #[test]
+    fn ctf_scoreboard_ranks_by_captures_not_kills() {
+        let mut m = MatchResult::sample();
+        // team 2: Shooter 3 kills 0 captures, Runner 1 kill 2 captures
+        m.rows[2].mission = [0, 0, 1];
+        m.rows[3].mission = [0, 2, 0];
+        let names = |m: &MatchResult| -> Vec<String> {
+            m.rows_of(2).iter().map(|r| r.name.clone()).collect()
+        };
+        assert_eq!(names(&m), ["Shooter", "Runner"], "TDM: kills lead");
+        for class in [7, 8] {
+            m.mode_class = Some(class);
+            assert_eq!(
+                names(&m),
+                ["Runner", "Shooter"],
+                "class {class}: captures lead"
+            );
+        }
+        // equal captures: the kills decide
+        m.rows[2].mission = [0, 2, 0];
+        assert_eq!(names(&m), ["Shooter", "Runner"]);
+        // CLI-1970: the 2009 order puts the captures before the total score, the total before the kills
+        m.rows[2].mission = [0, 0, 1];
+        m.rows[2].coop.total = 50;
+        assert_eq!(names(&m), ["Runner", "Shooter"], "captures before the total");
+        m.rows[2].mission = [0, 2, 0];
+        m.rows[3].coop.total = 60;
+        assert_eq!(names(&m), ["Runner", "Shooter"], "the total before the kills");
+    }
+
     #[test]
     fn the_result_comes_from_the_match_inputs_and_only_after_0x3f() {
         let mut s = HudState::default();
@@ -315,6 +371,7 @@ mod tests {
                 round_secs: 0,
                 win_team: 2,
                 wins: [0, 1],
+                coop: None,
             },
             HudEvent::Summary(SummaryRow {
                 pid: 0,

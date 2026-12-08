@@ -239,6 +239,16 @@ pub fn run(args: Args) -> i32 {
     for n in &args.config_notes {
         sink.log(&format!("dc-dserver: config: {n}"));
     }
+    // DSV-671: the recorder said once at the start (it is on only with a folder)
+    if let Some(r) = args.server.record.as_ref() {
+        sink.log(&format!(
+            "dc-dserver: match recorder ON: one file per match in {} ({} samples a second; caps {} MiB in all, {} MiB a file; in-game names only, no accounts, addresses or chat)",
+            r.dir.display(),
+            r.sample_hz,
+            r.max_total_bytes >> 20,
+            r.max_file_bytes >> 20
+        ));
+    }
     // ENG-3: the content profile named by -game (none: nothing logged, nothing changed)
     if let Some(g) = &args.game {
         sink.log(&format!("dc-dserver: {}", g.summary()));

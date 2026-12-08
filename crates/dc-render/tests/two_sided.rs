@@ -254,6 +254,7 @@ fn empty_mesh() -> SceneMesh {
             width: 1,
             height: 1,
             rgba: vec![200, 150, 100, 255],
+            layers: None,
         }],
         ..SceneMesh::default()
     }

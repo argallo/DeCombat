@@ -218,6 +218,18 @@ impl LoadedWorld {
 /// Parses world bytes into what the bot keeps (box, collision, spawn count).
 // SPEC: FMT_DAT85.md §4 (extents), §5.2 / §9.1 (collision through dc-sim), §6.2 (player spawn role)
 pub fn world_from_bytes(name: &str, data: &[u8]) -> Result<LoadedWorld, String> {
+    let sha16 = dc_rez::dc_rom::sha256_hex(data)[..16].to_string();
+    world_from_bytes_as(name, data, data.len(), sha16)
+}
+
+/// [`world_from_bytes`] for a world held without its render section: `size` is the whole file's length and
+/// `sha16` names the world ([`load_world_file`]).
+fn world_from_bytes_as(
+    name: &str,
+    data: &[u8],
+    size: usize,
+    sha16: String,
+) -> Result<LoadedWorld, String> {
     let w = World::parse_with(data, ParseOptions { render: false })
         .map_err(|e| format!("world parse: {e}"))?;
     // BOT-110: every linked model (doors and switches too) is in the set; the server's objects switch them
@@ -284,8 +296,8 @@ pub fn world_from_bytes(name: &str, data: &[u8]) -> Result<LoadedWorld, String> 
         .collect();
     Ok(LoadedWorld {
         listed: name.to_string(),
-        size: data.len(),
-        sha16: dc_rez::dc_rom::sha256_hex(data)[..16].to_string(),
+        size,
+        sha16,
         extents: ExtentBox {
             min: w.extent_min,
             max: w.extent_max,
@@ -427,9 +439,21 @@ pub fn encloses_space(m: &dc_world::BspModel<'_>) -> bool {
 // DC-DEFAULT: MAP-116
 pub fn load_world_file(path: &Path, rom: Option<&Path>) -> Result<LoadedWorld, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let data = dc_world::compose::compose_with_rom(data, rom.map(dc_rez::RezVfs::new).as_deref())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    world_from_bytes(&path.display().to_string(), &data)
+    // the digest names the file as given; the bot never draws, so the composer leaves the render section out (the
+    // bytes before it are the client's, and `size` stays the whole file's length)
+    let sha16 = dc_rez::dc_rom::sha256_hex(&data)[..16].to_string();
+    let world = dc_world::compose::compose_with_rom_options(
+        data,
+        rom.map(dc_rez::RezVfs::new).as_deref(),
+        dc_world::compose::ComposeOptions { render: false },
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    world_from_bytes_as(
+        &path.display().to_string(),
+        &world.bytes,
+        world.full_len,
+        sha16,
+    )
 }
 
 /// The file of a community map's announce (`@mod:<id>/<path>`) under a folder of unpacked packs (`<folder>/<any

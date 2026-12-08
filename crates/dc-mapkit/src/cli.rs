@@ -367,6 +367,14 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("light")
+                .about("the light of the ROM piece surface nearest a point (what light \"match\" reads there), and the map's own bake there, to set a solid's light by hand (MAP-127, MAP-128)")
+                .arg(dir_arg())
+                .arg(opt("rom", "ROM folder (the pieces are read from it)"))
+                .arg(opt("at", "x,y,z: the point").allow_hyphen_values(true).required(true))
+                .arg(opt("normal", "x,y,z: the way the surface faces (default 0,1,0: a floor)").allow_hyphen_values(true)),
+        )
+        .subcommand(
             Command::new("walk")
                 .about("walk the map offline with the game's own movement and collision: routes (reached, died, stuck), a --survey for holes and kill floors, --reach for traps and deadly moves, or --sight for spawn sight lines")
                 .arg(dir_arg())
@@ -895,6 +903,7 @@ fn dispatch(verb: &str, m: &ArgMatches, err: &mut dyn Write) -> Result<Outcome, 
             Ok(Outcome::new(serde_json::to_value(&r).expect("json"), text))
         }
         "walk" => verb_walk(m),
+        "light" => verb_light(m),
         // `mcp` is served by `run_cli` before dispatch (no envelope after the session).
         "gui" => verb_gui(m, err),
         other => Err(Diagnostics::one(Diagnostic::new(
@@ -1141,6 +1150,66 @@ fn verb_build(m: &ArgMatches) -> Result<Outcome, Diagnostics> {
 
 /// `walk <dir> (--from x,y,z --to x,y,z | --routes FILE | --survey [--box ..] [--step N] | --reach [--box ..]
 /// [--step N] [--seed x,y,z | --seed-piece ID] [--nodes FILE])` (DC-DEFAULT: MAP-119, MAP-122).
+fn verb_light(m: &ArgMatches) -> Result<Outcome, Diagnostics> {
+    let bad =
+        |path: &str, msg: String| Diagnostics::one(Diagnostic::new(Code::OpInvalid, path, msg));
+    let text = |k: &str| m.get_one::<String>(k).cloned();
+    let at =
+        crate::walk::parse_point(&text("at").unwrap_or_default()).map_err(|e| bad("--at", e))?;
+    let normal = match text("normal") {
+        Some(n) => crate::walk::parse_point(&n).map_err(|e| bad("--normal", e))?,
+        None => [0.0, 1.0, 0.0],
+    };
+    let dir = dir_of(m);
+    let (p, h) = Project::open(&dir)?;
+    let flag = text("rom").map(PathBuf::from);
+    let rom = if p.pieces.is_empty() {
+        None
+    } else {
+        romlist::discover_rom(flag.as_deref()).map(|(path, _)| path)
+    };
+    if !p.pieces.is_empty() && rom.is_none() {
+        return Err(Diagnostics::one(Diagnostic::new(
+            Code::RomMissing,
+            "pieces",
+            "the pieces' light is read from the ROM (--rom, CA_ROM, <profile>/mapkit.toml)",
+        )));
+    }
+    let vfs = rom.as_deref().map(dc_rez::RezVfs::new);
+    let mut read = vfs.as_deref().map(dc_world::compose::rom_reader);
+    let r = crate::solid_light::light_at(
+        &p,
+        &h,
+        at,
+        normal,
+        read.as_mut()
+            .map(|r| r as &mut dc_world::compose::RomRead<'_>),
+    )
+    .map_err(|e| Diagnostics::one(Diagnostic::new(Code::RomRead, "pieces", e)))?;
+    let fmt = |v: [f32; 3]| format!("{:.3}, {:.3}, {:.3}", v[0], v[1], v[2]);
+    let text = match &r.piece {
+        Some(pc) => format!(
+            "piece {} ({}) {:.1} units away: light {} (bytes {:?}); the bake here: {}",
+            pc.id,
+            if pc.lightmap {
+                "lightmap"
+            } else {
+                "vertex colour"
+            },
+            pc.dist,
+            fmt(pc.light),
+            pc.bytes,
+            fmt(r.bake)
+        ),
+        None => format!(
+            "no ROM piece surface facing that way within {} units; the bake here: {}",
+            crate::solid_light::MATCH_FAR,
+            fmt(r.bake)
+        ),
+    };
+    Ok(Outcome::new(serde_json::to_value(&r).expect("json"), text))
+}
+
 fn verb_walk(m: &ArgMatches) -> Result<Outcome, Diagnostics> {
     use crate::reach::{ReachJob, Seed, REACH_STEP};
     use crate::walk::{self, Job, WalkOptions, WalkRequest};

@@ -275,6 +275,15 @@ world is parsed once per map into an `Arc<CollisionWorld>` and an `Arc<NavGraph>
 > Slice 1 as built (2026-11-05, DC_DEFAULTS FT-S11): the AI use the bots' navigation grid (`dc-nav`, the lattice of
 > 4 below, grown on demand between each AI and its target) over the level model, not the ROM volumes yet; the
 > blocker polygons are player clips and do not stop them. The volumes of 1-3 stay the plan for slice 2.
+>
+> Areas (2026-12-07, DC_DEFAULTS DSV-681 / DSV-682): the grid also walls the world's shut navigation gates (message
+> doors until fully open, models a statement makes solid while solid), keeps out of the kill volumes still on and
+> of the AI volumes the statements disabled, and is made again when one of these changes (Cabin Fever's basement
+> opens at round 11, its upstairs at round 16).
+>
+> Blackout (2026-12-07, DSV-683): the round world's later rounds close a player-used fuse box by a delayed message;
+> its commands switch two light groups, which the server keeps as state only (no 2009 message for a light group is
+> known, so a client shows no blackout yet); a player's use key opens the box and restores them.
 
 **Source: the ROM navigation volumes when the world has them** (both co-op worlds do, F9); a baked grid otherwise
 (synthetic worlds, other ROM maps used by a mod for co-op, mod maps).

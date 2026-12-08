@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::game::record::RecordOptions;
 use crate::gs::BodySpec;
 use crate::objects::PosForm;
 use crate::session::{RemoteConsole, ServerTuning};
@@ -44,6 +45,8 @@ pub struct Args {
     pub ignored: Vec<String>,
     /// What the config layer set (for the start-up log).
     pub config_notes: Vec<String>,
+    /// The match recorder's caps in MiB (all files, one file; 0 = the default), DSV-673.
+    pub record_caps_mb: (u64, u64),
 }
 
 impl Default for Args {
@@ -63,8 +66,32 @@ impl Default for Args {
             server: ServerTuning::default(),
             ignored: Vec::new(),
             config_notes: Vec::new(),
+            record_caps_mb: (0, 0),
         }
     }
+}
+
+/// DSV-671: the recorder's folder: an absolute path (made by the recorder when missing). An empty or relative one
+/// is refused: the server then runs without recording.
+pub fn record_dir(v: Option<&str>) -> Result<PathBuf, String> {
+    let v = v
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or("no folder given")?;
+    let p = PathBuf::from(v);
+    if !p.is_absolute() {
+        return Err(format!("{v:?} is not an absolute path"));
+    }
+    if p.is_file() {
+        return Err(format!("{v:?} is a file"));
+    }
+    Ok(p)
+}
+
+/// DSV-673: the caps onto the recorder's options (after the flags and the config layer).
+fn finish_record(a: &mut Args) {
+    let (total, file) = a.record_caps_mb;
+    a.server.record = a.server.record.take().map(|r| r.with_caps_mb(total, file));
 }
 
 /// Usage text.
@@ -204,6 +231,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                         .push(format!("-tick {hz} (not one of 10/20/30/60; used anyway)"));
                 }
                 a.server.tick_hz = hz;
+            }
+            // DC-DEFAULT: DSV-671 (proposed; OWNER REQUEST 2026-12-07) the match recorder only with a folder; a bad
+            // value never stops the server, it runs without recording
+            "recorddir" => match record_dir(value().as_deref()) {
+                Ok(dir) => a.server.record = Some(RecordOptions::new(dir)),
+                Err(why) => {
+                    a.server.record = None;
+                    a.ignored.push(format!("-recorddir: {why}: not recording"));
+                }
+            },
+            // DC-DEFAULT: DSV-673 (proposed) the caps in MiB
+            "recordmaxmb" | "recordfilemb" => {
+                let v = value();
+                match v
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(|x| x.parse::<u64>().ok())
+                {
+                    Some(n) if n > 0 && f == "recordmaxmb" => a.record_caps_mb.0 = n,
+                    Some(n) if n > 0 => a.record_caps_mb.1 = n,
+                    _ => a.ignored.push(format!(
+                        "-{f} {}: not a whole number above 0 (the default kept)",
+                        v.unwrap_or_default()
+                    )),
+                }
             }
             "roundsecs" => a.server.game.round_secs = Some(num("-roundsecs", value())?),
             "goal" => a.server.game.goal = Some(num("-goal", value())?),
@@ -592,6 +644,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     if a.world.is_none() && a.world_file.is_none() {
         return Err("no world: pass -world (with CA_ROM) or -worldfile".into());
     }
+    finish_record(&mut a);
     Ok(a)
 }
 
@@ -769,6 +822,35 @@ pub fn parse_with_env<I: IntoIterator<Item = String>>(
             "dserver.echo_own_rotation = true (the own object never gets a rotation echo)".into(),
         );
     }
+    // DSV-671, DSV-673: the match recorder's folder and caps (`DC_DSERVER__RECORD_DIR=<folder>` turns it on)
+    if !flag(&["recorddir"]) && ex.has("dserver.record_dir") {
+        match record_dir(Some(&cfg.dserver.record_dir)) {
+            Ok(dir) => {
+                notes.push(format!(
+                    "match recorder on in {} (dserver.record_dir)",
+                    dir.display()
+                ));
+                a.server.record = Some(RecordOptions::new(dir));
+            }
+            // an empty key is the default: off, nothing to say
+            Err(_) if cfg.dserver.record_dir.trim().is_empty() => a.server.record = None,
+            Err(why) => {
+                a.server.record = None;
+                a.ignored
+                    .push(format!("dserver.record_dir: {why}: not recording"));
+            }
+        }
+    }
+    if !flag(&["recordmaxmb"]) && ex.has("dserver.record_max_mb") && cfg.dserver.record_max_mb > 0 {
+        a.record_caps_mb.0 = u64::from(cfg.dserver.record_max_mb);
+    }
+    if !flag(&["recordfilemb"])
+        && ex.has("dserver.record_file_mb")
+        && cfg.dserver.record_file_mb > 0
+    {
+        a.record_caps_mb.1 = u64::from(cfg.dserver.record_file_mb);
+    }
+    finish_record(&mut a);
     // [combat] (DSV-30, DSV-34 proposed): the keys the file or the environment names go onto the tuning first, then
     // the command line's `-combat key=value` (and `-damage`) are applied again on top: flag > env > file > default
     // DC-DEFAULT: DSV-30 (proposed) the damage multipliers are config keys, set by `[combat]` or `-combat`

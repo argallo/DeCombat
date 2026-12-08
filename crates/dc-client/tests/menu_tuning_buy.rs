@@ -116,6 +116,7 @@ fn rom_a_mod_bought_on_modification_is_attached_to_the_shown_weapon() {
             title: "mod buy".into(),
             mode: None,
             map: None,
+            goal: None,
             start_after: 2,
         },
         matches: 1,

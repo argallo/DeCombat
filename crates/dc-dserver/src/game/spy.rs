@@ -627,6 +627,7 @@ impl Game {
         let Some(n) = self.spy.carried.remove(&pid).filter(|n| *n > 0) else {
             return;
         };
+        self.record_spy_act(super::record::act::INTEL_DROPPED, pid, now); // DSV-720
         let at = self.players.get(&pid).map_or(self.centre, |p| p.pos);
         // the cases lie on the floor below the body (a spy who fell in the air drops them to the ground), at a
         // standing player's centre height like the placed ones, so the touch window of DSV-391 holds for them too
@@ -757,6 +758,7 @@ impl Game {
     // DC-DEFAULT: DSV-323 (proposed, amends DSV-233, playtest report "captured all 5 intel but did not become the super
     // spy or trigger the upload station") the agent at the last seized case; the upload is stage 2's goal
     fn spy_become_agent(&mut self, pid: u8, now: Millis) {
+        self.record_spy_act(super::record::act::AGENT, pid, now); // DSV-720
         self.spy.phase = PHASE_AGENT;
         self.spy.agent = Some(pid);
         let secs = self.spy.gms.stage2_secs;
@@ -783,6 +785,8 @@ impl Game {
         // DC-DEFAULT: DSV-451 (proposed, amended 2026-10-30) the agent's health and armour (`spy.agent_*`), both full
         let (health, armor) = (self.cfg.agent_health, self.cfg.agent_armor);
         self.spy_vitals(pid, health, Some(armor), true);
+        // DC-DEFAULT: DSV-658 (proposed) the agent's new body gets a spawn window (DSV-63 notes, DSV-156 shield)
+        self.spawn_note_start(pid, now);
         self.spy_counts();
         self.log(format!(
             "spy: client {pid} holds every intel: the agent, stage 2 for {secs} s"
@@ -806,6 +810,8 @@ impl Game {
         self.spy.winner = Some(a);
         let team = self.players.get(&a).map_or(SPIES, |p| p.team);
         self.log(format!("spy: the agent (client {a}) completed the mission"));
+        self.record_spy_act(super::record::act::UPLOAD, a, now); // DSV-720
+        self.record_round_end(team, super::record::act::UPLOAD, now);
         self.end_round(now, team);
     }
 
@@ -843,6 +849,7 @@ impl Game {
         }
         self.spy.hunters_won = true;
         self.log("spy: the agent fell, the hunters win".into());
+        self.record_round_end(HUNTERS, super::record::act::AGENT_DOWN, now); // DSV-720
         self.end_round(now, HUNTERS);
     }
 
@@ -1103,11 +1110,17 @@ impl Game {
                 };
                 self.add_points(pid, POINTS_INTEL);
                 self.spy_team(pid, SPIES, n);
+                if n == 1 {
+                    // DC-DEFAULT: DSV-658 (proposed, player report "Spy in SpyHunt doesn't get Spawn Shield") a
+                    // hunter who becomes a spy gets a spawn window like a spawn (DSV-63 notes, DSV-156 shield)
+                    self.spawn_note_start(pid, now);
+                }
                 self.spy_counts();
                 self.log(format!(
                     "spy: client {pid} seized intel ({n} of {})",
                     self.spy.gms.total
                 ));
+                self.record_spy_act(super::record::act::INTEL_TAKEN, pid, now);
                 // DSV-392: no points goal here; the spy with every case is the agent (the Super Spy)
                 if n >= self.spy.gms.total {
                     self.spy_become_agent(pid, now);

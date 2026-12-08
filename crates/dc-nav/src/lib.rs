@@ -192,6 +192,10 @@ struct Node {
     expanded: bool,
 }
 
+/// BOT-225: a leave goal given up leaves out the nodes this near it (flat) for the next one.
+// DC-DEFAULT: BOT-225 (proposed)
+pub const CLEAR_SKIP: f32 = 96.0;
+
 /// The grid of one world for one body size.
 pub struct NavGrid {
     world: Arc<CollisionWorld>,
@@ -1644,6 +1648,32 @@ impl NavGrid {
             .map(|x| [x.2.x, x.2.y, x.2.z])
     }
 
+    /// BOT-225: whether the standing body at `p` touches a volume that hurts (the grid's hazard volumes).
+    pub fn hurts(&self, p: [f32; 3]) -> bool {
+        !self.hazard.is_empty() && self.in_hazard(V3::new(p[0], p[1], p[2]))
+    }
+
+    /// BOT-225: the place to leave a hurting volume for: of the known nodes within `within` units (flat) of `p` that
+    /// are no pit and whose standing body touches no hazard volume at all, the one with the least flat distance plus
+    /// twice the height difference, leaving out the nodes within [`CLEAR_SKIP`] of a place in `skip` (a goal given
+    /// up). [`Self::safe_node`] also takes a node inside a volume (BOT-154 keeps nodes there), so a bot hurt in a
+    /// strip of gas walked to the node beside it, still in the gas, and stood there until it died.
+    // DC-DEFAULT: BOT-225 (proposed)
+    pub fn clear_node(&self, p: [f32; 3], within: f32, skip: &[[f32; 3]]) -> Option<[f32; 3]> {
+        let c = V3::new(p[0], p[1], p[2]);
+        let skipped = |q: V3| {
+            skip.iter()
+                .any(|s| flat(q, V3::new(s[0], s[1], s[2])) <= CLEAR_SKIP)
+        };
+        self.nodes
+            .iter()
+            .filter(|(k, n)| flat(n.pos, c) <= within && !self.in_pit(k))
+            .filter(|(_, n)| !self.in_hazard(n.pos) && !skipped(n.pos))
+            .map(|(k, n)| (flat(n.pos, c) + 2.0 * (n.pos.y - c.y).abs(), *k, n.pos))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|x| [x.2.x, x.2.y, x.2.z])
+    }
+
     /// Whether a ray from `a` reaches `b` through the world.
     fn sees(&self, a: V3, b: V3) -> bool {
         self.world.ray(a, b).is_none_or(|h| h.t >= 0.999)
@@ -2272,6 +2302,50 @@ mod tests {
             );
             assert!(nav.seed([0.0, 40.0, 800.0]), "the floor");
         }
+    }
+
+    /// BOT-225: a bot in a strip of gas (x -100..300 over a plain floor) leaves for a node outside every hurting
+    /// volume; the plain safe node beside it lies in the gas. A leave goal given up is not picked again.
+    #[test]
+    fn the_leave_goal_lies_outside_every_hurting_volume() {
+        let floor = vec![solid_box([-5000.0, -64.0, -5000.0], [5000.0, 0.0, 5000.0])];
+        let world = Arc::new(CollisionWorld::from_parts(floor, &[]));
+        let gas = ConvexVolume::from_box(
+            V3::new(-100.0, -10.0, -2000.0),
+            V3::new(300.0, 96.0, 2000.0),
+        );
+        let mut nav = NavGrid::new(world, [16.0, 40.0, 16.0]).with_hazard_volumes(vec![gas]);
+        let at = [0.0, 40.0, 0.0];
+        assert!(nav.seed(at));
+        grow(&mut nav, 80_000, None);
+        assert!(nav.hurts(at), "the bot stands in the gas");
+        let plain = nav.safe_node(at, 900.0).expect("a safe node");
+        assert!(
+            nav.hurts(plain),
+            "the plain safe node is in the gas: {plain:?}"
+        );
+        let out = nav.clear_node(at, 900.0, &[]).expect("a clear node");
+        assert!(!nav.hurts(out), "{out:?}");
+        // the gas edge nearest the bot is the west one (x -100, 100 away; the east one is 300 away)
+        assert!(out[0] < -100.0 - 15.0 && out[0] > -220.0, "{out:?}");
+        let next = nav
+            .clear_node(at, 900.0, &[out])
+            .expect("the next clear node");
+        assert!(
+            !nav.hurts(next) && flat(V3::from_array(next), V3::from_array(out)) > CLEAR_SKIP,
+            "{next:?}"
+        );
+        // no clear node within reach: none
+        assert_eq!(nav.clear_node(at, 50.0, &[]), None);
+        // a world without hurting volumes: nothing hurts
+        assert!(!NavGrid::new(
+            Arc::new(CollisionWorld::from_parts(
+                vec![solid_box([-500.0, -64.0, -500.0], [500.0, 0.0, 500.0])],
+                &[]
+            )),
+            [16.0, 40.0, 16.0]
+        )
+        .hurts(at));
     }
 
     /// A floor at y = 0 with a crate (x -100..100, z 1000..1200, 100 high) and a pit (x 500..700, z 500..700, its

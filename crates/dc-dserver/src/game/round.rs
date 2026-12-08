@@ -93,8 +93,27 @@ impl Game {
             // SPEC: FIRETEAM_2009.md §2.6 (class-5 block: stage banner and six values), §2.2 row 4 (timer frozen)
             // DC-DEFAULT: FT-15 (proposed) 0xd7 sub 4 [0][0] at the end
             let c = self.coop_result(now);
+            // DC-DEFAULT: DSV-670 (proposed) 0x48 closes the client's result panel (DISASM cshell+0x4ab38): the summary
+            // set waits until the panel opened and showed every row
+            let opens = if c.stage == 2 {
+                c.panel_ms
+            } else {
+                super::coop::DEFAULT_PANEL_MS
+            };
+            self.end_hold_ms = self
+                .end_hold_ms
+                .max(opens.saturating_add(super::coop::COOP_PANEL_SPAN_MS));
             self.broadcast(&gs::coop_round_clock(false, 0));
-            self.broadcast(&gs::round_result_coop(pause, win as i8, wins_before, &c));
+            // DC-DEFAULT: DSV-694 (proposed; amends FT-S8) the 0x46 `win_team` of a co-op room carries the result code
+            // (2 complete, 3 failed, 5 timed out) as the co-op block's `stage` does: the 2009 result screen picks its
+            // co-op mark from a winner value by exactly those codes (EVIDENCE cshell+0x1326b0, class 5) and the 0x46
+            // class-5 branch uses `win_team` for nothing else (GAME_MESSAGES_2009_S2C.md §2.1.2)
+            self.broadcast(&gs::round_result_coop(
+                pause,
+                c.stage as i8,
+                wins_before,
+                &c,
+            ));
         } else {
             // DC-DEFAULT: DSV-147 (proposed) the clan TDM halves carry the team kills in the win counters, so the
             // client's match-over guard (a counter equal to `round_limit` = goal) keeps the picture off at the goal
@@ -256,6 +275,8 @@ impl Game {
                 _ => "2",
             }
         ));
+        // DC-DEFAULT: DSV-720 (proposed) the recorder's round end reason
+        self.record_round_end(win, "eliminated", now);
         self.end_round(now, win);
     }
 
@@ -437,7 +458,7 @@ impl Game {
     // SPEC: REFERENCE_FINDINGS_botduel.md F7 (0x47 [0], 0x6b x 2, 0x65 x 2, 0x48 [3]; REFERENCE); CAPTURE_tdm2 §2.5 (0x65 with
     // the character `objref16`); GAME_MESSAGES_2009_S2C.md §3.4
     // DC-DEFAULT: DC-KILL-5 (proposed) the refresh before 0x65; CD-54 (approved) the lobby's gains; DSV-35 (proposed)
-    fn summary_set(&mut self) {
+    fn summary_set(&mut self, end: Millis) {
         let mc = self.rules.mode_class;
         self.broadcast(&gs::round_objects_end(ROUND_OBJECTS_END_VALUE));
         let infos: Vec<gs::PlayerInfo> = self
@@ -468,7 +489,7 @@ impl Game {
                     exp_bonus: gain.map_or(0, |g| g.2),
                     gp_gain: gain.map_or(TODO_SUMMARY_GAINS, |g| g.1),
                     gp_bonus: gain.map_or(0, |g| g.3),
-                    coop: self.coop_summary(p.pid),
+                    coop: self.coop_summary(p.pid, end),
                 }
             })
             .collect();
@@ -498,6 +519,7 @@ impl Game {
                 // project decision: the scoreboard set follows the result after `timeout_hold_ms` (0: the
                 // same tick) when the clock ran out; DC-DEFAULT: DSV-35 (amendment, proposed)
                 let hold = self.cfg.timeout_hold_ms;
+                self.record_round_end(win, "time", now);
                 self.end_round_with(now, win, hold, false);
             }
         }
@@ -551,7 +573,7 @@ impl Game {
             }
             let gone = since(now, at);
             if stage == 0 && gone >= p1 {
-                self.summary_set();
+                self.summary_set(at);
                 self.phase = RoundPhase::Over {
                     at,
                     win,
@@ -616,6 +638,7 @@ impl Game {
                 ));
                 // DC-DEFAULT: GMD-22 (staged) in a round mode the emptied team forfeits the match
                 let hold = self.cfg.end_pause_ms.0;
+                self.record_round_end(other as u8 + 1, "forfeit", now);
                 self.end_round_with(now, other as u8 + 1, hold, true);
                 return;
             }

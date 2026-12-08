@@ -173,6 +173,11 @@ pub mod key {
     // OBSERVED: ROM table key WEAPONS.TXT [Weapon<n>] DotSightName (a HUD picture on the knife rows)
     // DISASM: cshell+0x17c14e (`DotSightName` -> row +0xc8)
     pub const DOT_SIGHT: &str = "DotSightName";
+    // OBSERVED: ROM table keys WEAPONS.TXT [Ammo<n>] DamageMovePenalty, DamageMovePenaltyDuration (read at run time)
+    // EVIDENCE: cshell+0x174d30 (the ammunition row reader: `DamageMovePenalty` -> row +0xe0, `DamageMovePenaltyDuration`
+    // -> row +0xe4)
+    pub const MOVE_PENALTY: &str = "DamageMovePenalty";
+    pub const MOVE_PENALTY_SECS: &str = "DamageMovePenaltyDuration";
     // OBSERVED: ROM table keys WEAPONS.TXT [Weapon<n>] SubControlWeaponID, SubControlleeWeaponID (the claymore row names
     // its controller, the controller row the claymore)
     // DISASM: cshell+0x17d140 (`SubControlWeaponID` -> row +0x224, default -1), cshell+0x17d155
@@ -330,6 +335,9 @@ pub struct WeaponTable {
     pub mod_info: BTreeMap<u16, crate::zoom::ModInfo>,
     /// The mod models and muzzle effects of the mod and weapon rows ([`crate::attach`]).
     pub attach: crate::attach::AttachTable,
+    /// The hit stop of each `[Ammo<n>]` row: (`DamageMovePenalty`, `DamageMovePenaltyDuration` in seconds), the
+    /// knockback strength and length an infected victim's own client starts on a 0x74 naming the row (CLI-1990).
+    pub move_penalty: BTreeMap<u16, (f32, f32)>,
     /// The weapon document the table was built from, for [`WeaponTable::apply_content`] (empty for a table not made
     /// by [`WeaponTable::from_doc`]).
     pub source: std::sync::Arc<ButeDoc>,
@@ -397,7 +405,15 @@ impl WeaponTable {
             .map(|s| numbered(s, key::IDENT_NAME, 16))
             .unwrap_or_default();
         let mut ammo: BTreeMap<String, (u16, Option<u32>, Option<u32>)> = BTreeMap::new();
+        let mut move_penalty = BTreeMap::new();
         for (name, sec) in doc.iter() {
+            if let Some(n) = index_of(name, "Ammo") {
+                let strength = num(sec.get(key::MOVE_PENALTY)).unwrap_or(0.0);
+                let secs = num(sec.get(key::MOVE_PENALTY_SECS)).unwrap_or(0.0);
+                if strength != 0.0 || secs != 0.0 {
+                    move_penalty.insert(n, (strength, secs));
+                }
+            }
             if let (Some(n), Some(nm)) = (index_of(name, "Ammo"), text(sec.get(key::NAME))) {
                 let max = num(sec.get(key::MAX_AMOUNT)).map(|x| x.max(0.0) as u32);
                 let ty = num(sec.get(key::AMMO_TYPE)).map(|x| x.max(0.0) as u32);
@@ -521,8 +537,24 @@ impl WeaponTable {
             classes,
             mod_info,
             attach: crate::attach::AttachTable::from_doc(doc),
+            move_penalty,
             source: std::sync::Arc::new(doc.clone()),
         }
+    }
+
+    /// The knockback an infected own character starts on a 0x74 naming ammunition row `ammo` (CLI-1990): the
+    /// strength (the row's `DamageMovePenalty` truncated to an integer) and the length in seconds; `None` for no row,
+    /// an unknown row or a length of 0 (the 2009 client starts nothing then). The 0x74 `part` factors are not applied:
+    /// our server sends `part` 0.
+    // EVIDENCE: cshell+0x1f7d20 (0x74 reader: `ammo_kind` below the ammunition count -> row +0xe0 / +0xe4, the
+    // window start only when the length is above 0; DISASM cshell+0x1f830d..0x1f83ad, the strength through ftol),
+    // cshell+0x1fd670 (the start: own character's infected flag +0x5bc, length x (1 + the figure row's
+    // StiffDuration))
+    // DC-DEFAULT: CLI-1990 (proposed) the figure row's factor is not applied (StiffDuration is 0 on every figure row
+    // of the ROM read on 2026-12-07)
+    pub fn hit_stop(&self, ammo: u16) -> Option<(i32, f32)> {
+        let (strength, secs) = *self.move_penalty.get(&ammo)?;
+        (secs > 0.0).then_some((strength as i32, secs))
     }
 
     /// CLI-1611: applies the server mod set's weapon content (MOD-21, the document the game server got as
@@ -3738,6 +3770,11 @@ impl Arsenal {
             .jar_hit(now as f64, d.from_dir, d.damage_type, d.damage, yaw)
     }
 
+    /// The hit stop of ammunition row `ammo` ([`WeaponTable::hit_stop`]; `None` without a table).
+    pub fn hit_stop(&self, ammo: u16) -> Option<(i32, f32)> {
+        self.cfg.table.as_ref()?.hit_stop(ammo)
+    }
+
     /// The camera offsets of the jar at `now` (zero without a running jar).
     pub fn camera_angles(&self, now: u32) -> crate::camfx::CamAngles {
         if !self.alive {
@@ -3866,6 +3903,31 @@ mod tests {
             Some(7),
             "a refused document changes nothing"
         );
+    }
+
+    /// CLI-1990: the hit stop of an ammunition row: the strength truncated, the length in seconds; none for a row
+    /// of length 0 or without the keys.
+    #[test]
+    fn hit_stop_rows() {
+        let t = WeaponTable::from_doc(&ButeDoc::parse(concat!(
+            "[Ammo0]
+Name = \"A\"
+DamageMovePenalty = 45.7
+DamageMovePenaltyDuration = 0.3
+",
+            "[Ammo1]
+Name = \"B\"
+DamageMovePenalty = 2.0
+DamageMovePenaltyDuration = 0
+",
+            "[Ammo2]
+Name = \"C\"
+",
+        )));
+        assert_eq!(t.hit_stop(0), Some((45, 0.3)));
+        assert_eq!(t.hit_stop(1), None);
+        assert_eq!(t.hit_stop(2), None);
+        assert_eq!(t.hit_stop(0xFFFF), None);
     }
 
     fn table_text() -> String {

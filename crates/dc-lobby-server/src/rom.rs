@@ -223,6 +223,25 @@ pub fn faces_from_doc(doc: &ButeDoc) -> Vec<i64> {
     rows.into_iter().map(|r| r.1).collect()
 }
 
+/// LG-453: the gun classes of a bot's random kit and their shares: `(ItemType, slot, share)`. A class not listed
+/// (launchers, the specialists' backpack items, melee, throwing) is never drawn. The shares of one slot are weights:
+/// a class without a gun in the ROM's GP shop gives its share to the others. Change a share here (0 leaves the class
+/// out). Assault rifles most, as in people's rooms; a class a weapon-limited room asks for (sniper rifles, shotguns)
+/// stays a minority so it never fills a room.
+// OBSERVED: ROM item / shop tables: ItemType 0 assault rifles, 1 submachine guns, 2 sniper rifles, 3 machine guns,
+// 26 shotguns in the primary slot; 4 pistols, 5 shotguns in the secondary slot (equip slot by class:
+// EVIDENCE cshell+0x259f00)
+// DC-DEFAULT: LG-453 (proposed; OWNER REQUEST 2026-12-07 "remove specialist items ... a variety of normal gp guns")
+pub const GUN_SHARES: [(i32, i64, u64); 7] = [
+    (0, SLOT_PRIMARY, 40),
+    (1, SLOT_PRIMARY, 25),
+    (2, SLOT_PRIMARY, 15),
+    (26, SLOT_PRIMARY, 10),
+    (3, SLOT_PRIMARY, 10),
+    (4, 1, 85),
+    (5, 1, 15),
+];
+
 /// xorshift64* step for the bots' picks (deterministic per seed, no dependency).
 fn mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -485,41 +504,89 @@ impl RomData {
         }
     }
 
-    /// LG-260: a random kit for a bot: one GP primary (slot 0) and one GP secondary (slot 1) among the products
-    /// the shop lists, picked by `seed`; `None` without a shop catalogue or without such products. The text is
-    /// `--start-loadout` syntax (`0:<item>,1:<item>`).
-    pub fn random_kit(&self, seed: u64) -> Option<String> {
-        let cat = self.shop.catalog.as_ref()?;
-        let mut by_slot: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    /// LG-453: the guns a random kit draws from, by gun class (`ItemType`): every weapon a product of the shop's GP
+    /// list sells (sale type 0, a product the shop shows) whose catalogue row is listed in the GP shop
+    /// (`GP_DisplayNum` > 0) and whose class is a row of [`GUN_SHARES`]; its item table row must exist with the same
+    /// `ItemType`, go in its own weapon slot (not `EquipOnlyBackpack`, the specialists' items) and that slot must be
+    /// the class's. A gun the shop sells for NX only is left out. Each item once, in item number order.
+    // OBSERVED: ROM shop table keys SHOP_ITEM_LIST.TXT [Product<n>] SaleType, Shopview, Itemindex0; [ItemInfo<n>]
+    // Itemid, Itemtype, GP_DisplayNum; ROM item table ITEMS.TXT [WeaponItem<n>] ItemID, ItemType, EquipOnlyBackpack
+    // (values read at run time)
+    pub fn random_guns(&self) -> std::collections::BTreeMap<i32, Vec<i64>> {
+        let mut out: std::collections::BTreeMap<i32, Vec<i64>> = Default::default();
+        let Some(cat) = self.shop.catalog.as_ref() else {
+            return out;
+        };
         for pid in cat.view_list() {
-            let Some(p) = cat.product(pid) else { continue };
-            if p.sale_type != 0 || p.items.is_empty() {
-                continue;
-            }
-            // one item, permanent or a period product alike: the seed writes the item itself
-            let item = i64::from(p.items[0].0);
-            let Some(slot) = self.slot_of_item(item) else {
+            let Some(p) = cat.product(pid).filter(|p| p.sale_type == 0) else {
                 continue;
             };
-            if slot == 0 || slot == 1 {
-                let v = by_slot.entry(slot).or_default();
-                if !v.contains(&item) {
-                    v.push(item);
-                }
+            let Some(&(ix, _, _)) = p.items.first() else {
+                continue;
+            };
+            let Some(info) = cat.info(ix).filter(|i| i.gp_display > 0) else {
+                continue;
+            };
+            let (class, item) = (info.class_code, i64::from(info.itemid));
+            let Some(&(_, slot, _)) = GUN_SHARES.iter().find(|r| r.0 == class) else {
+                continue;
+            };
+            if self.weapon_kinds.get(&item) != Some(&class)
+                || self.slot_of_item(item) != Some(slot)
+                || self
+                    .items
+                    .as_ref()
+                    .is_some_and(|t| t.pack_only(info.itemid))
+            {
+                continue;
+            }
+            let v = out.entry(class).or_default();
+            if !v.contains(&item) {
+                v.push(item);
             }
         }
-        let primaries = by_slot.get(&0).filter(|v| !v.is_empty())?;
+        for v in out.values_mut() {
+            v.sort_unstable();
+        }
+        out
+    }
+
+    /// Whether a random kit can give `item` (one of [`RomData::random_guns`]).
+    pub fn random_gun_ok(&self, item: i64) -> bool {
+        self.random_guns().values().any(|v| v.contains(&item))
+    }
+
+    /// LG-260, LG-453: a random kit for a bot: one primary (slot 0) and one secondary (slot 1) of
+    /// [`RomData::random_guns`], picked by `seed`: first a gun class by the shares of [`GUN_SHARES`] (a class without
+    /// a gun in this ROM gives its share to the others of its slot), then a gun of that class, each alike. `None`
+    /// without a shop catalogue or without a primary. The text is `--start-loadout` syntax (`0:<item>,1:<item>`). The
+    /// same seed gives the same kit.
+    pub fn random_kit(&self, seed: u64) -> Option<String> {
+        let guns = self.random_guns();
+        let pick = |slot: i64, r: u64| -> Option<i64> {
+            let classes: Vec<(&Vec<i64>, u64)> = GUN_SHARES
+                .iter()
+                .filter(|c| c.1 == slot && c.2 > 0)
+                .filter_map(|c| guns.get(&c.0).filter(|v| !v.is_empty()).map(|v| (v, c.2)))
+                .collect();
+            let total: u64 = classes.iter().map(|c| c.1).sum();
+            if total == 0 {
+                return None;
+            }
+            let mut at = r % total;
+            let (v, _) = classes.iter().find(|c| {
+                if at < c.1 {
+                    return true;
+                }
+                at -= c.1;
+                false
+            })?;
+            Some(v[(mix(r) % v.len() as u64) as usize])
+        };
         let r1 = mix(seed);
-        let mut parts = vec![format!(
-            "0:{}",
-            primaries[(r1 % primaries.len() as u64) as usize]
-        )];
-        if let Some(secondaries) = by_slot.get(&1).filter(|v| !v.is_empty()) {
-            let r2 = mix(r1);
-            parts.push(format!(
-                "1:{}",
-                secondaries[(r2 % secondaries.len() as u64) as usize]
-            ));
+        let mut parts = vec![format!("0:{}", pick(SLOT_PRIMARY, r1)?)];
+        if let Some(s) = pick(1, mix(r1 ^ 0x5ec0)) {
+            parts.push(format!("1:{s}"));
         }
         Some(parts.join(","))
     }
@@ -837,6 +904,49 @@ impl RomData {
 // EVIDENCE: cshell+0x259f00 (type 0xf -> slot 8, dc_bute::equip_slot_by_class_code); SPEC: PROTOCOL_2009.md §4.5
 pub const SLOT_VEST: i64 = 8;
 pub const VEST_BASE: i64 = 3000;
+
+#[cfg(test)]
+/// A synthetic shop (no ROM data): every class of the draw, a specialist's backpack-only item, a launcher, an
+/// NX-only gun and a gun the GP list does not show.
+pub(crate) fn shop_fixture() -> RomData {
+    let mut items = String::new();
+    let mut shop = String::new();
+    let mut ix = 0;
+    // (item, ItemType, GP product, GP listed, backpack only)
+    let mut rows: Vec<(i32, i32, bool, bool, bool)> = Vec::new();
+    for (class, n) in [(0, 6), (1, 4), (2, 3), (26, 2), (3, 2), (4, 4), (5, 1)] {
+        for k in 0..n {
+            rows.push((class * 100 + k + 1, class, true, true, false));
+        }
+    }
+    rows.push((2901, 29, true, true, true)); // a specialist's item
+    rows.push((801, 8, true, true, false)); // a launcher
+    rows.push((3001, 3, false, true, false)); // NX only
+    rows.push((3002, 3, true, false, false)); // not in the GP list
+    for (item, class, gp, listed, pack) in rows {
+        items.push_str(&format!(
+            "[WeaponItem{ix}]\nItemID={item}\nItemType={class}\nEquipOnlyBackpack={}\nEquipBackpackType={}\n",
+            u8::from(pack),
+            u8::from(pack)
+        ));
+        shop.push_str(&format!(
+            "[ItemInfo{ix}]\nItemindex={}\nItemid={item}\nItemtype={class}\nGP_DisplayNum={}\n\
+             [Product{ix}]\nProductID={}\nSaleType={}\nShopview=1\nItemnum=1\nItemindex0={}\n",
+            ix + 500,
+            if listed { ix + 1 } else { 0 },
+            ix + 1,
+            if gp { 0 } else { 1 },
+            ix + 500
+        ));
+        ix += 1;
+    }
+    let mut rom = RomData::empty();
+    let d = ButeDoc::parse(&items);
+    rom.weapon_kinds = weapon_kinds(&d);
+    rom.items = Some(ItemsTable::from_doc(d));
+    rom.shop.catalog = Some(dc_bute::ShopCatalog::from_doc(&ButeDoc::parse(&shop)));
+    rom
+}
 
 #[cfg(test)]
 mod tests {
@@ -1160,6 +1270,114 @@ GMS_COOP=c.gms
         let kits: std::collections::BTreeSet<String> =
             (0..30).filter_map(|s| r.random_kit(s)).collect();
         assert!(kits.len() > 3, "{kits:?}");
+        // LG-453: on the user's ROM no drawn gun is a specialist's item, a launcher or an unlisted row, and the
+        // primaries spread over the classes
+        let guns = r.random_guns();
+        let cat = r.shop.catalog.as_ref().unwrap();
+        let mut classes = std::collections::BTreeMap::<i32, usize>::new();
+        for s in 0..2000u64 {
+            let kit = r.random_kit(s).unwrap();
+            for p in kit.split(',') {
+                let item: i64 = p[2..].parse().unwrap();
+                assert!(r.random_gun_ok(item), "{kit}");
+                assert!(!r.items.as_ref().unwrap().pack_only(item as i32), "{kit}");
+                let class = r.weapon_kinds[&item];
+                assert!(GUN_SHARES.iter().any(|c| c.0 == class), "{kit}");
+                // a GP product of the shop's list sells it
+                assert!(cat.view_list().iter().any(|pid| {
+                    let pr = cat.product(*pid).unwrap();
+                    pr.sale_type == 0
+                        && pr
+                            .items
+                            .first()
+                            .and_then(|i| cat.info(i.0))
+                            .is_some_and(|i| i64::from(i.itemid) == item && i.gp_display > 0)
+                }));
+                if p.starts_with("0:") {
+                    *classes.entry(class).or_default() += 1;
+                }
+            }
+        }
+        assert!(classes.len() >= 4, "{classes:?} of {guns:?}");
+    }
+
+    /// LG-453: many draws give only GP-listed guns of the share table, never a specialist's item, a launcher, an
+    /// NX-only gun or an unlisted row; the primary classes come out near their shares; a seed gives one kit.
+    #[test]
+    fn a_random_kit_is_a_gp_gun_of_the_share_table_in_its_shares() {
+        let rom = shop_fixture();
+        let guns = rom.random_guns();
+        assert_eq!(
+            guns.keys().copied().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 26]
+        );
+        for bad in [2901, 801, 3001, 3002] {
+            assert!(!rom.random_gun_ok(bad), "{bad}");
+        }
+        let n = 20_000u64;
+        let mut primary = std::collections::BTreeMap::<i32, u64>::new();
+        let mut secondary = std::collections::BTreeMap::<i32, u64>::new();
+        for s in 0..n {
+            let kit = rom.random_kit(s).unwrap();
+            assert_eq!(rom.random_kit(s).as_deref(), Some(kit.as_str()), "stable");
+            let parts: Vec<&str> = kit.split(',').collect();
+            assert_eq!(parts.len(), 2, "{kit}");
+            for p in parts {
+                let item: i64 = p[2..].parse().unwrap();
+                assert!(rom.random_gun_ok(item), "{kit}");
+                let class = rom.weapon_kinds[&item];
+                let m = if p.starts_with("0:") {
+                    &mut primary
+                } else {
+                    &mut secondary
+                };
+                *m.entry(class).or_default() += 1;
+            }
+        }
+        for (class, slot, share) in GUN_SHARES {
+            let (m, total) = if slot == SLOT_PRIMARY {
+                (&primary, 100.0)
+            } else {
+                (&secondary, 100.0)
+            };
+            let got = *m.get(&class).unwrap_or(&0) as f64 / n as f64 * 100.0;
+            assert!(
+                (got - share as f64 / total * 100.0).abs() < 2.0,
+                "class {class}: {got:.1} % against {share}"
+            );
+        }
+        // within a class every gun comes out
+        let ars: std::collections::BTreeSet<String> = (0..2000u64)
+            .filter_map(|s| rom.random_kit(s))
+            .map(|k| k.split(',').next().unwrap().to_string())
+            .collect();
+        assert!(ars.len() >= 17, "{ars:?}");
+    }
+
+    /// LG-453: a class without a gun gives its share to the others of its slot; a shop without a primary gives no kit.
+    #[test]
+    fn a_missing_class_passes_its_share_on() {
+        let mut rom = shop_fixture();
+        rom.weapon_kinds.retain(|_, c| *c != 2 && *c != 5);
+        let guns = rom.random_guns();
+        assert!(!guns.contains_key(&2) && !guns.contains_key(&5));
+        let n = 10_000u64;
+        let snipers = (0..n)
+            .filter_map(|s| rom.random_kit(s))
+            .filter(|k| {
+                let p: i64 = k.split(',').next().unwrap()[2..].parse().unwrap();
+                rom.weapon_kinds.get(&p) == Some(&2)
+            })
+            .count();
+        assert_eq!(snipers, 0);
+        let pistols = (0..n)
+            .filter_map(|s| rom.random_kit(s))
+            .filter(|k| k.split(',').nth(1).is_some_and(|p| p[2..].starts_with('4')))
+            .count();
+        assert_eq!(pistols as u64, n, "every secondary a pistol");
+        rom.weapon_kinds
+            .retain(|_, c| GUN_SHARES.iter().all(|r| r.0 != *c || r.1 != SLOT_PRIMARY));
+        assert_eq!(rom.random_kit(1), None);
     }
 
     #[test]

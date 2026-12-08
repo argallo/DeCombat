@@ -271,6 +271,28 @@ pub const LOCAL_ROW_BREATH: u8 = 0;
 // EVIDENCE: cshell+0x2c430 (case 0x6d, the play returning to cshell+0x2dd1b: the local row count +0x15e0 must exceed 1,
 // then cshell+0x223a10 picks a file of row 1 for the own character's template, cshell+0x223430)
 pub const LOCAL_ROW_ENEMY_KILL: u8 = 1;
+/// The local row the infection plays to the newly infected player and to his infector (CLI-1993).
+// EVIDENCE: cshell+0x2a1e0 (0xd3 sub 0 with team 2, the own player the new infected or the infector: row 4 of the own
+// figure's template, the Quarantine one when the new infected's character carries the infected flag +0x5bc)
+pub const LOCAL_ROW_INFECTION: u8 = 4;
+/// The local row the standing body plays after [`IDLE_VOICE_SECS`] of standing still (CLI-1991).
+// EVIDENCE: cshell+0x1fd740 (row 3 for the own character's template, cshell+0x223a10)
+pub const LOCAL_ROW_IDLE: u8 = 3;
+/// How long the body stands (control word exactly `RUN`, on a living body) before the idle row plays, in seconds.
+// EVIDENCE: cshell+0x1fd740 (control word `== 0x200` and controller +0x80 non-zero; the timer mover+0x474 / +0x478 := 5.0,
+// tested by cshell+0x12ff60; the row plays again whenever the previous play has ended; any other control word stops
+// it)
+// DC-DEFAULT: CLI-1991 (proposed) controller +0x80 is read as "the body lives": the C does not show what the flag means
+pub const IDLE_VOICE_SECS: f32 = 5.0;
+/// Keys of a figure row (`FigureType<n>` of the model table) naming its voice template, and the one an infected
+/// character uses.
+// EVIDENCE: cshell+0x1e4760 (figure loader: `SoundTemplate` -> row +0x78, `QuarantineSoundTemplate` -> row +0x98),
+// cshell+0x1e2010 / cshell+0x1e2040 (their getters), cshell+0x95850 / cshell+0x2c430 / cshell+0x1fd740 (the own
+// character's infected flag +0x5bc picks +0x98), cshell+0x223430 (the name's place in the template list, ASCII case
+// ignored; -1 when it is not there)
+pub const KEY_FIGURE_TEMPLATE: &str = "SoundTemplate";
+pub const KEY_FIGURE_INFECTED_TEMPLATE: &str = "QuarantineSoundTemplate";
+pub const SECTION_FIGURE: &str = "FigureType";
 /// Priority of the own kill voice (a local voice at volume 100, class 0).
 // EVIDENCE: cshell+0x2c430 (case 0x6d: cshell+0x1b1e20 with priority 6, then 0, volume 100, pitch 1.0, 0; the same
 // arguments as the local row player cshell+0x2c6620)
@@ -290,6 +312,8 @@ pub struct CalloutRow {
 pub struct TeamCallouts {
     pub rows: Vec<CalloutRow>,
     pub local: Vec<CalloutRow>,
+    /// The voice template names in their order (`Template<i>`).
+    pub templates: Vec<String>,
 }
 
 impl TeamCallouts {
@@ -326,7 +350,54 @@ impl TeamCallouts {
                 files: templates.iter().map(|t| files_of(s, t)).collect(),
             })
             .collect();
-        TeamCallouts { rows, local }
+        TeamCallouts {
+            rows,
+            local,
+            templates,
+        }
+    }
+
+    /// The place of voice template `name` in the list (ASCII case ignored).
+    // EVIDENCE: cshell+0x223430 (_stricmp over the list)
+    pub fn template_index(&self, name: &str) -> Option<u8> {
+        self.templates
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(name))
+            .and_then(|i| u8::try_from(i).ok())
+    }
+}
+
+/// The voice templates of each figure row: (`SoundTemplate`, `QuarantineSoundTemplate`), by figure number.
+pub fn figure_voices(models: &ButeDoc) -> Vec<(String, String)> {
+    (0..)
+        .map_while(|n| models.get(&format!("{SECTION_FIGURE}{n}")))
+        .map(|s| {
+            (
+                text(s.get(KEY_FIGURE_TEMPLATE)),
+                text(s.get(KEY_FIGURE_INFECTED_TEMPLATE)),
+            )
+        })
+        .collect()
+}
+
+impl TeamCallouts {
+    /// The own voice template: the own figure row's template, its infected one while the own character is infected;
+    /// template 0 when the figure, its row or the name is unknown (CLI-601 / CLI-632 before).
+    // EVIDENCE: cshell+0x95850 (the figure of the own player info +0x1b8 -> +0x144; no figure row: template 0; a name
+    // not in the list: -1, and cshell+0x223a10 gives no file)
+    // DC-DEFAULT: CLI-1991 (proposed) the figure is the own body row's `FigureType`; a name not in the list falls back
+    // to template 0 too
+    pub fn own_template(
+        &self,
+        figures: &[(String, String)],
+        figure: Option<u32>,
+        infected: bool,
+    ) -> u8 {
+        let Some((plain, q)) = figure.and_then(|f| figures.get(f as usize)) else {
+            return 0;
+        };
+        self.template_index(if infected { q } else { plain })
+            .unwrap_or(0)
     }
 
     /// The file of local row `row` for voice template `template` (picked by `pick` among its files); `None` when the

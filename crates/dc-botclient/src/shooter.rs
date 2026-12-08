@@ -67,12 +67,12 @@ pub const SIGHT_HEIGHT_FRACTION: f32 = 0.5;
 // shot in seven at 300-400 u") 1.7
 pub const AIM_ERROR_SCALE: f32 = 1.7;
 /// BOT-161: a rusher (an infected of a Quarantine human, `View::rushers`) within this distance is fired at full-auto
-/// (the clip in one burst, no pause); one crossing the line of sight slower than [`HEAD_ON_CROSSING`] units/s is
-/// aimed at [`HEAD_AIM_FRACTION`] of its half height above the centre (the head band: the top [`HEAD_BAND`] of the
-/// box height, as dc-dserver's geometric head test); its hits name the node of the zone they land in (BOT-165).
-// DC-DEFAULT: BOT-161 (proposed) 600 units, 120 units/s, 0.8, the top 0.2
+/// (the clip in one burst, no pause), aimed as anyone else (DSV-741: no longer at the head band when it comes head-on);
+/// its hits name the node of the zone they land in (BOT-165). [`HEAD_AIM_FRACTION`] of the half height above the
+/// centre is the head band (the top [`HEAD_BAND`] of the box height, as dc-dserver's geometric head test), where a
+/// skilled bot aims only when the line to its usual aim point is blocked (BOT-170).
+// DC-DEFAULT: BOT-161 (proposed) 600 units, 0.8, the top 0.2
 pub const RUSH_RANGE: f32 = 600.0;
-pub const HEAD_ON_CROSSING: f32 = 120.0;
 pub const HEAD_AIM_FRACTION: f32 = 0.8;
 pub const HEAD_BAND: f32 = 0.2;
 
@@ -576,6 +576,8 @@ pub struct ShooterConfig {
     pub table: Option<Arc<ShotTable>>,
     /// The room's weapon limit (0x389 +0x84 / 0x3035 type 0xe, `dc_bute::arms`); 0 = all weapons.
     pub weapon_limit: u32,
+    /// BOT-203: the play style (`--style <classic|human>`); classic is the shooter as it was before the switch.
+    pub style: crate::style::Style,
 }
 
 impl Default for ShooterConfig {
@@ -594,6 +596,7 @@ impl Default for ShooterConfig {
             grenade_chance: 0.0,
             table: None,
             weapon_limit: 0,
+            style: crate::style::Style::default(),
         }
     }
 }
@@ -802,12 +805,22 @@ pub struct Shooter {
     engaged_at: Option<Millis>,
     /// BOT-146: the reaction delays' random stream (per bot, apart from the aim's).
     react_rng: AimRng,
+    /// BOT-239: the human style's settle of the first shot at a fresh sighting (on; tests turn it off).
+    pub gait_settle: bool,
+    /// BOT-242..244: the human style's trigger (the gun's own rate in a burst, a fresh burst only on the target, a hit
+    /// keeps the trigger down; on; tests turn it off).
+    pub gait_trigger: bool,
+    /// BOT-248: the human style's settle under way (the target, when the first shot is due), whether the target's aim
+    /// was rolled for this settle, and the rolls' stream.
+    gait_wait: Option<(u8, Millis)>,
+    threat_rolled: bool,
+    threat_rng: AimRng,
     /// Shots left in the current burst (0 = a new burst starts after the pause).
     burst_left: u32,
     /// BOT-135: shots already fired in the current burst (the spray growth of the close-range floor).
     burst_fired: u32,
-    /// BOT-161: this poll's target is a rusher fired at full-auto (`Some`), coming head-on (`Some(true)`).
-    rush: Option<bool>,
+    /// BOT-161: this poll's target is a rusher fired at full-auto (`Some`).
+    rush: Option<()>,
     /// BOT-90: the engaged target's last streamed position and when (its velocity for the lagged aim point).
     track: Option<(u8, [f32; 3], Millis)>,
     /// BOT-90: the slow aim wander (yaw, pitch offsets, radians) and when it was last advanced.
@@ -856,6 +869,32 @@ pub struct Shooter {
     pub stats: ShooterStats,
     /// BOT-172: the gun put away for a knife run (drawn again with its clip as it was).
     knife_run: Option<HeldWeapon>,
+    /// BOT-207..209: the hand of the human style, and the target's last place, motion and time in clear sight.
+    hand: crate::handaim::Hand,
+    hand_seen: Option<(u8, [f32; 3], [f32; 3], Millis)>,
+    /// BOT-220 / BOT-221 (human style): the bot's reload habit; its last contact (a foe seen) and hit taken; its last
+    /// kill (until the kill rule is spent); the dry magazine's reload held for a cover (since, until: `None` while
+    /// the session has not answered).
+    reload_habit: Option<crate::reload::Habit>,
+    last_contact: Option<Millis>,
+    last_hurt: Option<Millis>,
+    kill_at: Option<Millis>,
+    empty_hold: Option<(Millis, Option<Millis>)>,
+    /// BOT-222 (human style): the bot's ears, and the enemies of the last poll's view (whose shots it may hear).
+    hearing: crate::hearing::Hearing,
+    foes: std::collections::BTreeSet<u8>,
+    /// BOT-231 (human style): who of the foes runs (his steps are heard).
+    steps: crate::hearing::Steps,
+    heard_said: Option<Millis>,
+    /// BOT-226..228: the enemies seen at the last choice (a clear line inside the view cone), the marks of where they
+    /// were seen or heard, when the choice last ran, and the count of acts toward an enemy with no knowledge of him.
+    /// Kept in both styles (the classic style only counts: its decisions do not read them).
+    seen_now: std::collections::BTreeSet<u8>,
+    memory: crate::knowledge::Memory,
+    /// BOT-233: where and when each enemy was last seen (kept through the bot's death).
+    sighted: BTreeMap<u8, (Millis, [f32; 3])>,
+    chose_at: Option<Millis>,
+    pub blind: crate::knowledge::Blind,
 }
 
 impl Shooter {
@@ -871,6 +910,11 @@ impl Shooter {
             blocked_at: None,
             engaged_at: None,
             react_rng: AimRng::new(cfg.seed ^ 0x0e4c_7146),
+            gait_settle: true,
+            gait_trigger: true,
+            gait_wait: None,
+            threat_rolled: false,
+            threat_rng: AimRng::new(cfg.seed ^ 0x7468_7274),
             burst_left: 0,
             burst_fired: 0,
             rush: None,
@@ -904,6 +948,22 @@ impl Shooter {
                 .unwrap_or_else(|| Arc::new(ShotTable::generated())),
             counter: ShotCounter::default(),
             knife_run: None,
+            hand: crate::handaim::Hand::new(cfg.seed),
+            hand_seen: None,
+            reload_habit: cfg.skill.map(|s| crate::reload::Habit::of(s.level, cfg.seed)),
+            last_contact: None,
+            last_hurt: None,
+            kill_at: None,
+            empty_hold: None,
+            hearing: crate::hearing::Hearing::new(cfg.seed),
+            foes: Default::default(),
+            steps: Default::default(),
+            heard_said: None,
+            seen_now: Default::default(),
+            memory: crate::knowledge::Memory::new(cfg.skill.map_or(50, |s| s.level)),
+            sighted: BTreeMap::new(),
+            chose_at: None,
+            blind: Default::default(),
             cfg,
             grants: BTreeMap::new(),
             held: None,
@@ -962,6 +1022,264 @@ impl Shooter {
     /// BOT-92: the distance to the engaged target at the last poll, when it was in sight.
     pub fn target_dist(&self) -> Option<f32> {
         self.target_dist
+    }
+
+    /// BOT-205: when the bot last fired (`None`: not yet).
+    pub fn last_shot(&self) -> Option<Millis> {
+        self.last_shot
+    }
+
+    /// BOT-212: a reload is under way at `now`.
+    pub fn reloading(&self, now: Millis) -> bool {
+        self.reload_until.is_some_and(|r| later(r, now))
+    }
+
+    /// BOT-248 (human style): during the settle of its first shot the bot notices a threat from its target: the
+    /// target's aim on it (`hit` false; rolled once a settle by the level's [`crate::gait::table::NOTICE`]) or a hit
+    /// taken from the front (`hit` true). The rest of the settle is dropped: the shot is due
+    /// [`crate::gait::table::THREAT_MS`] from now (never before the perception delay ran). Returns the ms saved.
+    pub fn on_threat(&mut self, now: Millis, hit: bool) -> Option<u32> {
+        let sk = self.cfg.skill.filter(|_| self.cfg.style.human())?;
+        let (pid, end) = self.gait_wait?;
+        if !later(end, now) || self.ready_at.map(|r| r.0) != Some(pid) {
+            self.gait_wait = None;
+            return None;
+        }
+        if !hit {
+            if self.threat_rolled {
+                return None;
+            }
+            self.threat_rolled = true;
+            if self.threat_rng.unit() >= skill::curve(&crate::gait::table::NOTICE, sk.level) {
+                return None;
+            }
+        }
+        let from = self.settle_hold.map_or(now, |h| if later(h.0, now) { h.0 } else { now });
+        let due = from.wrapping_add(skill::curve(&crate::gait::table::THREAT_MS, sk.level).round() as u32);
+        if !later(end, due) {
+            return None;
+        }
+        self.ready_at = Some((pid, due));
+        self.settle_hold = self.settle_hold.map(|h| (h.0, due));
+        self.gait_wait = None;
+        Some(end.wrapping_sub(due))
+    }
+
+    /// BOT-248: the target of the settle under way, if any.
+    pub fn settling_on(&self) -> Option<u8> {
+        self.gait_wait.map(|w| w.0)
+    }
+
+    /// BOT-220: a hit taken (the session's damage message): no quiet moment for a reload.
+    pub fn on_hurt(&mut self, now: Millis) {
+        self.last_hurt = Some(now);
+    }
+
+    /// BOT-222 (human style): player `pid` fired from `from` (the shot effect every client gets); the bot's eye is at
+    /// `eye`. An enemy of the last poll not in clear sight now is heard within the level's range; a heard shot is no
+    /// quiet moment for a reload (BOT-220). Returns true when it was heard.
+    pub fn on_heard_shot(&mut self, now: Millis, pid: u8, from: [f32; 3], eye: [f32; 3]) -> bool {
+        let Some(sk) = self.cfg.skill.filter(|_| self.cfg.style.human() && self.alive) else {
+            return false;
+        };
+        let seen = self.vis.get(&pid).is_some_and(|v| since(now, v.1) <= 100);
+        if seen || !self.foes.contains(&pid) || self.down.contains_key(&pid) {
+            return false;
+        }
+        let heard = self.hearing.hear(now, sk.level, eye, pid, from);
+        if heard {
+            self.last_contact = Some(now);
+            // BOT-227: what was heard is a mark too (its guessed place, known once the reaction is over)
+            if let Some(h) = self.hearing.heard().filter(|h| h.pid == pid) {
+                self.memory.heard(now, pid, h.guess, h.turn_at);
+            }
+        }
+        heard
+    }
+
+    /// BOT-231 (human style): a running or jumping foe out of sight within the steps' range is heard as a shot is
+    /// (BOT-222: a turn toward a guessed bearing after a reaction, a mark of BOT-227), when the ears are free and the
+    /// bot has no target; the nearest such foe.
+    fn hear_steps(&mut self, now: Millis, view: &View, level: u8) {
+        let eye = Self::eye(view);
+        let mut near: Option<(f32, u8, [f32; 3])> = None;
+        for p in view.players.iter().filter(|p| self.foes.contains(&p.pid)) {
+            let Some(pos) = p.pos.filter(|_| p.pos_known && !p.parked && p.silent_ms <= 100) else {
+                self.steps.forget(p.pid);
+                continue;
+            };
+            if !self.steps.running(now, p.pid, pos) || self.down.contains_key(&p.pid) {
+                continue;
+            }
+            let seen = self.seen_now.contains(&p.pid);
+            let d = (pos[0] - eye[0]).hypot(pos[2] - eye[2]);
+            if !seen && near.is_none_or(|n| d < n.0) {
+                near = Some((d, p.pid, pos));
+            }
+        }
+        let Some((_, pid, pos)) = near.filter(|_| self.target.is_none() && self.hearing.free(now)) else {
+            return;
+        };
+        let range = skill::curve(&crate::hearing::steps::RANGE_U, level);
+        if self.hearing.hear_within(now, level, eye, pid, pos, range) {
+            self.last_contact = Some(now);
+            if let Some(h) = self.hearing.heard().filter(|h| h.pid == pid) {
+                self.memory.heard(now, pid, h.guess, h.turn_at);
+            }
+        }
+    }
+
+    /// BOT-222: the place a human-style bot without a target turns toward now (what it heard), if any.
+    pub fn heard_turn(&self, now: Millis) -> Option<[f32; 3]> {
+        if !self.cfg.style.human() || self.target.is_some() || !self.alive {
+            return None;
+        }
+        self.hearing.turn_to(now)
+    }
+
+    /// BOT-221: the magazine ran dry in a fight and the reload waits for the session's answer: is a cover within a
+    /// short run?
+    pub fn wants_cover_reload(&self) -> bool {
+        self.empty_hold.is_some_and(|h| h.1.is_none())
+    }
+
+    /// BOT-221: the session's answer: a cover run started (the reload waits until the bot is hidden there, at most
+    /// [`crate::reload::COVER_HOLD_MS`]) or none (the reload begins at the next poll, on the move).
+    pub fn answer_cover_reload(&mut self, now: Millis, granted: bool) {
+        if let Some(h) = self.empty_hold.as_mut() {
+            if h.1.is_none() {
+                h.1 = Some(if granted {
+                    now.wrapping_add(crate::reload::COVER_HOLD_MS)
+                } else {
+                    now
+                });
+            }
+        }
+    }
+
+    /// BOT-221: the bot is hidden in its cover (or the cover ended): a reload held for it begins at the next poll.
+    pub fn reload_now(&mut self, now: Millis) {
+        if let Some(h) = self.empty_hold.as_mut() {
+            if h.1.is_some() {
+                h.1 = Some(now);
+            }
+        }
+    }
+
+    /// BOT-220 / BOT-221 (human style), each poll after the sightings: a reload that ended tops the magazine up
+    /// (the rounds in it are kept); the dry magazine's held reload begins when its cover is reached, refused or
+    /// overdue; a quiet moment or a kill with a low magazine begins one.
+    fn human_reload(&mut self, now: Millis, out: &mut Vec<Action>) {
+        use crate::reload::{verdict, Situation, Verdict};
+        if let Some(r) = self.reload_until {
+            if later(r, now) {
+                return;
+            }
+            self.reload_until = None;
+            if let Some(h) = self.held.as_mut() {
+                let size = h.clip_size.unwrap_or(h.clip).max(1);
+                // SPEC: GAME_MESSAGES_2009_C2S.md §4.2 (the client books the transfer from its stock into the clip)
+                let take = crate::reload::top_up(h.clip, size, h.stock);
+                h.clip += take;
+                h.stock -= take;
+            }
+        }
+        let in_sight = self.vis.values().any(|v| v.1 == now);
+        if in_sight {
+            self.last_contact = Some(now);
+        }
+        if self
+            .kill_at
+            .is_some_and(|k| since(now, k) > crate::reload::KILL_WINDOW_MS)
+        {
+            self.kill_at = None;
+        }
+        let Some(h) = self.held else {
+            return;
+        };
+        if let Some((from, until)) = self.empty_hold {
+            if h.clip > 0 || h.stock == 0 {
+                self.empty_hold = None;
+                return;
+            }
+            let go = match until {
+                None => since(now, from) >= crate::reload::ASK_MS,
+                Some(u) => !later(u, now),
+            };
+            if go {
+                self.empty_hold = None;
+                let why = if since(now, from) > crate::reload::ASK_MS {
+                    "empty_cover"
+                } else {
+                    "empty"
+                };
+                self.begin_reload(now, why, out);
+            }
+            return;
+        }
+        let (Some(habit), Some(size)) = (self.reload_habit, h.clip_size) else {
+            return;
+        };
+        let contact = [self.last_contact, self.last_shot, self.last_hurt]
+            .into_iter()
+            .flatten()
+            .min_by_key(|t| since(now, *t));
+        let s = Situation {
+            now,
+            clip: h.clip,
+            size,
+            stock: h.stock,
+            foe_in_sight: in_sight,
+            last_contact: contact,
+            kill_at: self.kill_at,
+            busy: self.is_melee(&h)
+                || self.knife_run.is_some()
+                || self.nade.is_some()
+                || self.script.is_some(),
+        };
+        let v = verdict(&habit, &s);
+        if v != Verdict::Stay {
+            if v == Verdict::AfterKill {
+                self.kill_at = None;
+            }
+            self.begin_reload(now, v.name(), out);
+        }
+    }
+
+    /// BOT-220 / BOT-221: a reload of the held gun begins now (`why`: the rule).
+    fn begin_reload(&mut self, now: Millis, why: &'static str, out: &mut Vec<Action>) {
+        let Some(h) = self.held else {
+            return;
+        };
+        self.reload_until = Some(now.wrapping_add(self.cfg.reload_ms));
+        self.stats.reloads += 1;
+        self.burst_left = 0;
+        out.push(Action::Event(
+            "reload",
+            json!({"ammo": h.ammo, "stock": h.stock, "clip": h.clip, "why": why}),
+        ));
+        out.push(Action::Reload(h.ammo));
+    }
+
+    /// BOT-213: a burst is under way (the trigger is held).
+    pub fn in_burst(&self) -> bool {
+        self.burst_left > 0
+    }
+
+    /// BOT-215: the engaged enemy and where it was last seen (`None` without a target).
+    pub fn threat(&self) -> Option<(u8, [f32; 3])> {
+        let pid = self.target?;
+        self.seen_at.get(&pid).map(|(at, _)| (pid, *at))
+    }
+
+    /// BOT-216: when the line to the engaged target was last clear (`None`: never this life).
+    pub fn engaged_at(&self) -> Option<Millis> {
+        self.engaged_at
+    }
+
+    /// BOT-217: a melee weapon is in hand (no cover run with one: its fight is the run at the enemy).
+    pub fn melee_in_hand(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| self.is_melee(h))
     }
 
     /// True once after each shot: the next 0x64 carries [`FIRE_PU_FLAG`] and [`FIRE_CONTROL_BIT`].
@@ -1083,6 +1401,10 @@ impl Shooter {
             self.given_up.clear();
             self.nade_spent = false;
             self.nade_mark = None;
+            self.empty_hold = None;
+            self.kill_at = None;
+            self.last_contact = None;
+            self.last_hurt = None;
         }
         if !alive {
             self.nade = None;
@@ -1095,6 +1417,9 @@ impl Shooter {
             self.vis.clear();
             self.engaged_at = None;
             self.burst_left = 0;
+            self.hearing.forget();
+            self.memory.clear();
+            self.seen_now.clear();
         }
         self.alive = alive;
     }
@@ -1166,6 +1491,7 @@ impl Shooter {
         self.down.remove(&pid);
         self.unseen.remove(&pid);
         self.seen_at.remove(&pid);
+        self.memory.forget(pid);
         if self.target == Some(pid) {
             self.target = None;
             self.look = None;
@@ -1180,9 +1506,12 @@ impl Shooter {
             .find(|p| p.pid == k.victim)
             .and_then(|p| p.pos);
         self.down.insert(k.victim, (now, pos));
+        self.memory.forget(k.victim);
         let mine = view.own_pid == Some(k.killer) && k.killer != k.victim;
         if mine {
             self.stats.kills_by_me += 1;
+            // BOT-220: the kill rule's clock (read by the human style only)
+            self.kill_at = Some(now);
         }
         let mut out = Vec::new();
         self.grenade_outcome(now, k, view, &mut out);
@@ -1316,8 +1645,37 @@ impl Shooter {
             .filter(|p| view.own_team.is_none_or(|t| p.team != t))
             .copied()
             .collect();
-        let why: Vec<Option<&'static str>> =
-            enemies.iter().map(|p| sight_reason(view, p)).collect();
+        let human = self.cfg.style.human();
+        // BOT-226: an enemy outside the view cone is not seen (the engaged target seen within a flicker stays seen:
+        // the hand follows it); the classic style sees all round but its sightings in the cone are noted the same
+        let in_cone = |p: &Seen| {
+            p.pos.is_none_or(|pos| {
+                crate::knowledge::in_view_cone(view.facing, own, pos, crate::knowledge::VIEW_HALF_DEG)
+            }) || (self.target == Some(p.pid)
+                && self.vis.get(&p.pid).is_some_and(|v| since(now, v.1) < FLICKER_MS))
+        };
+        let cone: Vec<bool> = enemies.iter().map(in_cone).collect();
+        let why: Vec<Option<&'static str>> = enemies
+            .iter()
+            .zip(&cone)
+            .map(|(p, c)| match sight_reason(view, p) {
+                None if human && !c => Some("out_of_view"),
+                r => r,
+            })
+            .collect();
+        // BOT-227: the marks: every enemy seen now (a clear line in the cone), forgotten when down
+        self.chose_at = Some(now);
+        self.seen_now.clear();
+        for ((p, r), c) in enemies.iter().zip(&why).zip(&cone) {
+            if self.down.contains_key(&p.pid) {
+                self.memory.forget(p.pid);
+            } else if let (None, true, Some(pos)) = (r, c, p.pos) {
+                self.seen_now.insert(p.pid);
+                self.memory.saw(now, p.pid, pos);
+                self.sighted.insert(p.pid, (now, pos));
+            }
+        }
+        self.memory.tick(now, own, !self.seen_now.is_empty());
         for (p, reason) in enemies.iter().zip(&why) {
             match (*reason, self.unseen.get(&p.pid).copied()) {
                 (Some(why), None) => {
@@ -1350,7 +1708,13 @@ impl Shooter {
             }
             // the last known position: in sight, or streamed from behind a wall (the patrol goal once the server
             // stops showing it)
-            if matches!(reason, None | Some("occluded")) && !self.down.contains_key(&p.pid) {
+            // BOT-226: the human style keeps only what it saw
+            let noted = if human {
+                reason.is_none()
+            } else {
+                matches!(reason, None | Some("occluded"))
+            };
+            if noted && !self.down.contains_key(&p.pid) {
                 if let Some(pos) = p.pos {
                     self.seen_at.entry(p.pid).or_insert((pos, pos)).0 = pos;
                 }
@@ -1378,6 +1742,8 @@ impl Shooter {
                 .filter(|(p, _)| !self.down.contains_key(&p.pid) && p.pos.is_some())
                 .map(|(p, _)| *p)
                 .collect();
+            // BOT-224: only the enemies within HUNT_NEAR are shared out while there are any
+            let c = near_first(c, |p| p.pos.unwrap_or(own), own);
             let at: Vec<[f32; 3]> = c.iter().filter_map(|p| p.pos).collect();
             crate::spread::pick(own_pid, own, &view.mates, &at).map(|i| c[i])
         };
@@ -1461,7 +1827,11 @@ impl Shooter {
         // nobody in sight: go find the nearest enemy behind a wall (its current position); else patrol toward
         // where an unseen enemy was last seen, then toward where it first appeared (its spawn area)
         self.patrol = None;
-        if best.is_none() {
+        // BOT-227: the human style walks to the freshest mark (where it saw or heard an enemy), never to a place it
+        // did not see
+        if best.is_none() && human {
+            self.patrol = self.memory.lead(now).map(|(_, m)| m.place);
+        } else if best.is_none() {
             self.patrol = if view.mates.is_empty() {
                 nearest(Some("occluded"))
             } else {
@@ -1508,7 +1878,11 @@ impl Shooter {
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|c| c.1)
             } else {
-                let at: Vec<[f32; 3]> = cands.iter().map(|c| c.1).collect();
+                // BOT-224: the places within HUNT_NEAR first
+                let at: Vec<[f32; 3]> = near_first(cands, |c| c.1, own)
+                    .into_iter()
+                    .map(|c| c.1)
+                    .collect();
                 crate::spread::pick(own_pid, own, &view.mates, &at).map(|i| at[i])
             };
         }
@@ -1605,6 +1979,54 @@ impl Shooter {
             });
         }
         Ok(v)
+    }
+
+    /// BOT-207 / BOT-208: one step of the hand toward `point` (the target's aim point when `seen`, else its last seen
+    /// place), from the real view `cur`; sets the look. `None`: nothing to aim at (the look stays).
+    #[allow(clippy::too_many_arguments)]
+    fn hand_aim(
+        &mut self,
+        now: Millis,
+        dt: u32,
+        hp: &crate::handaim::Params,
+        sk: &Skill,
+        cur: (f32, f32),
+        eye: [f32; 3],
+        point: Option<[f32; 3]>,
+        seen: bool,
+        moving: bool,
+    ) -> Option<(f32, f32)> {
+        let pt = point?;
+        let dist = len(sub(pt, eye));
+        // BOT-249: between bursts (a shot left lately, none due now) the human style's hand drifts
+        // more; BOT-243 starts the next burst only with the crosshair back on the target
+        let between = self.last_shot.is_some_and(|t| since(now, t) <= crate::gait::LOOSE_MS);
+        let loose = if self.gait_trigger && self.cfg.style.human() && self.burst_left == 0 && between {
+            skill::curve(&crate::gait::table::LOOSE, sk.level)
+        } else {
+            1.0
+        };
+        let input = crate::handaim::Input {
+            view: cur,
+            goal: aim_angles(eye, pt),
+            dist,
+            max_rate: sk.turn_rad_s(),
+            recoil: self.recoil,
+            moving,
+            seen,
+            // BOT-23 / BOT-178: the rifle error's widening holds for the hand's drift too (none at a rusher, through
+            // a scope or with a melee weapon, as for the classic aim)
+            widen: match self.held {
+                Some(h) if self.rush.is_none() && !self.scoped(&h) && !self.is_melee(&h) => {
+                    sk.aim_error_scale(dist)
+                }
+                _ => 1.0,
+            },
+            loose,
+        };
+        let a = self.hand.step(now, dt, hp, &input);
+        self.look = Some(a);
+        Some(a)
     }
 
     /// The skill's turn rate in radians per second (`None` = instant aim).
@@ -1723,6 +2145,18 @@ impl Shooter {
         self.rush = None;
         self.given_up.retain(|_, until| later(*until, now));
         let chosen = self.choose(now, view, out);
+        // BOT-220 / BOT-221: the human style reloads like a person (in sight of a foe or not)
+        if self.cfg.style.human() {
+            self.human_reload(now, out);
+            // BOT-222: the enemies whose shots it may hear
+            self.foes = view
+                .players
+                .iter()
+                .filter(|p| Some(p.pid) != view.own_pid && view.own_team.is_none_or(|t| p.team != t))
+                .map(|p| p.pid)
+                .collect();
+            self.hear_steps(now, view, sk.level);
+        }
         let melee = self.held.is_some_and(|h| self.is_melee(&h));
         // BOT-126: with a melee weapon only a near enemy is fought and no unseen one followed (BOT-172: a knife run
         // keeps its patrol: the walk goes on)
@@ -1739,9 +2173,31 @@ impl Shooter {
             self.ready_at = None;
             self.goal = None;
             self.target_dist = None;
+            // BOT-222: a human-style bot turns toward the shot it heard (a bearing, never the place), at its turn rate
+            if let Some(p) = self.heard_turn(now) {
+                let want = aim_angles(Self::eye(view), p);
+                let cur = view.facing.or(self.look).unwrap_or(want);
+                self.look = Some(skill::turn_toward(cur, want, sk.turn_rad_s() * dt as f32 / 1000.0));
+                if let Some(h) = self.hearing.heard().filter(|h| self.heard_said != Some(h.turn_at)) {
+                    self.heard_said = Some(h.turn_at);
+                    out.push(Action::Event(
+                        "heard",
+                        json!({"pid": h.pid, "guess": h.guess, "err_deg": h.err_deg}),
+                    ));
+                }
+            } else if let Some(p) = self.preaim_point(now, view) {
+                // BOT-227: a human-style bot pre-aims at where it saw an enemy last, at its turn rate
+                let want = aim_angles(Self::eye(view), p);
+                let cur = view.facing.or(self.look).unwrap_or(want);
+                self.look = Some(skill::turn_toward(cur, want, sk.turn_rad_s() * dt as f32 / 1000.0));
+            }
             // the body keeps facing where it last looked
             return;
         };
+        // BOT-222: a foe in sight: what was heard is let go
+        if self.cfg.style.human() {
+            self.hearing.forget();
+        }
         if self.target != Some(target.pid) {
             // BOT-146: the target switched away from counts as lost now (switching back is a re-acquire)
             if let Some((p, _)) = self.ready_at {
@@ -1749,6 +2205,8 @@ impl Shooter {
             }
             self.target = Some(target.pid);
             self.ready_at = None;
+            // BOT-207: the hand knows nothing yet of the new target's motion
+            self.hand.new_target();
             out.push(Action::Event(
                 "target",
                 json!({"pid": target.pid, "obj": target.obj, "team": target.team, "pos": target.pos}),
@@ -1790,27 +2248,18 @@ impl Shooter {
                 tpos[2] - v[2] * lag,
             ]
         });
-        // BOT-161: a rusher (a Quarantine human's infected) within RUSH_RANGE is fired at full-auto; one coming nearly
-        // head-on (crossing slower than HEAD_ON_CROSSING) is aimed at the head band
+        // BOT-161: a rusher (a Quarantine human's infected) within RUSH_RANGE is fired at full-auto
         let rush = view.rushers.contains(&target.pid)
             && len(sub(tpos, eye)) <= RUSH_RANGE
             && !self.held.is_some_and(|h| self.is_sniper(h.weapon) || self.is_melee(&h));
-        let head_on = rush
-            && vel.is_none_or(|v| {
-                let (dx, dz) = (tpos[0] - eye[0], tpos[2] - eye[2]);
-                let l = (dx * dx + dz * dz).sqrt().max(1.0);
-                ((v[0] * dz - v[2] * dx) / l).abs() < HEAD_ON_CROSSING
-            });
-        self.rush = rush.then_some(head_on);
+        self.rush = rush.then_some(());
         // BOT-170: a good player's aim point sits higher (toward the head band)
-        let mut lift = if head_on {
-            HEAD_AIM_FRACTION
-        } else {
-            AIM_HEIGHT_FRACTION + sk.aim_lift
-        };
+        // DC-DEFAULT: DSV-741 (proposed; amends BOT-161 (2), owner report 2026-12-07 "some of the infected easily got
+        // headshotted") a rusher coming head-on is aimed at as anyone else, not at the head band
+        let mut lift = AIM_HEIGHT_FRACTION + sk.aim_lift;
         // BOT-170: a skilled bot shoots at what it sees: with the line to its aim point blocked (a target behind a
         // waist-high wall, a crate, a corner) it aims at the chest or the head when that line is clear
-        if let (true, Some(w)) = (sk.keep_sight && !head_on, view.world.as_deref()) {
+        if let (true, Some(w)) = (sk.keep_sight, view.world.as_deref()) {
             let at = |f: f32| [tpos[0], tpos[1] + f * half[1], tpos[2]];
             if !crate::hunt::line_clear(w, eye, at(lift)) {
                 if let Some(f) = PEEK_FRACTIONS
@@ -1850,8 +2299,18 @@ impl Shooter {
             base.1 + self.wander.1 + self.over.1 + self.recoil,
         );
         let cur = view.facing.or(self.look).unwrap_or(want);
-        let aim = skill::turn_toward(cur, want, sk.turn_rad_s() * dt as f32 / 1000.0);
-        self.look = Some(aim);
+        // BOT-203: the human style moves the crosshair below, once the line is known (BOT-207 / BOT-208)
+        let hand = self.cfg.style.human();
+        let hp = crate::handaim::Params::of(sk.level);
+        let mut aim = if hand {
+            cur
+        } else {
+            skill::turn_toward(cur, want, sk.turn_rad_s() * dt as f32 / 1000.0)
+        };
+        if !hand {
+            self.look = Some(aim);
+        }
+        let moving_now = view.moving.any_move || view.moving.airborne;
         // the line from the eye to the aim point must be clear in the loaded world
         let Some(world) = view.world.clone() else {
             if !self.no_world_said {
@@ -1903,12 +2362,25 @@ impl Shooter {
                 _ => self.far_since = Some((target.pid, now)),
             }
         }
+        // BOT-208: the target's last place and motion in clear sight (the hand aims there while it is hidden)
+        if hand && sight.is_ok() {
+            self.hand_seen = Some((target.pid, aim_at, vel.unwrap_or([0.0; 3]), now));
+        }
         if let Err(why) = sight {
-            self.goal = target.pos;
+            self.goal = self.blocked_goal(now, &target);
             self.target_dist = None;
+            // BOT-208: no tracking through the wall: the hand aims at the last seen place (led for a moment)
+            if hand {
+                let last = self
+                    .hand_seen
+                    .filter(|s| s.0 == target.pid)
+                    .and_then(|s| crate::handaim::last_seen_point((s.1, s.2, s.3), now));
+                self.hand_aim(now, dt, &hp, &sk, cur, eye, last, false, moving_now);
+            }
             // BOT-170: a skilled bot keeps its reaction through a line blocked for less than FLICKER_MS (a target
             // strafing past a post, peeking a corner): the delay is not drawn afresh when the line comes back
-            if sk.keep_sight && self.ready_at.is_some_and(|r| r.0 == target.pid) {
+            // BOT-208: with the hand every level keeps it, for its own keep time
+            if (sk.keep_sight || hand) && self.ready_at.is_some_and(|r| r.0 == target.pid) {
                 if self.blocked_at.is_none_or(|b| b.0 != target.pid) {
                     self.blocked_at = Some((target.pid, now));
                 }
@@ -1928,9 +2400,10 @@ impl Shooter {
         self.goal = None;
         self.target_dist = Some(len(sub(tpos, view.own_pos)));
         // BOT-170: a block that lasted longer than a flicker ends the kept reaction (lost then: a re-acquire)
+        let flicker_ms = if hand { hp.keep_ms } else { FLICKER_MS };
         if let Some((pid, at)) = self.blocked_at.take() {
             if pid == target.pid
-                && since(now, at) > FLICKER_MS
+                && since(now, at) > flicker_ms
                 && self.ready_at.take().is_some()
             {
                 self.lost.insert(pid, at);
@@ -1956,13 +2429,26 @@ impl Shooter {
                     .lost
                     .get(&target.pid)
                     .is_some_and(|t| since(now, *t) <= skill::REACQUIRE_WINDOW_MS);
-                let full = sk.draw_reaction_ms(&mut self.react_rng);
+                // BOT-208: the hand's perception delay (its acquisition follows from the follower and the fire
+                // tolerance) in place of BOT-22 / BOT-146's whole reaction
+                let full = if hand {
+                    self.hand.draw_delay(&hp, false)
+                } else {
+                    sk.draw_reaction_ms(&mut self.react_rng)
+                };
+                let reacq = |s: &mut Self| {
+                    if hand {
+                        s.hand.draw_delay(&hp, true)
+                    } else {
+                        sk.draw_reacquire_ms(&mut s.react_rng)
+                    }
+                };
                 let (mut delay, kind) = if again {
-                    (sk.draw_reacquire_ms(&mut self.react_rng), "reacquire")
+                    (reacq(self), "reacquire")
                 } else {
                     let switching = was_engaged.is_some_and(|t| since(now, t) <= FLICKER_MS);
                     let in_sight = self.vis.get(&target.pid).map_or(0, |v| since(now, v.0));
-                    let re = sk.draw_reacquire_ms(&mut self.react_rng);
+                    let re = reacq(self);
                     let rest = full.saturating_sub(in_sight).max(re);
                     if switching && rest < full {
                         (rest, "switch")
@@ -1976,6 +2462,14 @@ impl Shooter {
                     .held
                     .filter(|h| self.scoped(h))
                     .map_or(0, |_| sk.sniper_settle_ms);
+                // BOT-239: the human style's first shot at a fresh sighting settles after the perception delay (the
+                // hand aims on meanwhile)
+                let gait = if hand && kind == "new" && self.gait_settle {
+                    crate::gait::first_settle_ms(sk.level)
+                } else {
+                    0
+                };
+                let settle = settle.max(gait);
                 self.settle_hold = (settle > 0).then(|| {
                     let from = now.wrapping_add(delay);
                     (from, from.wrapping_add(settle))
@@ -1984,11 +2478,18 @@ impl Shooter {
                 self.first_of_sighting = true;
                 let at = now.wrapping_add(delay);
                 self.ready_at = Some((target.pid, at));
+                self.gait_wait = (gait > 0 && gait == settle).then_some((target.pid, at));
+                self.threat_rolled = false;
                 self.lost.remove(&target.pid);
                 self.burst_left = 0;
                 self.stats.reactions += 1;
-                // BOT-90: a fresh sighting (or a switch) overshoots by a fraction of the turn still to make
-                if kind != "reacquire" {
+                // BOT-208: the hand waits its perception delay (the sniper's settle is waiting with it)
+                if hand {
+                    self.hand.hold(now.wrapping_add(delay.saturating_sub(settle)));
+                }
+                // BOT-90: a fresh sighting (or a switch) overshoots by a fraction of the turn still to make (the hand
+                // overshoots by its own follower)
+                if kind != "reacquire" && !hand {
                     let dy = skill::wrap_diff(true_want.0, aim.0);
                     let dp = true_want.1 - aim.1;
                     let cap = sk.overshoot_cap_deg.to_radians();
@@ -2006,6 +2507,12 @@ impl Shooter {
                 at
             }
         };
+        // BOT-207: the hand moves toward what it sees
+        if hand {
+            if let Some(a) = self.hand_aim(now, dt, &hp, &sk, cur, eye, Some(aim_at), true, moving_now) {
+                aim = a;
+            }
+        }
         if let Some(r) = self.reload_until {
             if later(r, now) {
                 return;
@@ -2031,7 +2538,30 @@ impl Shooter {
         }
         // turn before fire: no shot until the aim is within the tolerance of the aim point (the lag, the wander
         // and the recoil are part of the miss, not a reason to wait: a person fires at what they think they see)
-        if skill::angle_between(aim, true_want)
+        // BOT-208: the hand fires once its crosshair (the recoil climb aside: a person keeps spraying) is within its
+        // tolerance of the point it aims at (the wander is part of the miss, not a reason to wait)
+        if hand {
+            let g = aim_angles(eye, aim_at);
+            let w = self.hand.wander();
+            // a burst under way keeps the trigger held unless the crosshair is far off (a person sprays at a strafe)
+            let held = if self.burst_left > 0 {
+                crate::handaim::HELD_TOL
+            } else {
+                1.0
+            };
+            // BOT-243: the human style starts a burst only with its crosshair on the target itself (a person fires
+            // when they see it on; the wander is how loose the hand is between shots), a burst under way as before
+            let (at, on) = if self.gait_trigger && self.burst_left == 0 {
+                (g, crate::skill::curve(&crate::gait::table::ON_TOL, sk.level))
+            } else {
+                ((g.0 + w.0, g.1 + w.1), 1.0)
+            };
+            if skill::angle_between((aim.0, aim.1 - self.recoil), at)
+                > hp.fire_tol(far) * held * on
+            {
+                return;
+            }
+        } else if skill::angle_between(aim, true_want)
             > sk.fire_tolerance_deg.to_radians() + skill::angle_between(want, true_want)
         {
             return;
@@ -2046,6 +2576,17 @@ impl Shooter {
                 self.put_away_empty(now, out);
                 return;
             }
+            // BOT-221: dry in a fight, the human style asks for a cover within a short run before it reloads
+            if hand {
+                if self.empty_hold.is_none() && self.reload_until.is_none() {
+                    self.empty_hold = Some((now, None));
+                    out.push(Action::Event(
+                        "reload_hold",
+                        json!({"ammo": h.ammo, "stock": h.stock, "pid": target.pid}),
+                    ));
+                }
+                return;
+            }
             self.reload_until = Some(now.wrapping_add(self.cfg.reload_ms));
             self.stats.reloads += 1;
             out.push(Action::Event(
@@ -2056,6 +2597,11 @@ impl Shooter {
             return;
         }
         if self.burst_left == 0 {
+            // BOT-249: the burst starts with the hand steadied: the drift it had between bursts shrinks to an in-burst
+            // one (the crosshair is on the target now, BOT-243)
+            if hand && self.gait_trigger {
+                self.hand.steady(1.0 / skill::curve(&crate::gait::table::LOOSE, sk.level).max(1.0));
+            }
             // DC-DEFAULT: BOT-97 (proposed) a sniper rifle fires one aimed shot per burst (then the pause, at least the
             // rifle's own shot cycle); other weapons burst as BOT-24; BOT-161: at a rusher the clip in one burst
             self.burst_left = if self.rush.is_some() {
@@ -2064,7 +2610,26 @@ impl Shooter {
                 1
             } else {
                 // BOT-178: near the target a burst is longer (a good player holds the trigger)
-                let (lo, hi) = sk.burst_at(far);
+                // BOT-209: with the hand, taps far, short bursts in the middle, held close, by the gun's kind (a
+                // scatter gun or a scoped rifle is left as it is; a gun whose own least shot gap is short is an SMG)
+                let (lo, hi) = if hand && self.hand.switches.bursts {
+                    let kind = if h.pellets > 1 || self.scoped(&h) {
+                        crate::handaim::Kind::Other
+                    } else if h.cycle_ms.is_some_and(|g| g <= crate::handaim::SMG_GAP_MS) {
+                        crate::handaim::Kind::Smg
+                    } else {
+                        crate::handaim::Kind::Rifle
+                    };
+                    crate::handaim::burst_at(
+                        sk.level,
+                        kind,
+                        far,
+                        sk.burst_at(far),
+                        (sk.burst_min, sk.burst_max),
+                    )
+                } else {
+                    sk.burst_at(far)
+                };
                 self.aim_rng.range(lo, hi)
             };
             self.burst_fired = 0;
@@ -2076,12 +2641,23 @@ impl Shooter {
         // BOT-90: a moving shooter errs more; every shot of a burst climbs the aim a little
         let moving = view.moving.any_move || view.moving.airborne;
         let mut sk_shot = sk;
-        if moving {
+        if hand && !melee {
+            // BOT-207: what is left of BOT-23's per-shot error is a hand tremor (the miss is where the crosshair
+            // is); through a scope BOT-114 / BOT-123's factors as before
+            let t = hp.tremor_rad.to_degrees() * if moving { hp.moving_k } else { 1.0 };
+            sk_shot.aim_sigma_deg = if self.scoped(&h) {
+                t * SCOPED_SIGMA_FACTOR * sk.sniper_sigma_mult
+            } else {
+                t
+            };
+        } else if moving {
             sk_shot.aim_sigma_deg *= sk.moving_factor;
         }
         // BOT-114: a shot through the scope is aimed with more care (a person holds the crosshair on the target)
         // BOT-123: but not as much care as a person: the sniper multiplier of the skill (1.6 at 50) widens it again
-        if self.scoped(&h) {
+        if hand && !melee {
+            // BOT-207: the tremor above, no floor or widening (the hand's wander has its own floor)
+        } else if self.scoped(&h) {
             sk_shot.aim_sigma_deg *= SCOPED_SIGMA_FACTOR * sk.sniper_sigma_mult;
         } else if !melee {
             // DC-DEFAULT: BOT-135 (proposed) near the target the error has a floor in units at the target, grown by
@@ -2109,6 +2685,10 @@ impl Shooter {
         let (reports, hits) = self.skill_shot(view, &target, &h, &world, aim, &sk_shot, f);
         if hits > 0 {
             self.hit_on.insert(target.pid, now);
+            // BOT-244: the human style keeps the trigger down while it hits (one more shot a hit, up to the clip)
+            if hand && self.gait_trigger && self.rush.is_none() {
+                self.burst_left = (self.burst_left + 1).min(h.clip.max(1));
+            }
         }
         self.recoil -= sk.recoil_deg.to_radians();
         self.spread_f = h.spread.grow(f);
@@ -2119,6 +2699,9 @@ impl Shooter {
             // DC-DEFAULT: BOT-24 (proposed) the pause varies by +-25 % (BOT-161: none at a rusher); BOT-178: shorter
             // near the target
             (sk.burst_pause_at(far) as f32 * (0.75 + 0.5 * self.aim_rng.unit())) as u32
+        } else if hand && self.gait_trigger && h.cycle_ms.is_some() {
+            // BOT-242: the human style fires a burst at the gun's own rate (a held trigger), not the bot's shot period
+            h.cycle_ms.unwrap_or(0).max(crate::gait::TRIGGER_FLOOR_MS)
         } else {
             self.cfg.shot_period_ms
         }
@@ -2398,6 +2981,120 @@ impl Shooter {
 
     /// Runs the shooter at `now`.
     pub fn poll(&mut self, now: Millis, view: &View) -> Vec<Action> {
+        let mut out = self.poll_inner(now, view);
+        if self.alive && self.chose_at == Some(now) {
+            self.count_blind(now, view, &mut out);
+        }
+        out
+    }
+
+    /// BOT-228: this poll's acts toward an enemy the bot had no knowledge of (not seen now in its cone, no mark):
+    /// a shot at him, its aim on him as its target, its hunt walk to his true place. Counted in both styles; the
+    /// human style logs each new stretch (`blind`).
+    fn count_blind(&mut self, now: Millis, view: &View, out: &mut Vec<Action>) {
+        let known = |pid: u8| self.seen_now.contains(&pid) || self.memory.knows(now, pid).is_some();
+        let fired = out.iter().any(|a| matches!(a, Action::Fire(_)));
+        let tgt = self.target.filter(|p| !known(*p));
+        let shot = fired && tgt.is_some();
+        let aim = self.look.is_some() && tgt.is_some();
+        let walk_on = self.hunt_goal().and_then(|g| {
+            view.players
+                .iter()
+                .filter(|p| Some(p.pid) != view.own_pid && view.own_team.is_none_or(|t| p.team != t))
+                .filter(|p| !self.down.contains_key(&p.pid) && !known(p.pid))
+                // BOT-19's places of a human-style bot are places it saw him at (BOT-226): a walk there is no blind
+                // one even when he still stands there after the mark is gone (the classic style notes streamed
+                // places behind walls too, so its walks there count)
+                .filter(|p| {
+                    !(self.cfg.style.human()
+                        && self.seen_at.get(&p.pid).is_some_and(|(l, f)| {
+                            (l[0] - g[0]).hypot(l[2] - g[2]) < 1.0 || (f[0] - g[0]).hypot(f[2] - g[2]) < 1.0
+                        }))
+                })
+                .find(|p| p.pos.is_some_and(|q| (q[0] - g[0]).hypot(q[2] - g[2]) < 1.0))
+                .map(|p| p.pid)
+        });
+        let began = self.blind.poll(shot, aim, walk_on.is_some());
+        if self.cfg.style.human() {
+            for (i, kind) in ["shot", "aim", "walk"].into_iter().enumerate() {
+                if began[i] {
+                    out.push(Action::Event(
+                        "blind",
+                        json!({"kind": kind, "pid": if i == 2 { walk_on } else { tgt }}),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// BOT-227: where to walk for a target whose line is blocked: its true place for the classic style, where it
+    /// was seen last for the human style.
+    fn blocked_goal(&self, now: Millis, target: &Seen) -> Option<[f32; 3]> {
+        if self.cfg.style.human() {
+            self.memory.knows(now, target.pid).map(|m| m.place)
+        } else {
+            target.pos
+        }
+    }
+
+    /// BOT-227: the place a human-style bot with no target pre-aims at now (where it saw an enemy last, at
+    /// chest height), if any.
+    fn preaim_point(&self, now: Millis, view: &View) -> Option<[f32; 3]> {
+        if !self.cfg.style.human() || self.target.is_some() || !self.alive {
+            return None;
+        }
+        let (_, m) = self.memory.preaim(now)?;
+        Some([m.place[0], m.place[1] + AIM_HEIGHT_FRACTION * view.own_dims[1], m.place[2]])
+    }
+
+    /// BOT-235 (human style): with no target, an enemy it heard (not seen) within `r` (flat) of `pos` at most
+    /// `max_age` ms ago.
+    pub fn heard_near(&self, now: Millis, pos: [f32; 3], r: f32, max_age: Millis) -> bool {
+        self.cfg.style.human()
+            && self.target.is_none()
+            && self.alive
+            && self.memory.lead_all(now).iter().any(|(_, m)| {
+                m.source == crate::knowledge::Source::Sound
+                    && since(now, m.at) <= max_age
+                    && (m.place[0] - pos[0]).hypot(m.place[2] - pos[2]) <= r
+            })
+    }
+
+    /// BOT-235 (human style): the bot knows of no enemy now (none seen, no live mark).
+    pub fn knows_none(&self, now: Millis) -> bool {
+        self.seen_now.is_empty() && self.memory.lead(now).is_none()
+    }
+
+    /// BOT-233: when and where the bot last saw this enemy (in its view cone, on a clear line).
+    pub fn seen_at(&self, pid: u8) -> Option<(Millis, [f32; 3])> {
+        self.sighted.get(&pid).copied()
+    }
+
+    /// BOT-227: a human-style bot pre-aims now (its walk should not turn its view).
+    pub fn preaims(&self, now: Millis) -> bool {
+        self.cfg.style.human()
+            && self.target.is_none()
+            && self.alive
+            && self.heard_turn(now).is_none()
+            && self.memory.preaim(now).is_some()
+    }
+
+    /// BOT-227: the bot knows of this enemy now (seen at the last choice, or a live mark).
+    pub fn knows(&self, now: Millis, pid: u8) -> bool {
+        self.seen_now.contains(&pid) || self.memory.knows(now, pid).is_some()
+    }
+
+    /// BOT-227 (human style): the enemies the bot knows of now and where it thinks they are (seen now: where they
+    /// are; else the mark).
+    pub fn known_places(&self, now: Millis) -> Vec<(u8, [f32; 3])> {
+        self.memory
+            .lead_all(now)
+            .into_iter()
+            .map(|(p, m)| (p, m.place))
+            .collect()
+    }
+
+    fn poll_inner(&mut self, now: Millis, view: &View) -> Vec<Action> {
         let mut out = Vec::new();
         if !self.alive {
             return out;
@@ -2543,7 +3240,7 @@ impl Shooter {
                 p
             }
             Err(why) => {
-                self.goal = target.pos;
+                self.goal = self.blocked_goal(now, &target);
                 if self.sight != Some(false) {
                     self.sight = Some(false);
                     out.push(Action::Event(
@@ -2953,8 +3650,43 @@ impl Shooter {
     }
 }
 
+/// BOT-224: a hunting bot shares out with its team only the enemies (or places to patrol to) within this flat
+/// distance while there are any; farther ones count only when none is nearer. On a composed community map of several
+/// hundred MB the share-out sent bots to enemies tens of thousands of units away past nearer ones. The farthest two
+/// player spawns of any original map stand 10,313 units apart (flat), so there every candidate is within it and the
+/// choice is the one before.
+// DC-DEFAULT: BOT-224 (proposed)
+pub const HUNT_NEAR: f32 = 16_000.0;
+
+/// BOT-224: the items of `v` within [`HUNT_NEAR`] (flat) of `own`, in their order, or all of `v` when none is.
+fn near_first<T>(v: Vec<T>, at: impl Fn(&T) -> [f32; 3], own: [f32; 3]) -> Vec<T> {
+    let near =
+        |p: [f32; 3]| ((p[0] - own[0]).powi(2) + (p[2] - own[2]).powi(2)).sqrt() <= HUNT_NEAR;
+    if v.iter().any(|x| near(at(x))) {
+        v.into_iter().filter(|x| near(at(x))).collect()
+    } else {
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bot224_near_candidates_first_far_ones_only_when_none_is_near() {
+        let own = [0.0, 0.0, 0.0];
+        let v = vec![
+            [30_000.0, 0.0, 0.0],
+            [500.0, 900.0, 0.0],
+            [0.0, 0.0, -15_000.0],
+        ];
+        assert_eq!(near_first(v.clone(), |p| *p, own), vec![v[1], v[2]]);
+        let far = vec![[40_000.0, 0.0, 0.0], [0.0, 0.0, 20_000.0]];
+        assert_eq!(near_first(far.clone(), |p| *p, own), far);
+        // the farthest spawns of an original map stand 10,313 apart: all near
+        let orig = vec![[10_313.0, 0.0, 0.0], [5_000.0, 0.0, 5_000.0]];
+        assert_eq!(near_first(orig.clone(), |p| *p, own), orig);
+    }
+
     use super::*;
 
     fn view(players: Vec<Seen>) -> View {
@@ -4584,18 +5316,18 @@ mod tests {
         assert!(near30_pause < 0.8 * far30_pause, "30: {near30_pause} vs {far30_pause}");
     }
 
-    /// BOT-161: at a rusher within range the bot holds the trigger (no burst pause: every gap is the shot cycle) and,
-    /// the rusher coming head-on, aims at the head band, so more of its hits name the head node (BOT-165); at anyone
-    /// else it bursts at the body.
+    /// BOT-161: at a rusher within range the bot holds the trigger (no burst pause: every gap is the shot cycle, but
+    /// for the reloads); at anyone else it bursts. DSV-741: a rusher coming head-on is aimed at as anyone else, so its
+    /// head share stays a player's (BOT-165's 10..22 %), far below the head band aim's half of the hits before.
     #[test]
-    fn a_rusher_is_fired_at_full_auto_and_head_hits_name_the_head_node() {
+    fn a_rusher_is_fired_at_full_auto_at_the_usual_aim_point() {
         let run = |rushers: Vec<u8>| {
             let mut s = skilled(50);
             s.cfg.zone_nodes = Some(TEST_ZONES);
             let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 400.0])], (0.0, 0.0));
             v.rushers = rushers;
             let (mut times, mut nodes) = (Vec::new(), Vec::new());
-            for t in (0..6_000).step_by(10) {
+            for t in (0..30_000).step_by(10) {
                 let a = s.poll(t, &v);
                 for f in fires(&a) {
                     times.push(t);
@@ -4608,16 +5340,20 @@ mod tests {
         };
         let (gaps, nodes) = run(vec![1]);
         assert!(gaps.len() > 20, "{gaps:?}");
-        assert!(gaps.iter().all(|g| *g < 2 * DEFAULT_FIRE_INTERVAL_MS), "{gaps:?}");
+        assert!(
+            gaps.iter()
+                .all(|g| *g < 2 * DEFAULT_FIRE_INTERVAL_MS || *g >= 2000),
+            "{gaps:?}"
+        );
         let share = |nodes: &[u8]| {
             nodes.iter().filter(|n| **n == 9).count() as f32 / nodes.len().max(1) as f32
         };
         let rush_head = share(&nodes);
-        assert!(rush_head > 0.5, "head hits name the head node: {nodes:?}");
-        let (gaps, nodes) = run(Vec::new());
+        println!("rusher: {rush_head:.2} of {} hits on the head", nodes.len());
+        assert!(nodes.len() > 20, "{nodes:?}");
+        assert!(rush_head < 0.3, "a player's head share at a rusher: {nodes:?}");
+        let (gaps, _) = run(Vec::new());
         assert!(gaps.iter().any(|g| *g >= 2 * DEFAULT_FIRE_INTERVAL_MS), "{gaps:?}");
-        // (body hits at the centre aim: the BOT-12 test; with BOT-23's error few land in 6 s here)
-        assert!(share(&nodes) < rush_head, "{nodes:?}");
     }
 
     /// BOT-170: against a player strafing left and right at run speed 400 units away (the way a person dodges), the
@@ -5356,5 +6092,655 @@ mod tests {
         assert!((26.0..=40.0).contains(&m30), "skill 30 close {m30}");
         assert!((38.0..=52.0).contains(&m50), "skill 50 close {m50}");
         assert!(m65 > m30 + 15.0, "skill 65 {m65} vs 30 {m30}");
+    }
+
+    /// A human-style shooter (BOT-203) like [`skilled`]: the same gun, level and seed.
+    /// A human-style shooter without BOT-239's settle (the hand aim and its own delays alone).
+    fn human_hand(level: u8) -> Shooter {
+        let mut s = human(level);
+        s.gait_settle = false;
+        s.gait_trigger = false;
+        s
+    }
+
+    /// A human-style shooter with BOT-242..244's trigger but without BOT-239's settle.
+    fn human_trigger(level: u8) -> Shooter {
+        let mut s = human(level);
+        s.gait_settle = false;
+        s
+    }
+
+    fn human(level: u8) -> Shooter {
+        let base = skilled(level);
+        let mut s = Shooter::new(ShooterConfig {
+            style: crate::style::Style::Human,
+            ..base.config().clone()
+        });
+        s.on_life(0, 1);
+        s.on_grant(grant(0, 9, 9, 300.0));
+        s
+    }
+
+    /// The looks of a run (time, yaw and pitch) and the times of its shots.
+    type Looks = (Vec<(Millis, (f32, f32))>, Vec<Millis>);
+
+    /// Polls `s` every 10 ms from `t0` to `t1` with the look fed back as the facing; the looks and the shot times.
+    fn run_looks(s: &mut Shooter, v: &mut View, t0: Millis, t1: Millis) -> Looks {
+        let (mut looks, mut shots) = (Vec::new(), Vec::new());
+        let mut t = t0;
+        while t <= t1 {
+            let a = s.poll(t, v);
+            v.facing = s.look().or(v.facing);
+            if let Some(l) = s.look() {
+                looks.push((t, l));
+            }
+            if !fires(&a).is_empty() {
+                shots.push(t);
+            }
+            t += 10;
+        }
+        (looks, shots)
+    }
+
+    /// BOT-239: the first shot at a fresh sighting waits the settle after the perception delay (the hand moves on
+    /// meanwhile); a re-acquisition does not.
+    #[test]
+    fn bot239_the_first_shot_at_a_fresh_sighting_settles() {
+        let delay = |settle: bool| {
+            let mut s = human(50);
+            s.gait_settle = settle;
+            let v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (0.0, 0.0));
+            let a = s.poll(0, &v);
+            let r = event(&a, "reaction").unwrap();
+            assert_eq!(r["kind"], "new");
+            r["delay_ms"].as_u64().unwrap() as u32
+        };
+        let settle = crate::gait::first_settle_ms(50);
+        assert_eq!(delay(true), delay(false) + settle);
+    }
+
+    /// BOT-248: a hit from the target ends the settle (the shot is due THREAT_MS later, never before the perception
+    /// delay ran); the target's aim ends it by the level's notice chance, rolled once a settle; the classic style and a
+    /// shooter not settling have nothing to cut.
+    #[test]
+    fn bot248_a_threat_ends_the_settle_of_the_first_shot() {
+        let start = |level: u8, seed: u64| {
+            let base = skilled(level);
+            let mut s = Shooter::new(ShooterConfig {
+                style: crate::style::Style::Human,
+                seed,
+                ..base.config().clone()
+            });
+            s.on_life(0, 1);
+            s.on_grant(grant(0, 9, 9, 300.0));
+            let v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (0.0, 0.0));
+            let a = s.poll(0, &v);
+            let delay = event(&a, "reaction").unwrap()["delay_ms"].as_u64().unwrap() as u32;
+            (s, delay)
+        };
+        let (mut s, delay) = start(50, 1);
+        assert_eq!(s.settling_on(), Some(1));
+        let perceive = delay - crate::gait::first_settle_ms(50);
+        let react = skill::curve(&crate::gait::table::THREAT_MS, 50).round() as u32;
+        // a hit at 10 ms, inside the perception delay: due after the delay plus the reaction
+        assert_eq!(s.on_threat(10, true), Some(delay - (perceive + react)));
+        assert_eq!(s.ready_at, Some((1, perceive + react)));
+        assert_eq!(s.settling_on(), None);
+        assert_eq!(s.on_threat(20, true), None, "once");
+        // the aim: rolled once a settle, noticed by about the level's share
+        let noticed = |level: u8| {
+            (0..200u64)
+                .filter(|&seed| {
+                    let (mut s, _) = start(level, seed);
+                    let first = s.on_threat(5, false).is_some();
+                    assert!(s.on_threat(6, false).is_none(), "one roll a settle");
+                    first
+                })
+                .count() as f32
+                / 200.0
+        };
+        let (n50, n90) = (noticed(50), noticed(90));
+        assert!((0.3..0.5).contains(&n50) && n90 > n50 + 0.25, "{n50} {n90}");
+        // classic: nothing to cut
+        let mut c = skilled(50);
+        c.poll(0, &walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (0.0, 0.0)));
+        assert_eq!(c.on_threat(10, true), None);
+    }
+
+    /// BOT-208: a human-style bot's crosshair holds still through its perception delay, then moves; a target that
+    /// appears off-centre is fired at later than one straight ahead (the acquisition is the crosshair's own way), and
+    /// never before the delay's floor. The classic style turns from the first poll on (BOT-21), as before.
+    #[test]
+    fn the_human_style_waits_its_perception_delay_then_moves_its_crosshair_and_fires() {
+        let first = |x: f32| {
+            let mut s = human(50);
+            // the perception delay alone (BOT-239's settle is its own test)
+            s.gait_settle = false;
+            let mut v = walled_view(vec![enemy(1, 40, [x, 50.0, 500.0])], (0.0, 0.0));
+            let a = s.poll(0, &v);
+            let delay = event(&a, "reaction").unwrap()["delay_ms"].as_u64().unwrap() as u32;
+            assert!(
+                (crate::handaim::PERCEIVE_FLOOR_MS..=550).contains(&delay),
+                "the perception delay of level 50: {delay}"
+            );
+            v.facing = s.look().or(v.facing);
+            let (looks, shots) = run_looks(&mut s, &mut v, 10, 4000);
+            for (t, l) in looks.iter().filter(|(t, _)| *t + 10 < delay) {
+                assert!(l.0.abs() < 1e-3, "the crosshair moved at {t} ms, within the delay of {delay} ms: {l:?}");
+            }
+            let shot = *shots.first().expect("a shot");
+            assert!(shot >= delay, "{shot} {delay}");
+            // the crosshair is on the target when the trigger breaks (the fire tolerance and the wander)
+            let at = looks.iter().find(|(t, _)| *t == shot).unwrap().1;
+            let eye = [0.0, 50.0 + EYE_FRACTION * 50.0, 0.0];
+            let want = aim_angles(eye, [x, 50.0 + AIM_HEIGHT_FRACTION * 50.0, 500.0]);
+            assert!(
+                skill::angle_between(at, want).to_degrees() < 12.0,
+                "{at:?} {want:?}"
+            );
+            (shot, delay)
+        };
+        let (ahead, d0) = first(0.0);
+        let (aside, d1) = first(400.0);
+        assert!(aside - d1 > ahead - d0 + 50, "off-centre {aside} ({d1}), ahead {ahead} ({d0})");
+        // classic: the turn begins with the first poll
+        let mut s = skilled(50);
+        let mut v = walled_view(vec![enemy(1, 40, [400.0, 50.0, 500.0])], (0.0, 0.0));
+        s.poll(0, &v);
+        v.facing = s.look().or(v.facing);
+        let (looks, _) = run_looks(&mut s, &mut v, 10, 100);
+        assert!(looks.last().unwrap().1 .0 > 0.05, "{looks:?}");
+    }
+
+    /// BOT-208: while the line to its target is blocked a human-style bot aims at the last place it saw the target,
+    /// led along the motion it saw for a moment: a target that stops behind the wall is not followed there. The
+    /// classic style's aim goes on to where the target is (BOT-90's lagged point), wall or not.
+    #[test]
+    fn behind_a_wall_the_hand_aims_at_the_last_seen_place() {
+        // the wall spans x -400..400 at z 600: from the origin a target at z 750 is hidden while |x| is under about 500
+        let run = |mut s: Shooter| {
+            let mut v = walled_view(vec![enemy(1, 40, [-900.0, 50.0, 750.0])], (-0.8, 0.0));
+            let mut seen = None;
+            let mut t = 0;
+            // it runs toward the wall at 400 units a second and stops behind it
+            loop {
+                let x = (-900.0 + 0.4 * t as f32).min(-300.0);
+                v.players[0].pos = Some([x, 50.0, 750.0]);
+                if sight_reason(&v, &v.players[0]).is_none() {
+                    seen = Some((t, x));
+                }
+                s.poll(t, &v);
+                v.facing = s.look().or(v.facing);
+                if seen.is_some_and(|(at, _)| t >= at + 450) {
+                    break;
+                }
+                t += 10;
+            }
+            (s.look().unwrap(), seen.unwrap().1, s.target())
+        };
+        let eye = [0.0, 50.0 + EYE_FRACTION * 50.0, 0.0];
+        let yaw_to = |x: f32| aim_angles(eye, [x, 75.0, 750.0]).0;
+        let (h, last_x, target) = run(human(90));
+        assert_eq!(target, Some(1), "kept through a short block (BOT-146)");
+        // led for at most LAST_SEEN_LEAD_MS along the run it saw (400 units a second), then held
+        let led = last_x + 0.4 * crate::handaim::LAST_SEEN_LEAD_MS as f32;
+        assert!(
+            skill::wrap_diff(h.0, yaw_to(led)).abs().to_degrees() < 2.5,
+            "the hand at {} deg, the led last seen place at {} deg",
+            h.0.to_degrees(),
+            yaw_to(led).to_degrees()
+        );
+        assert!(
+            skill::wrap_diff(h.0, yaw_to(-300.0)).abs().to_degrees() > 3.0,
+            "not where the target stands behind the wall"
+        );
+    }
+
+    /// BOT-209: a human-style bot taps at a far target and holds the trigger at a near one; BOT-207 / BOT-208: its
+    /// hits per shot at a standing target stay in the range of the classic aim's at the same level (the hand is no
+    /// aim bot and no blind one).
+    #[test]
+    fn the_human_style_taps_far_holds_close_and_hits_about_as_often() {
+        let duel = |mut s: Shooter, dist: f32| {
+            // the open side of the walled world (the wall is at +z)
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -dist])], (std::f32::consts::PI, 0.0));
+            run_looks(&mut s, &mut v, 0, 30_000);
+            let st = s.stats;
+            (
+                st.shots as f32 / st.bursts.max(1) as f32,
+                st.hit_claims as f32 / st.shots.max(1) as f32,
+            )
+        };
+        let (far, _) = duel(human_hand(50), 1000.0);
+        let (mid, hit_mid) = duel(human_hand(50), 600.0);
+        let (near, _) = duel(human_hand(50), 200.0);
+        assert!(far < mid && mid < near, "shots a burst far {far}, mid {mid}, near {near}");
+        assert!(far <= 3.0 && near >= 6.0, "{far} {near}");
+        let (_, classic_mid) = duel(skilled(50), 600.0);
+        eprintln!("hits per shot at 600 units, level 50: human {hit_mid}, classic {classic_mid}");
+        assert!(
+            hit_mid > 0.4 * classic_mid && hit_mid < 2.5 * classic_mid,
+            "human {hit_mid}, classic {classic_mid}"
+        );
+    }
+
+    /// BOT-242..244: the human style's trigger fires a burst at the gun's own rate (not the bot's 150 ms period), a
+    /// hit keeps the trigger down (longer bursts at the same range) and a fresh burst waits for the crosshair on the
+    /// target (more hits a shot).
+    #[test]
+    fn bot242_244_the_trigger_runs_at_the_guns_rate_and_stays_on_while_it_hits() {
+        let duel = |mut s: Shooter, dist: f32| {
+            s.poll(0, &view(Vec::new()));
+            s.held.as_mut().unwrap().cycle_ms = Some(100);
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -dist])], (std::f32::consts::PI, 0.0));
+            let (_, shots) = run_looks(&mut s, &mut v, 0, 30_000);
+            let gaps: Vec<u32> = shots.windows(2).map(|w| w[1] - w[0]).filter(|g| *g < 250).collect();
+            let st = s.stats;
+            (
+                gaps.iter().min().copied().unwrap_or(0),
+                st.shots as f32 / st.bursts.max(1) as f32,
+                st.hit_claims as f32 / st.shots.max(1) as f32,
+            )
+        };
+        let (gap_on, burst_on, hit_on) = duel(human_trigger(50), 600.0);
+        let (gap_off, burst_off, hit_off) = duel(human_hand(50), 600.0);
+        assert!((100..=110).contains(&gap_on), "{gap_on}");
+        assert!(gap_off >= DEFAULT_FIRE_INTERVAL_MS, "{gap_off}");
+        assert!(burst_on > burst_off, "{burst_on} {burst_off}");
+        assert!(hit_on > hit_off, "{hit_on} {hit_off}");
+    }
+
+    /// The reload events (their `why`, `clip`) of a run of polls.
+    fn reloads_of(a: &[Action]) -> Vec<(String, u64)> {
+        a.iter()
+            .filter_map(|x| match x {
+                Action::Event("reload", e) => Some((
+                    e["why"].as_str().unwrap_or("classic").to_string(),
+                    e["clip"].as_u64().unwrap_or(0),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Fires at a standing enemy 400 units off for `ms`, then the enemy goes (parked: unseen) and the bot is polled
+    /// until `until`; the reload events after the enemy went and the held gun at the end.
+    fn fight_then_quiet(mut s: Shooter, ms: u32, until: u32) -> (Vec<(String, u64)>, HeldWeapon, Shooter) {
+        let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -400.0])], (std::f32::consts::PI, 0.0));
+        run_looks(&mut s, &mut v, 0, ms);
+        v.players[0].parked = true;
+        let mut got = Vec::new();
+        let mut t = ms + 10;
+        while t <= until {
+            got.extend(reloads_of(&s.poll(t, &v)));
+            t += 10;
+        }
+        let h = *s.held().unwrap();
+        (got, h, s)
+    }
+
+    /// BOT-220 (1): a human-style bot whose magazine ran low in a fight tops it up once no foe was seen and it fired
+    /// no shot for its quiet time; the reload keeps the rounds in the magazine. The classic style reloads only an
+    /// empty magazine (BOT-14), as before.
+    #[test]
+    fn a_human_style_bot_tops_up_a_low_magazine_when_it_is_quiet() {
+        let mut s = human_hand(50);
+        // a magazine of 100 (the test row) at a third
+        s.poll(0, &view(Vec::new()));
+        s.held.as_mut().unwrap().clip = 34;
+        let habit = s.reload_habit.unwrap();
+        let (got, h, _) = fight_then_quiet(s, 1500, 1500 + habit.quiet_ms + DEFAULT_RELOAD_MS + 500);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "quiet");
+        assert!(got[0].1 > 0 && got[0].1 < 34, "{got:?}");
+        assert_eq!(h.clip, 100, "topped up");
+        assert_eq!(h.clip + h.stock, 300 - (34 - got[0].1 as u32) - (100 - 34), "the rounds in it kept");
+        let mut c = skilled(50);
+        c.poll(0, &view(Vec::new()));
+        c.held.as_mut().unwrap().clip = 34;
+        let (got, _, _) = fight_then_quiet(c, 1500, 1500 + 6000);
+        assert!(got.is_empty(), "classic: {got:?}");
+    }
+
+    /// BOT-220 (2): after its kill a human-style bot with a low magazine reloads after a short pause, well before
+    /// its quiet time; a fuller magazine waits for the quiet time.
+    #[test]
+    fn after_a_kill_a_low_magazine_is_reloaded_at_once() {
+        let kill = |clip: u32| {
+            let mut s = human(50);
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -400.0])], (std::f32::consts::PI, 0.0));
+            s.poll(0, &v);
+            s.held.as_mut().unwrap().clip = clip;
+            run_looks(&mut s, &mut v, 0, 1500);
+            let k = KillNote {
+                victim: 1,
+                killer: 0,
+                kill_kind: 1,
+                weapon: 9,
+                hit_zone: 3,
+                f_relation: false,
+                f_feed2: false,
+                keep_hud: false,
+                f_feed6: false,
+                streak_flag: 0,
+                feed_value: 0,
+                no_count: false,
+                revenge: None,
+            };
+            s.on_kill(1500, &k, &v);
+            v.players[0].parked = true;
+            let habit = s.reload_habit.unwrap();
+            let mut t = 1510;
+            while t < 1500 + 4000 {
+                let r = reloads_of(&s.poll(t, &v));
+                if let Some(r) = r.first() {
+                    return (r.0.clone(), t - 1500, habit);
+                }
+                t += 10;
+            }
+            ("none".to_string(), 0, habit)
+        };
+        let (why, after, habit) = kill(20);
+        assert_eq!(why, "after_kill");
+        assert!(after >= habit.kill_pause_ms && after < habit.quiet_ms, "{after} {habit:?}");
+        let (why, after, habit) = kill(55);
+        assert!(why == "quiet" && after >= habit.quiet_ms - 100, "{why} {after} {habit:?}");
+    }
+
+    /// BOT-221: a human-style bot whose magazine runs dry in a fight holds its reload and asks for a cover: no
+    /// answer within the ask time or a refusal, it reloads at once (on the move); a cover granted, it reloads when
+    /// the session says it is hidden there, or at the latest after the hold. The classic style reloads at once.
+    #[test]
+    fn dry_in_a_fight_the_reload_waits_for_a_near_cover_or_goes_on_the_move() {
+        let dry = |answer: Option<bool>, hidden_at: Option<u32>| {
+            let mut s = human_hand(50);
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -400.0])], (std::f32::consts::PI, 0.0));
+            s.poll(0, &v);
+            s.held.as_mut().unwrap().clip = 0;
+            let mut asked = None;
+            let mut t = 0;
+            while t <= 4000 {
+                let a = s.poll(t, &v);
+                v.facing = s.look().or(v.facing);
+                if let Some(r) = reloads_of(&a).first() {
+                    return (asked, Some((r.0.clone(), t)));
+                }
+                if s.wants_cover_reload() && asked.is_none() {
+                    asked = Some(t);
+                    if let Some(g) = answer {
+                        s.answer_cover_reload(t, g);
+                    }
+                }
+                if hidden_at.is_some_and(|h| t >= h) {
+                    s.reload_now(t);
+                }
+                t += 10;
+            }
+            (asked, None)
+        };
+        // no session: the ask times out
+        let (asked, r) = dry(None, None);
+        let (why, at) = r.unwrap();
+        assert_eq!(why, "empty");
+        assert_eq!(at - asked.unwrap(), crate::reload::ASK_MS, "the ask, then the reload");
+        // refused: at once
+        let (asked, r) = dry(Some(false), None);
+        assert!(r.unwrap().1 - asked.unwrap() <= 10);
+        // granted and hidden 600 ms later
+        let (asked, r) = dry(Some(true), Some(900));
+        let (why, at) = r.unwrap();
+        assert_eq!(why, "empty_cover");
+        assert!((900..=910).contains(&at), "{asked:?} {at}");
+        // granted and never hidden: at most the hold
+        let (asked, r) = dry(Some(true), None);
+        let at = r.unwrap().1;
+        assert!(at - asked.unwrap() <= crate::reload::COVER_HOLD_MS + 20, "{asked:?} {at}");
+        // classic: the reload begins at once
+        let mut c = skilled(50);
+        let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -400.0])], (std::f32::consts::PI, 0.0));
+        c.poll(0, &v);
+        c.held.as_mut().unwrap().clip = 0;
+        let mut first = None;
+        for t in (0..3000).step_by(10) {
+            let a = c.poll(t, &v);
+            v.facing = c.look().or(v.facing);
+            if !reloads_of(&a).is_empty() {
+                first = Some(t);
+                break;
+            }
+            assert!(!c.wants_cover_reload());
+        }
+        assert!(first.is_some());
+    }
+
+    /// BOT-222: a human-style bot with no foe in sight turns toward the shot of an unseen foe after its reaction, to
+    /// a bearing near the shooter's (not exactly at him); the classic style does not hear.
+    #[test]
+    fn a_human_style_bot_turns_toward_an_unseen_foes_shot() {
+        let run = |mut s: Shooter| {
+            // behind the wall (z 600, x -400..400) and off to the side of the bot's facing (yaw pi: toward -z)
+            let from = [200.0, 50.0, 900.0];
+            let mut v = walled_view(vec![enemy(1, 40, from)], (std::f32::consts::PI, 0.0));
+            s.poll(0, &v);
+            let eye = [0.0, 50.0 + EYE_FRACTION * 50.0, 0.0];
+            let heard = s.on_heard_shot(100, 1, from, eye);
+            let mut turned_at = None;
+            let want = aim_angles(eye, from);
+            for t in (110..3000).step_by(10) {
+                s.poll(t, &v);
+                v.facing = s.look().or(v.facing);
+                if turned_at.is_none()
+                    && v.facing.is_some_and(|f| skill::wrap_diff(f.0, want.0).abs().to_degrees() < 20.0)
+                {
+                    turned_at = Some(t);
+                }
+            }
+            let end = v.facing.unwrap();
+            (heard, turned_at, skill::wrap_diff(end.0, want.0).abs().to_degrees(), s.target())
+        };
+        let (heard, at, off, target) = run(human(50));
+        assert!(heard && target.is_none());
+        let at = at.expect("turned toward the shot");
+        assert!(at >= 100 + 300, "after a reaction: {at}");
+        assert!(off < 20.0, "a bearing near the shooter's: {off}");
+        let (heard, at, _, _) = run(skilled(50));
+        assert!(!heard && at.is_none(), "classic: no hearing");
+    }
+
+    /// BOT-231: a foe running behind the wall within the steps' range is heard (a turn toward him, a mark), a walking
+    /// one or one out of range is not, and the classic style hears nothing.
+    #[test]
+    fn bot231_a_human_style_bot_hears_a_running_foe_behind_a_wall() {
+        let run = |mut s: Shooter, speed: f32, z: f32| {
+            let mut v = walled_view(vec![enemy(1, 40, [-200.0, 50.0, z])], (std::f32::consts::PI, 0.0));
+            let mut turn = None;
+            for t in (0..3000u32).step_by(10) {
+                let x = -200.0 + speed * t as f32 / 1000.0;
+                v.players[0].pos = Some([x, 50.0, z]);
+                s.poll(t, &v);
+                if turn.is_none() {
+                    turn = s.heard_turn(t).map(|g| (t, g));
+                }
+            }
+            (turn, s.knows(2990, 1))
+        };
+        let (turn, knows) = run(human(50), 285.0, 700.0);
+        let (at, g) = turn.expect("heard the steps");
+        assert!(at >= 150 + 300, "after a sample and a reaction: {at}");
+        assert!(g[2] > 300.0, "toward the wall's far side: {g:?}");
+        assert!(knows, "a mark of him");
+        assert_eq!(run(human(50), 70.0, 700.0).0, None, "a walk is silent");
+        assert_eq!(run(human(50), 285.0, 1200.0).0, None, "out of range");
+        assert_eq!(run(skilled(50), 285.0, 700.0).0, None, "classic: no hearing");
+    }
+
+    /// BOT-235: a running foe heard behind the wall makes a human-style bot walk near him (heard, not seen, for a
+    /// while); before it hears him, far from him or long after, and for the classic style, it does not.
+    #[test]
+    fn bot235_a_heard_enemy_near_makes_the_bot_walk_quietly() {
+        let mut s = human(50);
+        assert!(s.knows_none(0));
+        let mut v = walled_view(vec![enemy(1, 40, [-200.0, 50.0, 450.0])], (std::f32::consts::PI, 0.0));
+        let mut heard_at = None;
+        for t in (0..3000u32).step_by(10) {
+            v.players[0].pos = Some([-200.0 + 0.285 * t as f32, 50.0, 450.0]);
+            s.poll(t, &v);
+            if heard_at.is_none() && s.heard_near(t, [0.0, 50.0, 0.0], crate::gait::QUIET_U, crate::gait::QUIET_MS) {
+                heard_at = Some(t);
+            }
+        }
+        let at = heard_at.expect("walks once it heard him");
+        assert!(at >= 450, "{at}");
+        assert!(!s.knows_none(at));
+        assert!(!s.heard_near(at, [0.0, 50.0, -2000.0], crate::gait::QUIET_U, crate::gait::QUIET_MS), "far");
+        assert!(!s.heard_near(at + 20_000, [0.0, 50.0, 0.0], crate::gait::QUIET_U, crate::gait::QUIET_MS), "long after");
+        assert!(!skilled(50).heard_near(0, [0.0; 3], 1e9, u32::MAX));
+    }
+
+    /// Hits per shot of a duel with a player who strafes at run speed (reversing every 450..750 ms) at `dist`
+    /// units, the shooter standing (`moving` false) or strafing itself; several seeds, 20 s each.
+    fn strafe_duel(make: &dyn Fn(u8) -> Shooter, level: u8, dist: f32, moving: bool) -> (f32, u32) {
+        let (mut hits, mut shots) = (0usize, 0usize);
+        for seed in 0..4u64 {
+            let mut s = make(level);
+            s.aim_rng = AimRng::new(seed * 77 + 5);
+            s.hand = crate::handaim::Hand::new(seed * 31 + 7);
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -dist])], (std::f32::consts::PI, 0.0));
+            v.moving.any_move = moving;
+            let (mut x, mut dir) = (0.0f32, 1.0f32);
+            for t in (0..20_000u32).step_by(10) {
+                if t % (450 + 300 * ((t / 1000) % 2)) < 10 {
+                    dir = -dir;
+                }
+                x = (x + dir * 285.0 * 0.01).clamp(-150.0, 150.0);
+                v.players[0].pos = Some([x, 50.0, -dist]);
+                for f in fires(&s.poll(t, &v)) {
+                    shots += f.len();
+                    hits += f.iter().filter(|r| r.extra.is_some()).count();
+                }
+                v.facing = s.look().or(v.facing);
+            }
+        }
+        (hits as f32 / shots.max(1) as f32, shots as u32)
+    }
+
+    /// BOT-219: the human style's hand by level against the classic aim in this duel (a strafing player at 250, 500
+    /// and 900 units, the shooter standing and moving, levels 30 / 50 / 70 / 90). The anchors are calibrated on
+    /// rooms of bots (dc-netlab, the match recorder), where at the same level both styles should hit about as often;
+    /// this duel leaves out the bots' own fight moves, cover and peeks, and in it a low-level hand hits more than the
+    /// classic aim even where the rooms show them level. The ratio of the human style's hits per shot (all cells of a
+    /// level) to classic's: level 30 1.6..2.6 (before BOT-219 2.53, rooms 1.0), 50 0.95..1.4 (1.87, rooms 1.63), 70
+    /// 0.9..1.25 (1.38, rooms 1.27), 90 0.75..1.05 (0.79, rooms 0.89); up to level 70 no cell above 40 % (the bot
+    /// scorer's limit, `tools/bot_eval.py` ACCURACY). BOT-232: the hand at 50 and 70 steadier (mixed rooms: the human
+    /// style's kill share sat at 40 / 43 %): 50 1.4..2.1 (1.74), 70 1.2..1.75 (1.47). BOT-242..244: the trigger fitted
+    /// to recorded people (level 50 = their 0.24 hits a shot in rooms, from 0.17): 30 2.0..3.2 (2.58), 50 2.0..2.9
+    /// (2.42), 70 1.5..2.2 (1.86); the 40 % guard up to level 50 (a level-70 hand is a good player's).
+    #[test]
+    fn the_human_style_hits_about_as_often_as_classic_at_every_level() {
+        let mut rows = Vec::new();
+        for level in [30u8, 50, 70, 90] {
+            let (mut hc, mut cc) = (0.0f32, 0.0f32);
+            let mut cells = Vec::new();
+            for dist in [250.0f32, 500.0, 900.0] {
+                for moving in [false, true] {
+                    // the hand aim and its trigger (BOT-239's settle is measured in rooms)
+                    let (h, _) = strafe_duel(&human_trigger, level, dist, moving);
+                    let (c, _) = strafe_duel(&skilled, level, dist, moving);
+                    hc += h;
+                    cc += c;
+                    cells.push((dist as u32, moving, (h * 1000.0).round() / 10.0, (c * 1000.0).round() / 10.0));
+                }
+            }
+            let ratio = hc / cc.max(1e-6);
+            eprintln!("level {level}: human / classic {ratio:.2}; (dist, moving, human %, classic %) {cells:?}");
+            rows.push((level, ratio, cells));
+        }
+        let band = |level: u8| match level {
+            30 => 2.0..=3.2,
+            50 => 2.0..=2.9,
+            70 => 1.5..=2.2,
+            _ => 0.75..=1.05,
+        };
+        for (level, ratio, cells) in &rows {
+            assert!(band(*level).contains(ratio), "level {level}: human / classic {ratio:.2} {cells:?}");
+            for (d, m, h, _) in cells.iter().filter(|_| *level <= 50) {
+                assert!(*h <= 40.0, "level {level} at {d} (moving {m}): human {h} %");
+            }
+        }
+    }
+
+    /// BOT-226 / BOT-228: a human-style bot neither turns to an enemy behind it (a clear line outside its view cone)
+    /// nor walks to one behind a wall it never saw; the classic style does both (all-round sight, BOT-53's hunt
+    /// through the wall), and the count of acts without knowledge says so.
+    #[test]
+    fn bot226_the_human_style_knows_only_what_it_sees() {
+        for human_style in [true, false] {
+            let mut s = if human_style { human(70) } else { skilled(70) };
+            // behind it, the line clear (the wall stands on the +z side); the facing is not fed back
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -600.0])], (0.0, 0.0));
+            for t in (0..=1000).step_by(10) {
+                s.poll(t, &v);
+            }
+            let (aims, shots) = (s.blind.aims, s.blind.shots);
+            if human_style {
+                assert_eq!((s.target(), s.look()), (None, None), "not seen behind it");
+                assert_eq!((aims, shots), (0, 0));
+            } else {
+                assert_eq!(s.target(), Some(1), "classic sees all round");
+                assert!(aims >= 1, "counted as an aim without knowledge");
+            }
+            // behind the wall, never seen: no walk to his true place for the human style
+            v.players[0].pos = Some([0.0, 50.0, 1200.0]);
+            v.players[0].pid = 2;
+            for t in (1010..=1500).step_by(10) {
+                s.poll(t, &v);
+            }
+            if human_style {
+                assert_eq!(s.hunt_goal(), None, "no knowledge, no walk to him");
+                assert_eq!(s.blind, Default::default(), "{:?}", s.blind);
+            } else {
+                assert_eq!(s.hunt_goal(), Some([0.0, 50.0, 1200.0]), "BOT-53: classic walks to his true place");
+                assert!(s.blind.walks >= 1);
+            }
+        }
+    }
+
+    /// BOT-227: an enemy seen and then gone behind the wall is pre-aimed at and walked to where he was seen last, not
+    /// where he is; the mark is forgotten after its keep time, and nothing is done without knowledge.
+    #[test]
+    fn bot227_a_lost_enemy_is_looked_for_where_he_was_seen() {
+        let mut s = human(70);
+        let seen = [900.0, 50.0, 1200.0];
+        let toward = aim_angles([0.0, 50.0, 0.0], seen).0;
+        let mut v = walled_view(vec![enemy(1, 40, seen)], (toward, 0.0));
+        let mut t = 0;
+        while t <= 1500 {
+            s.poll(t, &v);
+            t += 10;
+        }
+        assert_eq!(s.target(), Some(1), "seen past the wall's end");
+        // he steps behind the wall and walks on there
+        v.players[0].pos = Some([0.0, 50.0, 1200.0]);
+        let mut preaimed = false;
+        while t <= 5000 {
+            s.poll(t, &v);
+            if s.target().is_none() {
+                assert_eq!(s.hunt_goal(), Some(seen), "walks to where it saw him at {t}");
+                if let Some((yaw, _)) = s.look() {
+                    preaimed |= s.preaims(t) && (yaw - toward).abs() < 0.2;
+                }
+            }
+            v.players[0].pos = Some([-200.0 + (t as f32) * 0.05, 50.0, 1250.0]);
+            t += 10;
+        }
+        assert!(preaimed, "pre-aims at the place it saw him");
+        assert!(!s.preaims(t), "the pre-aim ends");
+        // the keep time at level 70 is 10.2 s from the last sighting
+        while t <= 13_000 {
+            s.poll(t, &v);
+            t += 50;
+        }
+        assert!(s.known_places(t).is_empty(), "forgotten");
+        assert_eq!(s.blind, Default::default(), "{:?}", s.blind);
     }
 }

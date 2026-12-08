@@ -17,9 +17,11 @@
 
 pub mod banners;
 pub mod board;
+pub mod coopboard;
 pub mod bomb;
 pub mod chat;
 pub mod compose;
+pub mod coopresult;
 pub mod coopscore;
 pub mod crosshair;
 pub mod death;
@@ -274,6 +276,14 @@ impl Hud {
         // client-scoreboard: the board's place / level / header columns (own pinned keys, same CShell and table)
         layout.board_columns =
             board::BoardColumns::from_rom(rom, &table, 0, strings.as_ref()).unwrap_or_default();
+        // CLI-1977: the Fire Team score board (the co-op section's keys, same CShell and table)
+        layout.coop_board = coopboard::CoopBoardLayout::from_rom(
+            rom,
+            &table,
+            strings.as_ref(),
+            &layout.board_columns,
+        )
+        .unwrap_or_default();
         // CLI-1910: the clan mark table of the rows' clan marks (the lobby's reader, cached per ROM folder)
         layout.clan_marks = crate::menu::clan::ClanLits::cached(rom).marks;
         let (panel_images, panel_classes) = panel::rom_rows(rom, &keys);
@@ -784,6 +794,8 @@ impl HudDriver {
             self.dirty = true;
         }
         // CLI-610: the letterbox follows the live camera's kind byte; while its bars move every frame recomposes
+        // CLI-1972: the HUD stays drawn over the bars during a cut scene (FIRETEAM_2009 §2.6.2)
+        // EVIDENCE: cshell+0x1b7320 (the letterbox draw cshell+0x1b6120, then the HUD draw, with no camera test)
         let lb = fs
             .cam_shot
             .as_ref()
@@ -811,7 +823,12 @@ impl HudDriver {
         self.state.flash_decl = fs.flash_decl;
         self.state.crouched = crouched;
         // the board's open sound: the key going down outside the result board (the close is silent)
-        if show_board && !self.state.show_board && self.state.result_mark.is_none() {
+        // CLI-1977: in class 5 the key opens the co-op board by its own open flag (`super::coopboard`)
+        if self.state.mode_class == Some(5) {
+            if self.state.coop_board.key(show_board) {
+                self.state.board_opens += 1;
+            }
+        } else if show_board && !self.state.show_board && self.state.result_mark.is_none() {
             self.state.board_opens += 1;
         }
         self.state.show_board = show_board;
@@ -1121,6 +1138,7 @@ impl HudDriver {
                 .points_popup
                 .is_some_and(|p| now.saturating_sub(p.at) <= npcbar::POPUP_MS)
             || self.state.coop.moving(now, &self.hud.layout.top.coop)
+            || coopresult::moving(&self.state, now, &self.hud.layout.top.coop_result)
         {
             self.dirty = true;
         }

@@ -107,6 +107,9 @@ codes! {
     SolidSize = "solid.size", Error, "a solid has a non-positive size";
     SolidCircle = "solid.circle", Error, "a cylinder's stored circle does not have `sides` points";
     SolidShape = "solid.shape", Error, "a prism outline has fewer than 3 points or is not convex, or a cylinder / prism has more than 255 corners (the world file stores a polygon's corner count in one byte)";
+    SolidLight = "solid.light", Error, "a solid's `light` is out of range: a value or [r, g, b] from 0 to 2 (1 is the neutral light), or \"match\" / \"bake\"";
+    LightIgnored = "light.ignored", Warning, "a solid's `light` has no effect: the map bakes lightmaps (bake_lightmap), which light every solid";
+    LightUnmatched = "light.unmatched", Warning, "a solid with `light: \"match\"` found no ROM piece surface near enough (256 units, facing the same way) at any corner: it keeps the bake";
     SolidDuplicate = "solid.duplicate", Warning, "solids repeat another solid exactly, usually a generator that ran twice";
     ObjectDuplicate = "object.duplicate", Warning, "objects repeat another object exactly, usually a generator that ran twice";
     PictureMissing = "picture.missing", Warning, "the map has no preview or loading picture, so the waiting room and the loading screen stay bare";

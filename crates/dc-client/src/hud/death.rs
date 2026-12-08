@@ -1140,7 +1140,7 @@ pub fn respawn_gauge_fraction(s: &HudState) -> f32 {
 
 /// The respawn element's tick count this frame (0..=100, [`gauge_fill_ticks`]), 0 without a running wait.
 pub fn respawn_gauge_ticks(s: &HudState) -> u32 {
-    match (s.death_at, s.respawn_wait_ms) {
+    match (s.respawn_from(), s.respawn_wait_ms) {
         (Some(at), Some(wait)) if wait > 0 => gauge_fill_ticks(wait, s.now_ms.saturating_sub(at)),
         _ => 0,
     }
@@ -1211,7 +1211,7 @@ pub const NOTE_LAYER: u8 = 1;
 
 /// The tint of the respawn title this frame (opaque without a swing or an armed wait).
 pub fn respawn_title_tint(l: &DeathLayout, s: &HudState) -> [u8; 4] {
-    match (&l.title_swing, s.death_at, s.respawn_wait_ms) {
+    match (&l.title_swing, s.respawn_from(), s.respawn_wait_ms) {
         (Some(w), Some(at), Some(wait)) => [
             255,
             255,

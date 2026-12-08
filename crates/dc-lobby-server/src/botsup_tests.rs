@@ -276,9 +276,117 @@ fn group(prefix: &str, count: u32, server: u32, channels: &[u32], room: RoomPick
         channels: channels.to_vec(),
         room,
         skill: "40-60".into(),
+        style: Style::Classic,
         loadout: String::new(),
         enabled: true,
     }
+}
+
+/// LG-452: a classic group's command line is the one from before the option, byte for byte (a bot binary without
+/// `--style` starts for it); a human group's has `--style human` after `--matches 0` and nothing else changes.
+#[test]
+fn a_classic_group_passes_no_style_and_a_human_group_passes_style_human() {
+    let f = Facts {
+        lobby: "127.0.0.1:10000".into(),
+        rom: None,
+        mod_cache: None,
+        mods: None,
+        dir: PathBuf::from("bots"),
+    };
+    let mut g = group("PlusBot", 2, 2, &[4], RoomPick::Any);
+    g.id = 1;
+    let log = PathBuf::from("bots")
+        .join("PlusBot1.events.jsonl")
+        .display()
+        .to_string();
+    let known = PathBuf::from("bots")
+        .join("known_servers.txt")
+        .display()
+        .to_string();
+    let before: Vec<String> = [
+        "--parent-pipe",
+        "--lobby",
+        "127.0.0.1:10000",
+        "--name",
+        "PlusBot1",
+        "--room",
+        "any",
+        "--duration",
+        "3600",
+        "--match-wait",
+        "3600",
+        "--shooter",
+        "--hunt",
+        "--respawn-after",
+        "0",
+        "--skill",
+        "40-60",
+        "--matches",
+        "0",
+        "--filler",
+        "PlusBot",
+        "--server-id",
+        "2",
+        "--channel",
+        "4",
+        "--log",
+        &log,
+        "--log-max",
+        "5242880",
+        "--known-servers",
+        &known,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let classic = bot_args(&f, &g, "PlusBot1", 4);
+    assert_eq!(classic, before, "classic: the command line of before");
+    assert_eq!(classic.join(" ").as_bytes(), before.join(" ").as_bytes());
+    assert!(!classic.iter().any(|a| a == "--style"));
+    g.style = Style::Human;
+    let human = bot_args(&f, &g, "PlusBot1", 4);
+    let mut want = before.clone();
+    want.splice(19..19, ["--style".to_string(), "human".to_string()]);
+    assert_eq!(human, want, "human: --style human, the rest as before");
+    assert_eq!(human.len(), classic.len() + 2);
+    assert_eq!(flag(&human, "--style"), Some("human"));
+}
+
+/// LG-452: a running group whose style changes restarts its bots with the new line at once, as a change of skill does.
+#[test]
+fn a_style_change_restarts_the_running_bots_with_the_new_line() {
+    let dir = scratch("style");
+    let st = managed(&dir);
+    let mut g = group("PlusBot", 1, 1, &[1], RoomPick::Any);
+    g.id = 1;
+    let f = facts(&st, &dir);
+    let classic = wants(
+        &st,
+        std::slice::from_ref(&g),
+        &f,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    let mut s = sup(&dir, &[]);
+    until(&mut s, &classic, |_| file_says(&dir, "PlusBot1.args"));
+    assert!(!std::fs::read_to_string(dir.join("PlusBot1.args"))
+        .unwrap()
+        .contains("--style"));
+    g.style = Style::Human;
+    let human = wants(&st, &[g], &f, &BTreeMap::new(), &BTreeMap::new());
+    let lines = s.reconcile(human.clone(), Instant::now());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("PlusBot1 restarts for its new settings")),
+        "{lines:?}"
+    );
+    until(&mut s, &human, |_| starts(&dir, "PlusBot1") == 2);
+    assert!(std::fs::read_to_string(dir.join("PlusBot1.args"))
+        .unwrap()
+        .contains("--matches\n0\n--style\nhuman\n--filler"));
+    until(&mut s, &[], |s| s.status(Instant::now()).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn flag<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -303,7 +411,7 @@ fn each_bot_gets_the_flags_of_bots_sh_and_its_groups_channel_round_robin() {
     let f = facts(&st, &dir.join("bots"));
     assert_eq!(f.lobby, "127.0.0.1:10000");
     assert_eq!(f.mods, None, "a vanilla lobby passes no hashes");
-    let w = wants(&st, &[a, b, c, off], &f, &BTreeMap::new());
+    let w = wants(&st, &[a, b, c, off], &f, &BTreeMap::new(), &BTreeMap::new());
     let names: Vec<(&str, u32)> = w.iter().map(|w| (w.name.as_str(), w.channel)).collect();
     assert_eq!(
         names,
@@ -350,23 +458,29 @@ fn each_bot_gets_the_flags_of_bots_sh_and_its_groups_channel_round_robin() {
     b2.id = 2;
     let groups = [a2, b2];
     assert_eq!(
-        wants(&capped, &groups, &f, &BTreeMap::new())
+        wants(&capped, &groups, &f, &BTreeMap::new(), &BTreeMap::new())
             .iter()
             .map(|w| w.name.clone())
             .collect::<Vec<_>>(),
         vec!["PlusBot1", "PlusBot2", "PlusBot3", "WestBot1"]
     );
     capped.stopping = true;
-    assert!(wants(&capped, &groups, &f, &BTreeMap::new()).is_empty());
+    assert!(wants(&capped, &groups, &f, &BTreeMap::new(), &BTreeMap::new()).is_empty());
     capped.stopping = false;
     capped.opts.bots_managed = false;
-    assert!(wants(&capped, &groups, &f, &BTreeMap::new()).is_empty());
+    assert!(wants(&capped, &groups, &f, &BTreeMap::new(), &BTreeMap::new()).is_empty());
     // a modded lobby's bots carry its hashes; a lobby on one address is reached there
     let mut modded = managed(&dir);
     modded.login_mods.set = "ab".repeat(32);
     modded.login_mods.content = "0".into();
     let mf = facts(&modded, &dir);
-    let mw = wants(&modded, &groups[..1], &mf, &BTreeMap::new());
+    let mw = wants(
+        &modded,
+        &groups[..1],
+        &mf,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     assert_eq!(
         flag(&mw[0].args, "--mod-set-hash"),
         Some("ab".repeat(32).as_str())
@@ -387,7 +501,7 @@ fn loadouts_are_given_once_per_spec_after_the_first_login() {
     g.id = crate::botgroups::save(&st.db, &g, 1).unwrap();
     let f = facts(&st, &dir);
     let groups = vec![g.clone()];
-    let w = wants(&st, &groups, &f, &BTreeMap::new());
+    let w = wants(&st, &groups, &f, &BTreeMap::new(), &BTreeMap::new());
     let mut lo = Loadouts::default();
     let t0 = Instant::now();
     let (restart, notes) = lo.apply_at(&st, &groups, &w, t0);
@@ -455,7 +569,7 @@ fn the_loadout_check_waits_between_polls_unless_the_session_appears() {
     g.id = crate::botgroups::save(&st.db, &g, 1).unwrap();
     let f = facts(&st, &dir);
     let groups = vec![g];
-    let w = wants(&st, &groups, &f, &BTreeMap::new());
+    let w = wants(&st, &groups, &f, &BTreeMap::new(), &BTreeMap::new());
     let mut lo = Loadouts::default();
     let t0 = Instant::now();
     let _ = lo.apply_at(&st, &groups, &w, t0);
@@ -490,7 +604,14 @@ fn the_lobby_thread_runs_the_stored_groups_and_its_stop_ends_them() {
     let mut fo = Follows::default();
     let end = Instant::now() + Duration::from_secs(20);
     while !(file_says(&dir, "PlusBot1.args") && file_says(&dir, "PlusBot2.args")) {
-        assert!(tick(&shared, &h, &mut lo, &mut fo, &dir));
+        assert!(tick(
+            &shared,
+            &h,
+            &mut lo,
+            &mut fo,
+            &mut Roams::default(),
+            &dir
+        ));
         assert!(Instant::now() < end, "the bots did not start");
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -511,7 +632,14 @@ fn the_lobby_thread_runs_the_stored_groups_and_its_stop_ends_them() {
     // the graceful stop's part: both end by their pipes, the thread's next round ends it
     shutdown(&shared);
     assert!(file_says(&dir, "PlusBot1.end") && file_says(&dir, "PlusBot2.end"));
-    assert!(!tick(&shared, &h, &mut lo, &mut fo, &dir));
+    assert!(!tick(
+        &shared,
+        &h,
+        &mut lo,
+        &mut fo,
+        &mut Roams::default(),
+        &dir
+    ));
     assert_eq!((starts(&dir, "PlusBot1"), starts(&dir, "PlusBot2")), (1, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -540,7 +668,7 @@ fn a_following_group_moves_to_the_players_entry_and_channel_and_stays_while_they
     // not online here: the bots sit on the group's own entry and channels
     let (spots, moves) = fo.update(&st, &groups, t0);
     assert!(moves.is_empty());
-    let w = wants(&st, &groups, &f, &spots);
+    let w = wants(&st, &groups, &f, &spots, &BTreeMap::new());
     assert_eq!(at(&w, 0), (s("1"), s("1"), 1));
     assert_eq!(at(&w, 1), (s("1"), s("2"), 2));
     assert_eq!(
@@ -555,7 +683,7 @@ fn a_following_group_moves_to_the_players_entry_and_channel_and_stays_while_they
         moves,
         vec!["group 4 ZoeBot follows Zoe to Vanilla++ channel 8"]
     );
-    let w = wants(&st, &groups, &f, &spots);
+    let w = wants(&st, &groups, &f, &spots, &BTreeMap::new());
     assert_eq!(at(&w, 0), (s("3"), s("8"), 8));
     assert_eq!(at(&w, 1), (s("3"), s("8"), 8));
     assert_eq!(flag(&w[0].args, "--filler"), Some("=Zoe"));
@@ -567,7 +695,7 @@ fn a_following_group_moves_to_the_players_entry_and_channel_and_stays_while_they
     assert_eq!(spots[&4].channels, vec![8]);
     let (spots, moves) = fo.update(&st, &groups, t0 + Duration::from_secs(10));
     assert_eq!(moves.len(), 1, "{moves:?}");
-    let w = wants(&st, &groups, &f, &spots);
+    let w = wants(&st, &groups, &f, &spots, &BTreeMap::new());
     assert_eq!(at(&w, 1), (s("2"), s("5"), 5));
     // she logs off: the bots stay on channel 5
     let _c = player_at(&mut st, 13, "Zoe", None, None);
@@ -602,5 +730,86 @@ fn a_following_group_moves_to_the_players_entry_and_channel_and_stays_while_they
         .0
         .is_empty());
     assert!(fo.steer.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OPS-34: a roaming group's bots run where the group's round sends them: a room by its number (no filler rule: the
+/// lobby picks the room), or on a channel in no room (`--room wait`); the round runs every few seconds.
+#[test]
+fn a_roaming_group_goes_to_the_room_with_a_player_and_waits_without_one() {
+    use crate::botgroups::tests::player_at;
+    let dir = scratch("roam");
+    let mut st = managed(&dir);
+    let mut g = group("RoamBot", 2, 1, &[2], RoomPick::Roam(0));
+    g.id = 7;
+    let groups = vec![g];
+    let f = facts(&st, &dir);
+    let mut ro = Roams::default();
+    let t0 = Instant::now();
+    // nobody plays: both wait on the group's entry and first channel, in no room
+    let (places, texts, lines) = ro.update(&st, &groups, t0);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let w = wants(&st, &groups, &f, &BTreeMap::new(), &places);
+    let at = |w: &Want| {
+        (
+            flag(&w.args, "--server-id").map(str::to_string),
+            flag(&w.args, "--channel").map(str::to_string),
+            flag(&w.args, "--room").map(str::to_string),
+            w.channel,
+        )
+    };
+    let s = |v: &str| Some(v.to_string());
+    assert_eq!(at(&w[0]), (s("1"), s("2"), s("wait"), 2));
+    assert_eq!(flag(&w[0].args, "--filler"), None);
+    assert!(texts["RoamBot1"].starts_with("waiting: no room with a player"));
+    // Zoe opens room 5-3 on US West: within the round's interval nothing moves, then both go there
+    let _z = player_at(&mut st, 11, "Zoe", Some(5), Some((3, "")));
+    let zoe = crate::db::account_by_login(&st.db, "zoe")
+        .unwrap()
+        .unwrap()
+        .user_no;
+    let key = crate::room::RoomKey { channel: 5, no: 3 };
+    st.rooms
+        .get_mut(&key)
+        .unwrap()
+        .members
+        .push(crate::room::Member {
+            account: zoe,
+            sid: 11,
+            team: 0,
+            state: 0,
+            sub: 0,
+            seq: 0,
+        });
+    let (places, _, lines) = ro.update(&st, &groups, t0 + Duration::from_secs(1));
+    assert!(lines.is_empty());
+    assert_eq!(
+        places["RoamBot1"],
+        RoamAt::Wait {
+            entry: 1,
+            channel: 2
+        }
+    );
+    let (places, texts, lines) = ro.update(&st, &groups, t0 + botgroups::ROAM_PLAN_EVERY);
+    assert_eq!(
+        lines,
+        vec![
+            "group 7 RoamBot: RoamBot1 to room 5-3 on US West channel 5",
+            "group 7 RoamBot: RoamBot2 to room 5-3 on US West channel 5"
+        ]
+    );
+    let w = wants(&st, &groups, &f, &BTreeMap::new(), &places);
+    assert_eq!(at(&w[1]), (s("2"), s("5"), s("3"), 5));
+    assert_eq!(
+        texts["RoamBot2"],
+        "roaming: room \"Fun room\" (5-3) on US West / channel 5, on its way"
+    );
+    // a group that stops roaming is forgotten
+    let fixed = vec![Group {
+        room: RoomPick::Any,
+        ..groups[0].clone()
+    }];
+    let (places, _, _) = ro.update(&st, &fixed, t0 + Duration::from_secs(60));
+    assert!(places.is_empty() && ro.groups.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

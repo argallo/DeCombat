@@ -176,6 +176,51 @@ fn defaults_coverage() {
     );
 }
 
+/// DSV-671, DSV-673: the match recorder's keys: off by default, set by the environment, and a bad value only warns
+/// (a game server must never fail to start over its recorder).
+#[test]
+fn record_keys_default_off_take_the_environment_and_only_warn() {
+    let d = Config::default();
+    assert_eq!(
+        (
+            d.dserver.record_dir.as_str(),
+            d.dserver.record_max_mb,
+            d.dserver.record_file_mb
+        ),
+        ("", 1024, 64)
+    );
+    let (c, ex) = load_layered_explicit(
+        None,
+        env(&[
+            ("DC_DSERVER__RECORD_DIR", "/opt/decombat/logs/recordings"),
+            ("DC_DSERVER__RECORD_MAX_MB", "200"),
+        ]),
+        &CliOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(c.dserver.record_dir, "/opt/decombat/logs/recordings");
+    assert_eq!(c.dserver.record_max_mb, 200);
+    assert!(
+        ex.has("dserver.record_dir")
+            && ex.has("dserver.record_max_mb")
+            && !ex.has("dserver.record_file_mb")
+    );
+    let warns = |f: &dyn Fn(&mut Config)| {
+        let mut c = Config::default();
+        f(&mut c);
+        let issues = check(&c, CheckOptions::default());
+        assert!(errors(&issues).is_empty(), "{issues:?}");
+        issues
+            .iter()
+            .filter(|i| i.path.starts_with("dserver.record"))
+            .count()
+    };
+    assert_eq!(warns(&|_| {}), 0);
+    assert_eq!(warns(&|c| c.dserver.record_dir = "recordings".into()), 1);
+    assert_eq!(warns(&|c| c.dserver.record_file_mb = 0), 1);
+    assert_eq!(warns(&|c| c.dserver.record_file_mb = 4096), 1);
+}
+
 // ------------------------------------------------------------------ layering / env overrides
 
 #[test]

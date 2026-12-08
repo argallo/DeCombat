@@ -22,10 +22,23 @@
 //! - `wait_screen {screen}`; `click {widget | x, y}`; `hover {widget | x, y}`; `type {text}` (in the match: into
 //!   the chat box, as the keys would); `key {key, hold_ms}`
 //!   (menu: enter escape tab backtab backspace space up down; game: w a s d space ctrl shift alt z q 1-5 (class keys) r i enter
-//!   escape backspace f10; in the match enter / escape / backspace also go to the chat box, so `key enter`, `type
+//!   escape backspace f10 tab (the score key, held for `hold_ms`, CLI-1979); in the match enter / escape / backspace also go to the chat box, so `key enter`, `type
 //!   {text}`, `key enter` sends a chat line or a local command such as `/network`);
 //! - `look {yaw, pitch}` (degrees, exact); `fire {count, hold_ms, gap_ms}`; `slot {n}` (1-4); `reload`;
 //!   `throw {hold_ms}`; `sprint {ms}` (forward + sprint); `crouch {ms}`; `jump`;
+//! - `use {hold_ms}` (the use key pressed and let go after `hold_ms`, default 100, as a player's key; the client sends
+//!   what that key sends, e.g. `UP_USE`); `walk_to {x, z, within, sprint}` (the view turns toward the point and the
+//!   forward key is held, through the client's own movement, until the own body is within `within` units, default 40,
+//!   flat distance; `sprint: true` holds the sprint key too; `jump: true` presses the jump key every 250 ms, CLI-1979; the forward key is let go when the step ends or fails);
+//! - test pilot only: `clear_ai {range, quiet, per_target}` (the view turns to the nearest AI of another team within
+//!   `range`, default 1500, and the fire key is held, until no AI was in range for `quiet` s, default 3; an AI fired
+//!   at for `per_target` s, default 6, is left: it may stand behind a wall); `shoot_at {x, y, z, ms}` (the view turns
+//!   to the point and the fire key is held for `ms`, default 2000; with the claws drawn that is the claw swing);
+//!   `shoot_players {range, ms, gap_ms}` (the view follows the nearest remote player of another team within `range`,
+//!   default 1500, for `ms`; the fire key is held, or pressed for one frame every `gap_ms` when that is above 0);
+//!   `go_to {x, y, z, within, sprint}` (a way over the world's walkable grid, `dc_nav`, planned from the own body's
+//!   place, walked waypoint by waypoint as `walk_to` does; planned again after 4 s without progress; no way fails the
+//!   step);
 //! - `shot {name}`; `burst {name, count, gap_ms}`; `mark {label}`;
 //! - `expect {screen}` or `expect {event, match: {...}, min: {...}, within, since}` (the event after the previous
 //!   step started, or any event of the run with `"since": "run"`; `min` compares numbers with `>=`);
@@ -114,6 +127,43 @@ pub enum Verb {
         ms: u64,
     },
     Jump,
+    /// The use key pressed and let go after `hold_ms`.
+    Use {
+        hold_ms: u64,
+    },
+    /// The view turned toward a point and the forward key held until the own body is near it.
+    WalkTo {
+        x: f32,
+        z: f32,
+        within: f32,
+        sprint: bool,
+        /// CLI-1979: the jump key is pressed and let go every [`WALK_JUMP_MS`] while walking (a ledge or a low
+        /// obstacle on the way).
+        jump: bool,
+    },
+    /// Test pilot: walk to a point along a way over the walkable grid of the world (`walk_to` for each waypoint).
+    GoTo {
+        at: [f32; 3],
+        within: f32,
+        sprint: bool,
+    },
+    /// Test pilot: aim at the nearest AI of another team and fire until none is in range for `quiet` s.
+    ClearAi {
+        range: f32,
+        quiet: f32,
+        per_target: f32,
+    },
+    /// Test pilot: aim at the nearest player of another team for `ms`, one press every `gap_ms` (0: held).
+    ShootPlayers {
+        range: f32,
+        ms: u64,
+        gap_ms: u64,
+    },
+    /// Test pilot: aim at a point and fire for `ms`.
+    ShootAt {
+        at: [f32; 3],
+        ms: u64,
+    },
     Shot(String),
     Burst {
         name: String,
@@ -146,6 +196,12 @@ impl Verb {
             Verb::Sprint { .. } => "sprint",
             Verb::Crouch { .. } => "crouch",
             Verb::Jump => "jump",
+            Verb::Use { .. } => "use",
+            Verb::WalkTo { .. } => "walk_to",
+            Verb::GoTo { .. } => "go_to",
+            Verb::ShootPlayers { .. } => "shoot_players",
+            Verb::ClearAi { .. } => "clear_ai",
+            Verb::ShootAt { .. } => "shoot_at",
             Verb::Shot(_) => "shot",
             Verb::Burst { .. } => "burst",
             Verb::Mark(_) => "mark",
@@ -170,6 +226,12 @@ impl Verb {
             | Verb::Sprint { .. }
             | Verb::Crouch { .. }
             | Verb::Jump
+            | Verb::Use { .. }
+            | Verb::WalkTo { .. }
+            | Verb::GoTo { .. }
+            | Verb::ShootPlayers { .. }
+            | Verb::ClearAi { .. }
+            | Verb::ShootAt { .. }
             | Verb::Leave => Place::Game,
             _ => Place::Any,
         }
@@ -291,6 +353,43 @@ pub fn parse_step(line: usize, o: &Map<String, Value>) -> Result<Step, String> {
             ms: ms(o, "ms", 1000),
         },
         "jump" => Verb::Jump,
+        "use" => Verb::Use {
+            hold_ms: ms(o, "hold_ms", 100),
+        },
+        "walk_to" => Verb::WalkTo {
+            x: num(o, "x").ok_or("walk_to needs \"x\"")? as f32,
+            z: num(o, "z").ok_or("walk_to needs \"z\"")? as f32,
+            within: num(o, "within").unwrap_or(40.0).max(1.0) as f32,
+            sprint: o.get("sprint") == Some(&Value::Bool(true)),
+            jump: o.get("jump") == Some(&Value::Bool(true)),
+        },
+        "shoot_players" => Verb::ShootPlayers {
+            range: num(o, "range").unwrap_or(1500.0).max(1.0) as f32,
+            ms: num(o, "ms").unwrap_or(2000.0).max(0.0) as u64,
+            gap_ms: num(o, "gap_ms").unwrap_or(0.0).max(0.0) as u64,
+        },
+        "go_to" => Verb::GoTo {
+            at: [
+                num(o, "x").ok_or("go_to needs \"x\"")? as f32,
+                num(o, "y").ok_or("go_to needs \"y\"")? as f32,
+                num(o, "z").ok_or("go_to needs \"z\"")? as f32,
+            ],
+            within: num(o, "within").unwrap_or(40.0).max(1.0) as f32,
+            sprint: o.get("sprint") == Some(&Value::Bool(true)),
+        },
+        "clear_ai" => Verb::ClearAi {
+            range: num(o, "range").unwrap_or(1500.0).max(1.0) as f32,
+            quiet: num(o, "quiet").unwrap_or(3.0).max(0.1) as f32,
+            per_target: num(o, "per_target").unwrap_or(6.0).max(0.5) as f32,
+        },
+        "shoot_at" => Verb::ShootAt {
+            at: [
+                num(o, "x").ok_or("shoot_at needs \"x\"")? as f32,
+                num(o, "y").ok_or("shoot_at needs \"y\"")? as f32,
+                num(o, "z").ok_or("shoot_at needs \"z\"")? as f32,
+            ],
+            ms: ms(o, "ms", 2000),
+        },
         "shot" => Verb::Shot(need_text(o, "name", v)?),
         "burst" => Verb::Burst {
             name: need_text(o, "name", v)?,
@@ -936,6 +1035,8 @@ pub struct StepRunner {
     chat: VecDeque<crate::hud::chat::ChatPress>,
     /// CLI-1953: presses of the world map key not yet taken by the window.
     map_presses: u32,
+    /// CLI-1979: the score key is held until then.
+    board_until: Option<Instant>,
     quit: bool,
     leave: bool,
     pub ok: usize,
@@ -960,6 +1061,7 @@ impl StepRunner {
             shots: VecDeque::new(),
             chat: VecDeque::new(),
             map_presses: 0,
+            board_until: None,
             quit: false,
             leave: false,
             ok: 0,
@@ -1039,6 +1141,21 @@ impl StepRunner {
             Outcome::Fail(why) => self.finish(&step, Err(why)),
             Outcome::Wait(why) => {
                 if waited > step.timeout {
+                    // a walk that gave up lets its keys go
+                    if let (Verb::WalkTo { .. } | Verb::GoTo { .. }, Here::Game { out, .. }) =
+                        (&step.verb, &mut *here)
+                    {
+                        out.push(DeviceInput::Action(Action::Forward, false));
+                        out.push(DeviceInput::Action(Action::Sprint, false));
+                        out.push(DeviceInput::Action(Action::Jump, false));
+                    }
+                    // an aim that gave up stops firing
+                    if matches!(
+                        step.verb,
+                        Verb::ClearAi { .. } | Verb::ShootAt { .. } | Verb::ShootPlayers { .. }
+                    ) {
+                        set_aim_order(None);
+                    }
                     self.finish(
                         &step,
                         Err(format!("timeout after {:.1} s: {why}", step.timeout)),
@@ -1201,6 +1318,10 @@ impl StepRunner {
                         self.map_presses += 1;
                         Outcome::Done
                     }
+                    Some(GameKey::Board) => {
+                        self.board_until = Some(now + Duration::from_millis(*hold_ms));
+                        Outcome::Done
+                    }
                     Some(GameKey::Hold(a)) => {
                         out.push(DeviceInput::Action(a, true));
                         self.schedule(
@@ -1270,6 +1391,143 @@ impl StepRunner {
             Verb::Jump => {
                 self.hold(here, now, &[Action::Jump], 100);
                 Outcome::Done
+            }
+            Verb::Use { hold_ms } => {
+                if let Here::Game { out, .. } = here {
+                    out.push(DeviceInput::Use);
+                    self.schedule(
+                        now + Duration::from_millis(*hold_ms),
+                        Timed::Device(DeviceInput::UseUp),
+                    );
+                }
+                Outcome::Done
+            }
+            Verb::ClearAi {
+                range,
+                quiet,
+                per_target,
+            } => {
+                let order = AimOrder::Ai {
+                    range: *range,
+                    per_target: *per_target,
+                };
+                let a = aim_state_order(order, now);
+                let since_seen = now.duration_since(a.seen.unwrap_or(a.since)).as_secs_f32();
+                if since_seen >= *quiet {
+                    set_aim_order(None);
+                    Outcome::Done
+                } else {
+                    Outcome::Wait(format!(
+                        "an AI in range {:.1} s ago ({} left as unreachable)",
+                        since_seen, a.left
+                    ))
+                }
+            }
+            Verb::ShootPlayers { range, ms, gap_ms } => {
+                let order = AimOrder::Players {
+                    range: *range,
+                    gap_ms: *gap_ms,
+                };
+                let a = aim_state_order(order, now);
+                if now.duration_since(a.since) >= Duration::from_millis(*ms) {
+                    set_aim_order(None);
+                    Outcome::Done
+                } else {
+                    Outcome::Wait("aiming at the nearest enemy player".into())
+                }
+            }
+            Verb::ShootAt { at, ms } => {
+                let a = aim_state_order(AimOrder::Point(*at), now);
+                if now.duration_since(a.since) >= Duration::from_millis(*ms) {
+                    set_aim_order(None);
+                    Outcome::Done
+                } else {
+                    Outcome::Wait(format!("firing at ({:.0}, {:.0}, {:.0})", at[0], at[1], at[2]))
+                }
+            }
+            Verb::WalkTo {
+                x,
+                z,
+                within,
+                sprint,
+                jump,
+            } => {
+                let Here::Game { view, out } = here else {
+                    return Outcome::Wait("the match".into());
+                };
+                let Some(pos) = own_position() else {
+                    return Outcome::Wait("the own body's place".into());
+                };
+                let keys: &[Action] = if *sprint {
+                    &[Action::Forward, Action::Sprint]
+                } else {
+                    &[Action::Forward]
+                };
+                match walk_toward(pos, [*x, *z], *within) {
+                    None => {
+                        for a in keys {
+                            out.push(DeviceInput::Action(*a, false));
+                        }
+                        if *jump {
+                            out.push(DeviceInput::Action(Action::Jump, false));
+                        }
+                        Outcome::Done
+                    }
+                    Some(yaw) => {
+                        view.yaw = yaw;
+                        for a in keys {
+                            out.push(DeviceInput::Action(*a, true));
+                        }
+                        if *jump {
+                            let phase = now.duration_since(self.started).as_millis() as u64 / WALK_JUMP_MS;
+                            out.push(DeviceInput::Action(Action::Jump, phase % 2 == 0));
+                        }
+                        Outcome::Wait(format!(
+                            "own body at ({:.0}, {:.0}), {:.0} units from ({x}, {z})",
+                            pos[0],
+                            pos[2],
+                            (pos[0] - x).hypot(pos[2] - z)
+                        ))
+                    }
+                }
+            }
+            Verb::GoTo { at, within, sprint } => {
+                let Here::Game { view, out } = here else {
+                    return Outcome::Wait("the match".into());
+                };
+                let Some(pos) = own_position() else {
+                    return Outcome::Wait("the own body's place".into());
+                };
+                let keys: &[Action] = if *sprint {
+                    &[Action::Forward, Action::Sprint]
+                } else {
+                    &[Action::Forward]
+                };
+                let release = |out: &mut Vec<DeviceInput>| {
+                    for a in keys {
+                        out.push(DeviceInput::Action(*a, false));
+                    }
+                };
+                match go_toward(pos, *at, *within, now) {
+                    Err(why) => {
+                        release(out);
+                        Outcome::Fail(why)
+                    }
+                    Ok(None) => {
+                        release(out);
+                        Outcome::Done
+                    }
+                    Ok(Some((yaw, left))) => {
+                        view.yaw = yaw;
+                        for a in keys {
+                            out.push(DeviceInput::Action(*a, true));
+                        }
+                        Outcome::Wait(format!(
+                            "own body at ({:.0}, {:.0}, {:.0}), {left} waypoint(s) to ({:.0}, {:.0}, {:.0})",
+                            pos[0], pos[1], pos[2], at[0], at[1], at[2]
+                        ))
+                    }
+                }
             }
             Verb::Shot(name) => {
                 self.shots.push_back(name.clone());
@@ -1516,6 +1774,8 @@ enum GameKey {
     Chat(crate::hud::chat::ChatPress),
     /// CLI-1953: the world map key (the window opens or closes the map).
     Map,
+    /// CLI-1979: the score key, held for the step's `hold_ms` (the window's Tab).
+    Board,
 }
 
 /// The game keys by name (the window's key map: [`crate::window`]'s `action_for` / weapon / shell keys).
@@ -1541,6 +1801,7 @@ fn game_key_named(k: &str) -> Option<GameKey> {
         "i" | "inspect" => Press(vec![DeviceInput::Inspect]),
         "ping" => Press(vec![DeviceInput::Ping]),
         "m" | "map" => Map,
+        "tab" | "score" => Board,
         "e" | "use" => Press(vec![DeviceInput::Use]),
         "enter" => Chat(crate::hud::chat::ChatPress::Enter),
         "escape" => Chat(crate::hud::chat::ChatPress::Escape),
@@ -1560,6 +1821,258 @@ pub struct StepConfig {
 }
 
 static CONFIG: OnceLock<StepConfig> = OnceLock::new();
+/// The own body's place in the match (set by the match loops every frame; `None` outside a match).
+static OWN_POS: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+/// The match loops tell the steps where the own body stands (for `walk_to`); `None` when the match ended.
+pub fn set_own_position(p: Option<[f32; 3]>) {
+    *OWN_POS.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
+fn own_position() -> Option<[f32; 3]> {
+    *OWN_POS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `walk_to`: the yaw from the body at `pos` toward the flat point `to` (x, z), or `None` when the body is within
+/// `within` units of it (flat distance). The yaw is the client's own: forward = (sin yaw, cos yaw) over x, z.
+pub fn walk_toward(pos: [f32; 3], to: [f32; 2], within: f32) -> Option<f32> {
+    let (dx, dz) = (to[0] - pos[0], to[1] - pos[2]);
+    if dx.hypot(dz) <= within {
+        return None;
+    }
+    Some(dx.atan2(dz))
+}
+
+/// The world the test pilot's `go_to` plans its way over (set at the match start when a step file runs).
+static NAV_WORLD: Mutex<Option<std::sync::Arc<dc_sim::CollisionWorld>>> = Mutex::new(None);
+
+/// The way of the running `go_to`: its goal, its waypoints, the next one, and the last progress (place, time).
+struct GoRoute {
+    goal: [f32; 3],
+    points: Vec<[f32; 3]>,
+    next: usize,
+    best: f32,
+    since: Instant,
+}
+
+static GO_ROUTE: Mutex<Option<GoRoute>> = Mutex::new(None);
+
+/// The half extents of the body the test pilot's way is planned for (a standing player).
+const GO_BODY: [f32; 3] = [14.0, 49.0, 14.0];
+/// A waypoint counts as reached within this flat distance.
+const GO_WAYPOINT_WITHIN: f32 = 24.0;
+/// No progress toward the next waypoint for this long plans the way again from the body's place.
+const GO_REPLAN: Duration = Duration::from_secs(4);
+
+/// Installs the world `go_to` plans over; `make` runs only while a step file drives the run.
+pub fn set_nav_world(make: impl FnOnce() -> Option<std::sync::Arc<dc_sim::CollisionWorld>>) {
+    let w = if active() { make() } else { None };
+    *NAV_WORLD.lock().unwrap_or_else(|e| e.into_inner()) = w;
+    *GO_ROUTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The way over the world's walkable grid from `from` to `to` (`None`: no world, or no way).
+fn plan_way(from: [f32; 3], to: [f32; 3]) -> Option<Vec<[f32; 3]>> {
+    let world = NAV_WORLD.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let mut nav = dc_nav::NavGrid::new(world, GO_BODY);
+    nav.seed(from);
+    for _ in 0..400 {
+        if nav.expand_between(20_000, from, to) == 0 {
+            break;
+        }
+    }
+    nav.path(from, to)
+}
+
+/// One frame of `go_to`: `Ok(None)` at the goal, `Ok(Some((yaw, waypoints left)))` while walking, `Err` when no way
+/// is found.
+fn go_toward(
+    pos: [f32; 3],
+    goal: [f32; 3],
+    within: f32,
+    now: Instant,
+) -> Result<Option<(f32, usize)>, String> {
+    let mut g = GO_ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    if (goal[0] - pos[0]).hypot(goal[2] - pos[2]) <= within && (goal[1] - pos[1]).abs() < 120.0 {
+        *g = None;
+        return Ok(None);
+    }
+    let stale = g.as_ref().is_none_or(|r| {
+        r.goal != goal || r.next >= r.points.len() || now.duration_since(r.since) > GO_REPLAN
+    });
+    if stale {
+        let mut points = plan_way(pos, goal)
+            .ok_or_else(|| format!("no way from ({:.0}, {:.0}, {:.0})", pos[0], pos[1], pos[2]))?;
+        points.push(goal);
+        let best = (points[0][0] - pos[0]).hypot(points[0][2] - pos[2]);
+        *g = Some(GoRoute {
+            goal,
+            points,
+            next: 0,
+            best,
+            since: now,
+        });
+    }
+    let r = g.as_mut().expect("a way");
+    loop {
+        let wp = r.points[r.next];
+        let d = (wp[0] - pos[0]).hypot(wp[2] - pos[2]);
+        let last = r.next + 1 == r.points.len();
+        if !last && d <= GO_WAYPOINT_WITHIN {
+            r.next += 1;
+            r.best = f32::MAX;
+            r.since = now;
+            continue;
+        }
+        if d < r.best - 4.0 {
+            r.best = d;
+            r.since = now;
+        }
+        return Ok(Some(((wp[0] - pos[0]).atan2(wp[2] - pos[2]), r.points.len() - r.next)));
+    }
+}
+
+/// What the test pilot's aim does (`clear_ai`, `shoot_at`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AimOrder {
+    Ai { range: f32, per_target: f32 },
+    Point([f32; 3]),
+    Players { range: f32, gap_ms: u64 },
+}
+
+#[derive(Debug, Clone, Default)]
+struct AimState {
+    order: Option<AimOrder>,
+    since: Option<Instant>,
+    /// When an AI was last in range (`clear_ai`).
+    seen: Option<Instant>,
+    /// The AI fired at now and since when; the ones left (fired at for `per_target` s without effect).
+    current: Option<(u16, Instant)>,
+    left: Vec<u16>,
+    fire: bool,
+    /// The last press of a `shoot_players` order with a gap.
+    last_press: Option<Instant>,
+}
+
+/// What `run` reads of the aim.
+struct AimView {
+    since: Instant,
+    seen: Option<Instant>,
+    left: usize,
+}
+
+static AIM: Mutex<AimState> = Mutex::new(AimState {
+    order: None,
+    since: None,
+    seen: None,
+    current: None,
+    left: Vec::new(),
+    fire: false,
+    last_press: None,
+});
+
+fn aim_state() -> MutexGuard<'static, AimState> {
+    AIM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets the order (a new one starts its clock) and returns the state.
+fn aim_state_order(order: AimOrder, now: Instant) -> AimView {
+    let mut a = aim_state();
+    if a.order != Some(order) {
+        *a = AimState {
+            order: Some(order),
+            since: Some(now),
+            ..AimState::default()
+        };
+    }
+    AimView {
+        since: a.since.unwrap_or(now),
+        seen: a.seen,
+        left: a.left.len(),
+    }
+}
+
+fn set_aim_order(order: Option<AimOrder>) {
+    let mut a = aim_state();
+    *a = AimState {
+        order,
+        ..AimState::default()
+    };
+}
+
+/// The aim of the test pilot for one frame: the view toward the order's target and whether to fire.
+fn pilot_aim(
+    eye: [f32; 3],
+    remotes: &[crate::world::RemoteBody],
+    own_team: Option<u8>,
+    view: &mut ViewAngles,
+    now: Instant,
+) {
+    let mut a = aim_state();
+    a.fire = false;
+    match a.order {
+        None => {}
+        Some(AimOrder::Point(p)) => {
+            *view = crate::input::ShootTest::look_at(eye, p);
+            a.fire = true;
+        }
+        Some(AimOrder::Players { range, gap_ms }) => {
+            let d = |p: [f32; 3]| {
+                ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt()
+            };
+            let best = remotes
+                .iter()
+                .filter(|r| r.pid != crate::net::NPC_PID)
+                .filter(|r| own_team.is_none_or(|t| r.team != t))
+                .filter(|r| r.pos.iter().all(|c| c.is_finite()) && d(r.pos) <= range)
+                .min_by(|x, y| d(x.pos).total_cmp(&d(y.pos)))
+                .map(|r| [r.pos[0], r.pos[1] + 0.3 * r.half[1], r.pos[2]]);
+            if let Some(to) = best {
+                *view = crate::input::ShootTest::look_at(eye, to);
+                let due = gap_ms == 0
+                    || a
+                        .last_press
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(gap_ms));
+                if due {
+                    a.fire = true;
+                    a.last_press = Some(now);
+                }
+            }
+        }
+        Some(AimOrder::Ai { range, per_target }) => {
+            let d = |p: [f32; 3]| {
+                ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt()
+            };
+            let best = remotes
+                .iter()
+                .filter(|r| r.pid == crate::net::NPC_PID)
+                .filter(|r| own_team.is_none_or(|t| r.team != t))
+                .filter(|r| r.pos.iter().all(|c| c.is_finite()) && d(r.pos) <= range)
+                .filter(|r| !a.left.contains(&r.obj))
+                .min_by(|x, y| d(x.pos).total_cmp(&d(y.pos)))
+                .map(|r| (r.obj, [r.pos[0], r.pos[1] + 0.5 * r.half[1], r.pos[2]]));
+            match best {
+                None => a.current = None,
+                Some((obj, to)) => {
+                    a.seen = Some(now);
+                    match a.current {
+                        Some((o, at)) if o == obj => {
+                            if now.duration_since(at).as_secs_f32() > per_target {
+                                a.left.push(obj);
+                                a.current = None;
+                                return;
+                            }
+                        }
+                        _ => a.current = Some((obj, now)),
+                    }
+                    *view = crate::input::ShootTest::look_at(eye, to);
+                    a.fire = true;
+                }
+            }
+        }
+    }
+}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RUNNER: Mutex<Option<StepRunner>> = Mutex::new(None);
 
@@ -1620,6 +2133,20 @@ pub fn take_map_presses() -> u32 {
         .as_mut()
         .map(|r| std::mem::take(&mut r.map_presses))
         .unwrap_or(0)
+}
+
+/// CLI-1979: half the period of a `walk_to` step's jump presses (pressed for this long, then let go as long).
+pub const WALK_JUMP_MS: u64 = 250;
+
+/// CLI-1979: a step holds the score key now (the match loops show the board as the window's Tab does).
+pub fn board_held() -> bool {
+    if !active() {
+        return false;
+    }
+    runner()
+        .as_ref()
+        .and_then(|r| r.board_until)
+        .is_some_and(|t| Instant::now() < t)
 }
 
 /// The chat-box presses the game verbs queued since the last call (the match window feeds them to its chat box).
@@ -1807,7 +2334,22 @@ impl InputSource for StepInput {
     }
 
     fn weapon(&mut self) -> crate::arms::WeaponCommands {
-        self.inner.weapon()
+        let mut w = self.inner.weapon();
+        // the test pilot's aim holds the fire key while it has a target
+        if aim_state().fire {
+            w.fire = true;
+        }
+        w
+    }
+
+    fn aim(
+        &mut self,
+        eye: [f32; 3],
+        remotes: &[crate::world::RemoteBody],
+        own_team: Option<u8>,
+        view: &mut ViewAngles,
+    ) {
+        pilot_aim(eye, remotes, own_team, view, Instant::now());
     }
 
     fn shell_keys(&mut self) -> Vec<ShellKey> {
@@ -1932,6 +2474,157 @@ mod tests {
         assert!(r.leave);
         assert_eq!(r.ok, 4);
         assert!(r.done());
+    }
+
+    /// CLI-1976: the test pilot's aim: the nearest AI of another team in range, an AI left after `per_target`, a point.
+    #[test]
+    fn the_pilot_aims_at_the_nearest_ai_and_at_a_point() {
+        let s = parse(
+            r#"{"do":"clear_ai","range":800,"quiet":2}
+{"do":"shoot_at","x":1,"y":2,"z":3,"ms":500}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s[0].verb,
+            Verb::ClearAi {
+                range: 800.0,
+                quiet: 2.0,
+                per_target: 6.0
+            }
+        );
+        assert_eq!(
+            s[1].verb,
+            Verb::ShootAt {
+                at: [1.0, 2.0, 3.0],
+                ms: 500
+            }
+        );
+        let body = |obj: u16, pid: u8, team: u8, pos: [f32; 3]| crate::world::RemoteBody {
+            obj,
+            pid,
+            name: String::new(),
+            team,
+            pos,
+            half: [15.0, 50.0, 15.0],
+            yaw: None,
+            look: None,
+        };
+        let remotes = [
+            body(1, crate::net::NPC_PID, 2, [0.0, 0.0, 300.0]),
+            body(2, crate::net::NPC_PID, 1, [0.0, 0.0, 100.0]),
+            body(3, 4, 2, [0.0, 0.0, 50.0]),
+            body(4, crate::net::NPC_PID, 2, [0.0, 0.0, 2000.0]),
+        ];
+        let t0 = Instant::now();
+        set_aim_order(None);
+        let v = aim_state_order(
+            AimOrder::Ai {
+                range: 800.0,
+                per_target: 1.0,
+            },
+            t0,
+        );
+        assert!(v.seen.is_none());
+        let mut view = ViewAngles::default();
+        pilot_aim([0.0, 0.0, 0.0], &remotes, Some(1), &mut view, t0);
+        // the AI of the other team at 300 (the team mate AI, the player and the far AI are no target)
+        assert_eq!(aim_state().current.map(|c| c.0), Some(1));
+        assert!(aim_state().fire && view.yaw.abs() < 1e-3);
+        // fired at longer than per_target: left
+        pilot_aim([0.0, 0.0, 0.0], &remotes, Some(1), &mut view, t0 + Duration::from_secs(2));
+        assert_eq!(aim_state().left, [1]);
+        pilot_aim([0.0, 0.0, 0.0], &remotes, Some(1), &mut view, t0 + Duration::from_secs(3));
+        assert!(!aim_state().fire, "nothing left to aim at");
+        // a point
+        set_aim_order(Some(AimOrder::Point([100.0, 0.0, 0.0])));
+        pilot_aim([0.0, 0.0, 0.0], &[], None, &mut view, t0);
+        assert!(aim_state().fire);
+        assert!((view.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "{}", view.yaw);
+        set_aim_order(None);
+    }
+
+    #[test]
+    fn shoot_players_and_go_to_parse_and_the_player_aim_presses_by_its_gap() {
+        let s = parse(
+            r#"{"do":"shoot_players","range":900,"ms":4000,"gap_ms":700}
+{"do":"go_to","x":1,"y":2,"z":3,"within":30,"sprint":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s[0].verb,
+            Verb::ShootPlayers {
+                range: 900.0,
+                ms: 4000,
+                gap_ms: 700
+            }
+        );
+        assert_eq!(
+            s[1].verb,
+            Verb::GoTo {
+                at: [1.0, 2.0, 3.0],
+                within: 30.0,
+                sprint: true
+            }
+        );
+        assert!(parse("{\"do\":\"go_to\",\"x\":1,\"z\":2}").is_err());
+        // no world installed: no way, the step fails at once
+        assert!(go_toward([0.0, 0.0, 0.0], [500.0, 0.0, 0.0], 40.0, Instant::now()).is_err());
+        assert_eq!(go_toward([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 40.0, Instant::now()), Ok(None));
+    }
+
+    #[test]
+    fn the_use_step_presses_and_lets_go_and_walk_to_parses() {
+        let steps = parse(
+            "{\"do\":\"use\",\"hold_ms\":0,\"after\":0}\n{\"do\":\"walk_to\",\"x\":10,\"z\":-20.5,\"within\":64,\"sprint\":true,\"timeout\":90}\n{\"do\":\"walk_to\",\"x\":1,\"z\":2}",
+        )
+        .unwrap();
+        assert_eq!(steps[0].verb, Verb::Use { hold_ms: 0 });
+        assert_eq!(
+            steps[1].verb,
+            Verb::WalkTo {
+                x: 10.0,
+                z: -20.5,
+                within: 64.0,
+                sprint: true,
+                jump: false
+            }
+        );
+        assert_eq!(steps[1].timeout, 90.0);
+        assert_eq!(
+            steps[2].verb,
+            Verb::WalkTo {
+                x: 1.0,
+                z: 2.0,
+                within: 40.0,
+                sprint: false,
+                jump: false
+            }
+        );
+        assert!(parse("{\"do\":\"walk_to\",\"x\":1}").is_err());
+        // CLI-1979: `jump: true` presses the jump key while walking
+        let j = parse("{\"do\":\"walk_to\",\"x\":1,\"z\":2,\"jump\":true}").unwrap();
+        assert!(matches!(j[0].verb, Verb::WalkTo { jump: true, .. }));
+        // the use step alone: the key goes down, then up
+        let mut r = StepRunner::new(steps[..1].to_vec(), true);
+        let mut view = ViewAngles::default();
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            let mut out = Vec::new();
+            r.poll(&mut Here::Game {
+                view: &mut view,
+                out: &mut out,
+            });
+            got.extend(out);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(got, vec![DeviceInput::Use, DeviceInput::UseUp]);
+        assert!(r.done());
+        // the walk's yaw: forward is (sin yaw, cos yaw) over x, z; near enough is the end
+        let y = walk_toward([0.0, 5.0, 0.0], [100.0, 0.0], 40.0).unwrap();
+        assert!((y - 90f32.to_radians()).abs() < 1e-5);
+        let y = walk_toward([0.0, 5.0, 0.0], [0.0, -100.0], 40.0).unwrap();
+        assert!((y.abs() - 180f32.to_radians()).abs() < 1e-5);
+        assert_eq!(walk_toward([0.0, 5.0, 0.0], [30.0, 0.0], 40.0), None);
     }
 
     /// ROM-gated (CA_ROM): the lobby's clan button changes nothing, the create button opens the room creation.

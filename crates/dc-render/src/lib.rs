@@ -137,7 +137,9 @@
 //! iterator (a caller's light index). [`unpack_rows`] is the shared read-back unpacking (padded rows, BGRA swap).
 //!
 //! Further invariants (render-core): culling, run merging and skipped re-binds never reorder the drawn batches and
-//! never change a pixel (`tests/culling.rs`: every ROM map at nine views byte-identical with culling on and off);
+//! never change a pixel (`tests/culling.rs`: every ROM map at nine views byte-identical with culling on and off); the
+//! one reordering is at upload: a two-sided scene's opaque batches are grouped by material inside each bucket (REN-63,
+//! [`WorldRenderer::set_world_merge`]), a one-sided scene keeps the file's order;
 //! nothing here submits during [`WorldRenderer::encode_frame_with_view`] (queue writes: the frame uniforms; the
 //! changed model uniforms are one staged upload copied into their buffers in the frame's encoder before the world
 //! pass, dx12-perf); new passes or draw kinds count their commands in [`FrameReport`].
@@ -220,8 +222,9 @@ pub use model_gpu::{
 };
 pub use msaa::{multisample_state, supported_msaa, MsaaTargets, MSAA_COUNTS};
 pub use scene::{
-    apply_light_groups, model_visibility, world_two_sided, Batch, BlendedModel, LightmapImage,
-    ModelVisibility, SceneMesh, SceneModel, SceneOptions, SceneStats,
+    apply_light_groups, apply_light_groups_named, model_visibility, world_two_sided, Batch,
+    BlendedModel, LightLayers, LightmapImage, ModelVisibility, SceneMesh, SceneModel, SceneOptions,
+    SceneStats,
 };
 pub use sky::{
     portal_screen_rect, sky_camera, sky_eye, SkyBlock, SkySettings, SkyView, SKY_FAR_Z,

@@ -294,6 +294,7 @@ pub fn ops_of(g: &Gesture, p: &Project) -> Vec<Op> {
             brush: *brush,
             ground: true,
             rises: None,
+            light: None,
         }],
         Gesture::MoveObject { id, to, ground } => vec![Op::Move {
             id: id.clone(),
@@ -311,6 +312,7 @@ pub fn ops_of(g: &Gesture, p: &Project) -> Vec<Op> {
             group: None,
             brush: None,
             rises: None,
+            light: None,
         }],
         Gesture::Delete { id } => vec![Op::Remove { id: id.clone() }],
         Gesture::Rename { id, name } => vec![Op::Rename {
@@ -350,6 +352,7 @@ pub fn ops_of(g: &Gesture, p: &Project) -> Vec<Op> {
                     None => s.and_then(|s| s.brush),
                 },
                 rises: None,
+                light: None,
             }]
         }
         Gesture::Brush {
@@ -438,6 +441,7 @@ pub fn ops_of(g: &Gesture, p: &Project) -> Vec<Op> {
                     group: p.solid(id).and_then(|s| s.group.clone()),
                     brush: p.solid(id).and_then(|s| s.brush),
                     rises: None,
+                    light: None,
                 }),
                 AssignTarget::Face { id, face } => {
                     let mut faces = p.solid(id).map(|s| s.faces.clone()).unwrap_or_default();
@@ -452,6 +456,7 @@ pub fn ops_of(g: &Gesture, p: &Project) -> Vec<Op> {
                         group: p.solid(id).and_then(|s| s.group.clone()),
                         brush: p.solid(id).and_then(|s| s.brush),
                         rises: None,
+                        light: None,
                     });
                 }
                 AssignTarget::Terrain { .. } => {}

@@ -1019,6 +1019,8 @@ impl Game {
     // damage path
     fn detonate(&mut self, fl: &Flight, now: Millis) {
         self.out.push(GameOut::ProjectileGone { key: fl.key });
+        // DSV-672: the recorder's thrown thing, where it ended
+        self.record_throw(fl.owner, fl.weapon, fl.pos, now);
         // DC-DEFAULT: DSV-455 (proposed) a flame bursts without a blast: it sets the players near it burning
         if let Some(prog) = self.tables.weapons.prog(fl.weapon, fl.ammo) {
             // DC-DEFAULT: DSV-635 (proposed) a thrown round (not a flown one) whose row has a lifetime leaves a

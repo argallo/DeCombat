@@ -565,6 +565,9 @@ pub enum SoundCue {
     /// A 0x6d whose killer is the own player, not in the groin zone ([`cues::own_kill_voice`]): the own kill voice,
     /// auto-cast local row [`cues::LOCAL_ROW_ENEMY_KILL`].
     OwnKill,
+    /// A 0xd3 sub 0 that infects the own player or names him the infector: the infection voice, auto-cast local row
+    /// [`cues::LOCAL_ROW_INFECTION`] (CLI-1993).
+    InfectVoice,
     /// A shot record of the own shot that keeps the hit-feedback flag ([`hit_feedback_wanted`]): `first` is the
     /// object the shot hit (the victim's character for a character hit), `ammo` the record's ammunition id.
     OwnHit { first: u16, ammo: u16 },
@@ -618,6 +621,10 @@ pub struct OwnAudio<'a> {
     pub speed: f32,
     /// The player state of the server's 0x67 (2, 3, 5, 6: dead or waiting; no own step).
     pub life_state: Option<u8>,
+    /// The own body row's figure (`FigureType`) and whether the own character is infected (the Quarantine override
+    /// row): they pick the own voice template (CLI-1991).
+    pub figure: Option<u32>,
+    pub infected: bool,
 }
 
 /// Everything a sound frame reads.
@@ -701,8 +708,12 @@ pub enum Trigger {
     },
     /// The own kill voice (auto-cast local row 1).
     OwnKill,
+    /// The infection voice (auto-cast local row 4, CLI-1993).
+    InfectVoice,
     /// The own sprint breath (auto-cast local row 0, CLI-632).
     Breath,
+    /// The standing body's voice (auto-cast local row 3, CLI-1991).
+    IdleVoice,
     /// The team callout of a throw relay: auto-cast row `row` of `player`.
     Callout {
         player: u32,
@@ -734,7 +745,9 @@ impl Trigger {
             Trigger::Flyby { .. } => "flyby",
             Trigger::Callout { .. } => "throw_callout",
             Trigger::OwnKill => "own_kill",
+            Trigger::InfectVoice => "infect_voice",
             Trigger::Breath => "breath",
+            Trigger::IdleVoice => "idle_voice",
         }
     }
 }
@@ -984,6 +997,15 @@ pub struct SoundDirector {
     pub own_steps: OwnSteps,
     /// The last sprint breath: its voice (`None`: no voice was made) and start time (CLI-632).
     breath: Option<(Option<VoiceId>, u32)>,
+    /// The voice templates of the figure rows ([`cues::figure_voices`]) and the own template of the last own frame
+    /// (CLI-1991).
+    figure_voices: Vec<(String, String)>,
+    own_voice: u8,
+    /// The own figure row of the last frame (the infection voice's template, CLI-1993).
+    own_figure: Option<u32>,
+    /// Since when the body stands (CLI-1991), and the last idle voice with its start time.
+    idle_since: Option<u32>,
+    idle: Option<(Option<VoiceId>, u32)>,
     /// The fly-by voice at the 2009 shell's own position instead of the nearest point (CLI-529).
     pub flyby_shell_place: bool,
     /// The own mover's last surface other than 0 (the step player falls back to the FX's last surface).
@@ -1131,6 +1153,11 @@ impl SoundDirector {
             bob: cues::BobSteps::default(),
             own_steps: OwnSteps::default(),
             breath: None,
+            figure_voices: Vec::new(),
+            own_voice: 0,
+            own_figure: None,
+            idle_since: None,
+            idle: None,
             flyby_shell_place: false,
             own_surface: 0,
             spawn_log: Vec::new(),
@@ -1161,6 +1188,9 @@ impl SoundDirector {
                 );
             }
             d.callouts = cues::TeamCallouts::open(&vfs).unwrap_or_default();
+            if let Some(m) = doc(dc_bute::speed::MODELS_ENTRY) {
+                d.figure_voices = cues::figure_voices(&m);
+            }
             d.flyby = dc_audio::attrib::SoundTable::from_vfs(&vfs).and_then(|t| {
                 t.records
                     .into_iter()
@@ -2098,9 +2128,14 @@ impl SoundDirector {
                 );
             }
         }
+        self.own_voice = self
+            .callouts
+            .own_template(&self.figure_voices, o.figure, o.infected);
+        self.own_figure = o.figure;
         if o.alive && o.sprinting {
             self.breath(now, listener);
         }
+        self.idle_voice(now, listener, o);
         let keys = match (o.look, o.obj) {
             _ if self.own_steps != OwnSteps::ServerEcho => Vec::new(),
             (Some(look), Some(obj)) => match look.models.first().map(|m| m.model.clone()) {
@@ -2284,6 +2319,7 @@ impl SoundDirector {
             }
             SoundCue::OwnHit { first, ammo } => self.own_hit(now, listener, *first, *ammo),
             SoundCue::OwnKill => self.own_kill(now, listener),
+            SoundCue::InfectVoice => self.infect_voice(now, listener),
             SoundCue::Interface { file, what } => self.interface(now, listener, file.clone(), what),
             SoundCue::Music(order) => {
                 let now_s = self.music_now_s();
@@ -2671,20 +2707,20 @@ impl SoundDirector {
     /// The own kill voice: a file of auto-cast local row [`cues::LOCAL_ROW_ENEMY_KILL`] in the own voice template, as a
     /// local voice; nothing when the table has no such row or file.
     // EVIDENCE: cshell+0x2c430 (case 0x6d, see [`cues::LOCAL_ROW_ENEMY_KILL`] and [`cues::OWN_KILL_PRIO`])
-    // DC-DEFAULT: CLI-601 (proposed) voice template 0: the own character's template (cshell+0x223430 on the name the
-    // character's model gives) is not resolved, as CLI-175 for the groin voice; a new kill voice does not wait for the
-    // previous one (the 2009 handle at roster +0x14 is kept, its use not ported)
+    // DC-DEFAULT: CLI-601 (proposed; the template since CLI-1991: the own figure's, the infected one while infected,
+    // cues::TeamCallouts::own_template) a new kill voice does not wait for the previous one (the 2009 handle at roster
+    // +0x14 is kept, its use not ported)
     fn own_kill(&mut self, now: u32, listener: [f32; 3]) {
         let n = self
             .callouts
             .local
             .get(usize::from(cues::LOCAL_ROW_ENEMY_KILL))
-            .and_then(|r| r.files.first())
+            .and_then(|r| r.files.get(usize::from(self.own_voice)))
             .map_or(0, Vec::len);
         let pick = cues::pick_n(&mut self.rng, n);
         let file = match self
             .callouts
-            .pick_local(cues::LOCAL_ROW_ENEMY_KILL, 0, pick)
+            .pick_local(cues::LOCAL_ROW_ENEMY_KILL, self.own_voice, pick)
         {
             Some(f) => Some(f.to_string()),
             None if self.vfs.is_none() => None,
@@ -2711,14 +2747,60 @@ impl SoundDirector {
         );
     }
 
+    /// The infection voice: a file of auto-cast local row [`cues::LOCAL_ROW_INFECTION`] in the own figure's
+    /// Quarantine template (the new infected carries the infected flag when it plays), as a local voice; nothing when
+    /// the row or the template has no file.
+    // EVIDENCE: cshell+0x2a1e0 (0xd3 sub 0, team 2, the own player the new infected or the infector: the own record's
+    // figure, cshell+0x1e2010 / cshell+0x1e2040 by the new infected character's flag +0x5bc, cshell+0x223430,
+    // cshell+0x223a10(row 4), then cshell+0x1b1e20 with priority 6, volume 100, pitch 1.0)
+    // DC-DEFAULT: CLI-1993 (proposed) the figure is the own body's of the last frame
+    fn infect_voice(&mut self, now: u32, listener: [f32; 3]) {
+        let template = self
+            .callouts
+            .own_template(&self.figure_voices, self.own_figure, true);
+        let n = self
+            .callouts
+            .local
+            .get(usize::from(cues::LOCAL_ROW_INFECTION))
+            .and_then(|r| r.files.get(usize::from(template)))
+            .map_or(0, Vec::len);
+        let pick = cues::pick_n(&mut self.rng, n);
+        let file = match self
+            .callouts
+            .pick_local(cues::LOCAL_ROW_INFECTION, template, pick)
+        {
+            Some(f) => Some(f.to_string()),
+            None if self.vfs.is_none() => None,
+            None => return,
+        };
+        self.start(
+            now,
+            listener,
+            Play {
+                file,
+                trigger: Trigger::InfectVoice,
+                pos: None,
+                kind: VoiceKind::Local,
+                inner: 0.0,
+                outer: 0.0,
+                volume: 100,
+                prio: cues::OWN_KILL_PRIO,
+                class: CLASS_DEFAULT,
+                looped: false,
+                reverb: true,
+                track: None,
+            },
+        );
+    }
+
     /// The sprint breath: while the sprint gauge drains, a file of auto-cast local row [`cues::LOCAL_ROW_BREATH`]
     /// starts as a local voice whenever the previous breath has ended, so the breaths follow each other; when the
     /// sprint stops, the breath playing runs out (it is not cut).
     // EVIDENCE: cshell+0x95850 (the stamina element's update: gauge mode 1 -> asks the sound manager about the handle
     // at element +0x88; when it answers that the sound is over, picks row 0 for the own character's template
     // (cshell+0x223a10) and plays it with cshell+0x1b1e20 at priority 6, volume 100, pitch 1.0, keeping the new handle)
-    // DC-DEFAULT: CLI-632 (proposed) voice template 0 as CLI-601; a breath without a voice (no ROM file) counts as
-    // playing for [`BREATH_NO_VOICE_MS`]
+    // DC-DEFAULT: CLI-632 (proposed; the template as CLI-601 since CLI-1991: the infected sprint breathes with the
+    // infected template's files) a breath without a voice (no ROM file) counts as playing for [`BREATH_NO_VOICE_MS`]
     fn breath(&mut self, now: u32, listener: [f32; 3]) {
         let busy = match self.breath {
             Some((Some(id), _)) => !self.mixer().is_finished(id),
@@ -2732,10 +2814,13 @@ impl SoundDirector {
             .callouts
             .local
             .get(usize::from(cues::LOCAL_ROW_BREATH))
-            .and_then(|r| r.files.first())
+            .and_then(|r| r.files.get(usize::from(self.own_voice)))
             .map_or(0, Vec::len);
         let pick = cues::pick_n(&mut self.rng, n);
-        let file = match self.callouts.pick_local(cues::LOCAL_ROW_BREATH, 0, pick) {
+        let file = match self
+            .callouts
+            .pick_local(cues::LOCAL_ROW_BREATH, self.own_voice, pick)
+        {
             Some(f) => Some(f.to_string()),
             None if self.vfs.is_none() => None,
             None => return,
@@ -2759,6 +2844,70 @@ impl SoundDirector {
             },
         );
         self.breath = Some((voice, now));
+    }
+
+    /// The standing body's voice (CLI-1991): after [`cues::IDLE_VOICE_SECS`] of a control word of exactly `RUN` on
+    /// a living body, a file of auto-cast local row [`cues::LOCAL_ROW_IDLE`] in the own voice template plays as a
+    /// local voice, again whenever the previous one has ended; any other control word stops it and the wait starts
+    /// over. The ROM rows give files only to the infected templates, so in practice only an infected body hears it.
+    // EVIDENCE: cshell+0x1fd740 (see [`cues::IDLE_VOICE_SECS`]; the play cshell+0x1b1e20 at priority 6, volume 100,
+    // pitch 1.0 as the breath; the stop: the sound manager's method +0x10 on the handle)
+    // DC-DEFAULT: CLI-1991 (proposed) the living state stands for controller +0x80 (its meaning is not shown in the C)
+    fn idle_voice(&mut self, now: u32, listener: [f32; 3], o: &OwnAudio<'_>) {
+        if !(o.alive && o.control == dc_sim::player::bits::RUN) {
+            self.idle_since = None;
+            if let Some((Some(id), _)) = self.idle.take() {
+                self.mixer().release(id);
+            }
+            return;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if (now.wrapping_sub(since) as f32) < cues::IDLE_VOICE_SECS * 1000.0 {
+            return;
+        }
+        let busy = match self.idle {
+            Some((Some(id), _)) => !self.mixer().is_finished(id),
+            Some((None, t)) => now.wrapping_sub(t) < BREATH_NO_VOICE_MS,
+            None => false,
+        };
+        if busy {
+            return;
+        }
+        let n = self
+            .callouts
+            .local
+            .get(usize::from(cues::LOCAL_ROW_IDLE))
+            .and_then(|r| r.files.get(usize::from(self.own_voice)))
+            .map_or(0, Vec::len);
+        // no file for the template: the wait starts over (cshell+0x1fd740: an empty name clears the timer)
+        if n == 0 {
+            self.idle_since = None;
+            return;
+        }
+        let pick = cues::pick_n(&mut self.rng, n);
+        let file = self
+            .callouts
+            .pick_local(cues::LOCAL_ROW_IDLE, self.own_voice, pick)
+            .map(str::to_string);
+        let voice = self.start(
+            now,
+            listener,
+            Play {
+                file,
+                trigger: Trigger::IdleVoice,
+                pos: None,
+                kind: VoiceKind::Local,
+                inner: 0.0,
+                outer: 0.0,
+                volume: 100,
+                prio: cues::OWN_KILL_PRIO,
+                class: CLASS_DEFAULT,
+                looped: false,
+                reverb: true,
+                track: None,
+            },
+        );
+        self.idle = Some((voice, now));
     }
 
     /// A type 0x19 relay.
@@ -3107,6 +3256,8 @@ ReloadSndRadius=50
             jumped: false,
             speed,
             life_state: life,
+            figure: None,
+            infected: false,
         }
     }
 
@@ -3190,6 +3341,104 @@ ReloadSndRadius=50
             breaths(false, RUN).is_empty(),
             "walking / running: no breath"
         );
+    }
+
+    /// CLI-1991: the own voice template is the own figure's, its infected one while infected (the sprint breath and
+    /// the standing voice pick their files there); the standing voice starts after 5 s of a control word of exactly
+    /// RUN and stops with any other.
+    #[test]
+    fn the_own_voice_template_follows_the_figure_and_the_infection() {
+        let mut d = SoundDirector::open(None);
+        let files = |t: &str| vec![format!("{t}0.wav")];
+        d.callouts = cues::TeamCallouts {
+            rows: Vec::new(),
+            local: (0..5)
+                .map(|row| cues::CalloutRow {
+                    radius: 0.0,
+                    // row 3 (standing) has files for the infected templates only, as in the ROM
+                    files: ["a", "b", "qa", "qb"]
+                        .iter()
+                        .map(|t| {
+                            if row == 3 && !t.starts_with('q') {
+                                Vec::new()
+                            } else {
+                                files(&format!("{t}{row}_"))
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+            templates: ["A", "B", "QA", "QB"].map(String::from).to_vec(),
+        };
+        d.figure_voices = vec![("A".into(), "QA".into()), ("b".into(), "qb".into())];
+        let t = |f: Option<u32>, inf: bool| d.callouts.own_template(&d.figure_voices, f, inf);
+        assert_eq!(t(Some(0), false), 0);
+        assert_eq!(t(Some(0), true), 2);
+        assert_eq!(t(Some(1), true), 3, "case ignored");
+        assert_eq!(t(None, true), 0);
+        assert_eq!(t(Some(7), true), 0);
+        d.vfs = None;
+        let infected = OwnAudio {
+            figure: Some(1),
+            infected: true,
+            ..own_audio(dc_sim::player::bits::RUN, 0.0, 71, Some(1))
+        };
+        // the sprint breath of an infected body: the infected template's file
+        run_own(
+            &mut d,
+            0,
+            100,
+            OwnAudio {
+                sprinting: true,
+                control: RUN | dc_sim::player::bits::SPRINT,
+                ..infected
+            },
+            &[],
+        );
+        let breath: Vec<_> = d
+            .log
+            .iter()
+            .filter(|e| e.trigger == Trigger::Breath)
+            .map(|e| e.file.clone())
+            .collect();
+        assert_eq!(breath, vec![Some("qb0_0.wav".to_string())]);
+        // standing: nothing before 5 s, then the standing voice
+        run_own(&mut d, 1000, 4900, infected, &[]);
+        let idle = |d: &SoundDirector| {
+            d.log
+                .iter()
+                .filter(|e| e.trigger == Trigger::IdleVoice)
+                .map(|e| (e.t_ms, e.file.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert!(idle(&d).is_empty(), "{:?}", idle(&d));
+        run_own(&mut d, 5900, 300, infected, &[]);
+        let first = idle(&d);
+        assert_eq!(first.first().map(|x| x.1.clone()), Some(Some("qb3_0.wav".to_string())));
+        assert!(first[0].0 >= 6000, "{first:?}");
+        // a human figure has no standing voice in these rows
+        let mut h = SoundDirector::open(None);
+        h.callouts = d.callouts.clone();
+        h.figure_voices = d.figure_voices.clone();
+        h.vfs = None;
+        run_own(&mut h, 0, 7000, OwnAudio { infected: false, ..infected }, &[]);
+        assert!(idle(&h).is_empty());
+        // CLI-1993: the infection voice (a 0xd3 that infects him or names him the infector) takes row 4 of the own
+        // figure's Quarantine template even before the own body wears the infected row
+        run_own(
+            &mut h,
+            8000,
+            100,
+            OwnAudio { infected: false, ..infected },
+            &[SoundCue::InfectVoice],
+        );
+        let infect: Vec<_> = h
+            .log
+            .iter()
+            .filter(|e| e.trigger == Trigger::InfectVoice)
+            .map(|e| e.file.clone())
+            .collect();
+        assert_eq!(infect, vec![Some("qb4_0.wav".to_string())]);
     }
 
     /// Playtest report: "walking-surface audio continues during a jump". Running on the ground plays the own steps; in
@@ -3505,6 +3754,7 @@ ReloadSndRadius=50
                 })
                 .collect(),
             local: Vec::new(),
+            templates: Vec::new(),
         };
         d.vfs = None;
         d.frame(&frame(100, &[relay(Some(1))], &[]));

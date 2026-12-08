@@ -34,14 +34,21 @@ pub struct SurfaceProbe {
 impl SurfaceProbe {
     /// From a parsed world: every BSP model, every polygon.
     pub fn from_world(w: &World<'_>) -> Option<SurfaceProbe> {
+        Self::from_models(
+            w,
+            w.models
+                .iter()
+                .map(dc_sim::from_world::coll_model)
+                .collect(),
+        )
+    }
+
+    /// [`SurfaceProbe::from_world`] over the world's models already built (`models[i]` from `w.models[i]`, as
+    /// `dc_sim::from_world::coll_model` builds it), so a world built for another use shares them.
+    pub fn from_models(w: &World<'_>, models: Vec<dc_sim::CollModel>) -> Option<SurfaceProbe> {
         if w.models.is_empty() {
             return None;
         }
-        let models = w
-            .models
-            .iter()
-            .map(dc_sim::from_world::coll_model)
-            .collect();
         let ids = w
             .models
             .iter()

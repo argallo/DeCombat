@@ -34,7 +34,7 @@ const USAGE: &str = "usage: dc-client [--rom DIR] --map NAME [--spawn N] [--tick
                  [--stress bsp|characters|fx|hud|cold|match [--stress-view SPAWN,YAW_DEG,PITCH_DEG]
                   [--stress-remotes N]] [--stress-search]
        dc-client (--lobby HOST:PORT | --udp HOST:PORT [--ticket HEX]) --name NICK [--room n|new|any] [--walk-test]
-                 [--user ID] [--start-after N] [--title T] [--mode N|NAME] [--pilot-entry ID] [--pilot-map NAME|N] [--max-players N] [--password P]
+                 [--user ID] [--start-after N] [--title T] [--mode N|NAME] [--pilot-entry ID] [--pilot-map NAME|N] [--pilot-goal N] [--max-players N] [--password P]
                  [--login-password P] [--server-fingerprint SHA256] [--identity HOST:PORT|off]
                  [--identity-fingerprint SHA256] [--community URL|off]
                  [--channel ID] [--goal n|min] [--world-file PATH] [--net-log JSONL] [--capture JSONL]
@@ -44,7 +44,7 @@ const USAGE: &str = "usage: dc-client [--rom DIR] --map NAME [--spawn N] [--tick
                  [--slots w,w,..] [--debug-boxes] [--net-overlay[=2]] [--no-hud] [--debug-overlay] [--show-board]
                  [--show-board-at A,B] [--result-hold S] [--state-shots]
                  [--test-correction-after N] [window / headless options as above]
-       scenario options (any mode): [--steps FILE.jsonl [--steps-strict]] [--events FILE.jsonl] [--shot-dir DIR]
+       scenario options (any mode): [--steps FILE.jsonl [--steps-strict] [--steps-in-match]] [--events FILE.jsonl] [--shot-dir DIR]
                  [--no-activate]
        hang gate (any mode): [--heartbeat FILE.jsonl]
        content profile (any mode): [--game DIR] (a folder holding game.json: run with your own content; docs/CONTENT_PROFILES.md)
@@ -131,11 +131,13 @@ const USAGE: &str = "usage: dc-client [--rom DIR] --map NAME [--spawn N] [--tick
   COOP, TDM_CLAN, BOMB, FLAG, BOUNTY, INFECT, ...; the first row of that class); the scripted player picks it in the
   creation box's mode list (without --mode the box's start row). --pilot-map picks the map in the waiting room's map
   list before the start: a ROM map row number, its key or its display name (an unknown name lists the ROM's maps).
+  --pilot-goal N then picks goal N in the waiting room's goal list (a Fire Team room's difficulty: 0, 1, 2).
   --pilot-entry picks server entry ID of the lobby's list on the server screen (with --menu lobby; a featured entry's
   set then loads as for a player); an entry the list lacks or that refuses the pick ends the run with the reason.
   Scenarios (gate T2): --steps FILE.jsonl runs a step file inside the process (window and headless; the scripted
   player then stays off): clicks, keys, look, fire, shots, expectations (crate::steps); --steps-strict fails a step
-  whose widget has no rectangle or misses the hit-test instead of sending its command. --events FILE.jsonl writes the
+  whose widget has no rectangle or misses the hit-test instead of sending its command; --steps-in-match lets the
+  scripted player walk the menus for any --room (as --room new does) and runs the steps in the match only. --events FILE.jsonl writes the
   event stream (screens, clicks with handled / handler / sound, hovers, sounds, music, damage, kills, deaths,
   respawns, rounds, view model, corpses). --shot-dir DIR is where shot / burst steps save PNGs (the window reads its
   swapchain image back before presenting). --no-activate opens the window without focus, below other windows; with
@@ -206,6 +208,7 @@ struct Args {
     title: Option<String>,
     mode: Option<String>,
     pilot_map: Option<String>,
+    pilot_goal: Option<i32>,
     /// MAP-88: `--pilot-entry`: the server entry the scripted player enters.
     pilot_entry: Option<u32>,
     max_players: i32,
@@ -261,6 +264,9 @@ struct Args {
     /// Gate T2: `--steps`, `--steps-strict`, `--events`, `--shot-dir`, `--no-activate`.
     steps: Option<PathBuf>,
     steps_strict: bool,
+    /// `--steps-in-match`: the scripted player walks the menus (any `--room`), the steps run in the match only.
+    // DC-DEFAULT: CLI-1996 (proposed)
+    steps_in_match: bool,
     events: Option<PathBuf>,
     heartbeat: Option<PathBuf>,
     shot_dir: Option<PathBuf>,
@@ -310,6 +316,7 @@ fn parse_args() -> Result<Args, String> {
         title: None,
         mode: None,
         pilot_map: None,
+        pilot_goal: None,
         pilot_entry: None,
         max_players: 8,
         password: String::new(),
@@ -354,6 +361,7 @@ fn parse_args() -> Result<Args, String> {
         menu: "skip".into(),
         steps: None,
         steps_strict: false,
+        steps_in_match: false,
         events: None,
         heartbeat: None,
         shot_dir: None,
@@ -531,6 +539,13 @@ fn parse_args() -> Result<Args, String> {
             "--title" => a.title = Some(val("--title")?),
             "--mode" => a.mode = Some(val("--mode")?),
             "--pilot-map" => a.pilot_map = Some(val("--pilot-map")?),
+            "--pilot-goal" => {
+                a.pilot_goal = Some(
+                    val("--pilot-goal")?
+                        .parse()
+                        .map_err(|_| "--pilot-goal: a whole number")?,
+                )
+            }
             "--pilot-entry" => {
                 a.pilot_entry = Some(
                     val("--pilot-entry")?
@@ -703,6 +718,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--steps" => a.steps = Some(PathBuf::from(val("--steps")?)),
             "--steps-strict" => a.steps_strict = true,
+            "--steps-in-match" => a.steps_in_match = true,
             "--events" => a.events = Some(PathBuf::from(val("--events")?)),
             "--heartbeat" => a.heartbeat = Some(PathBuf::from(val("--heartbeat")?)),
             "--shot-dir" => a.shot_dir = Some(PathBuf::from(val("--shot-dir")?)),
@@ -1508,7 +1524,7 @@ fn run_menu(a: Args) -> Result<(), String> {
     let report = {
         let mut play = headless_runner(&base, login, &hopts, &mut lines);
         // `--room new`: the scripted player walks the menu, and the steps take over in the match
-        if steps && a.room != "new" {
+        if steps && a.room != "new" && !a.steps_in_match {
             let limit = a.duration.map_or(
                 base.match_wait + base.load_timeout + Duration::from_secs(60),
                 Duration::from_secs_f64,
@@ -1578,6 +1594,7 @@ fn pilot_room_checked(a: &Args) -> Result<dc_client::menu::pilot::PilotRoom, Str
                 .unwrap_or_else(|| format!("{} room", a.name.clone().unwrap_or_default())),
             mode: mode_row_arg(a)?,
             map: map_row_arg(a)?,
+            goal: a.pilot_goal,
             start_after: a.start_after.max(1),
         },
         "any" => PilotRoom::Join(None),

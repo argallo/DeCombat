@@ -1516,6 +1516,18 @@ pub fn client_rank(bounds: &[i64], exp: i64) -> u32 {
         .map_or(0, |i| i as u32)
 }
 
+/// `" bot=1"` for a bot account (declared by its client, a `--test-bot-account`, or named `bot<digits>`, as
+/// `lifecycle::is_human` decides) on the game server's `user` line, else nothing: the game server's match recorder
+/// tells bots from people by it, nothing else reads it.
+// DC-DEFAULT: DSV-674 (proposed; OWNER REQUEST 2026-12-07)
+pub fn bot_token(st: &Core, account: u32) -> &'static str {
+    if crate::lifecycle::is_human(st, account) {
+        ""
+    } else {
+        " bot=1"
+    }
+}
+
 /// The badge tokens of one `user` line: `rank=<n>` (the rank of the account's experience by [`client_rank`] over
 /// the ROM level table, or the DeCombat fallback table without a ROM) and, for a member of an existing clan (the
 /// clan row, as the lobby's own clan lists show it), `clan=<clan number> clanlabel=<escaped name>
@@ -1584,7 +1596,8 @@ fn announce_player(st: &mut Core, game: u64, account: u32, sid: Sid, team: u32) 
     let fresh = st.keys.key16();
     let tok = loadout_tokens(st, account, &c)
         + &crate::gm::moderator_token(st, account)
-        + &badge_tokens(st, account, &c);
+        + &badge_tokens(st, account, &c)
+        + bot_token(st, account);
     if let Some(g) = st.games.get_mut(&game) {
         g.entry_keys.insert(account, key);
         // DC-DEFAULT: LG-327 (proposed, project decision) one ticket per player and match, the same after a rejoin. Never

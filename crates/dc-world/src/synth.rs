@@ -376,10 +376,156 @@ fn write_soup(o: &mut Out, s: &[(Vec3, f32, Vec<Vec3>)]) {
     o.u32(0);
 }
 
+fn lstr_len(s: &[u8]) -> usize {
+    2 + s.len()
+}
+
+fn model_len(m: &SynthModel) -> usize {
+    8 + lstr_len(&m.name)
+        + 40
+        + 36
+        + 8
+        + m.textures.iter().map(|t| t.len() + 1).sum::<usize>()
+        + m.polys.len()
+        + 16 * m.planes.len()
+        + 8 * m.surfaces.len()
+        + m.polys.iter().map(|p| 8 + 4 * p.2.len()).sum::<usize>()
+        + 14 * m.nodes.len()
+        + 12 * m.points.len()
+        + 8
+}
+
+fn value_len(v: &SynthValue) -> usize {
+    match v {
+        SynthValue::Text(t) => 2 + t.len(),
+        SynthValue::Vec3(_) | SynthValue::Rgb(_) => 12,
+        SynthValue::Real(_) | SynthValue::Bits(_) | SynthValue::Int(_) => 4,
+        SynthValue::Bool(_) => 1,
+        SynthValue::Euler(_) => 16,
+        SynthValue::Raw(_, b) => b.len(),
+    }
+}
+
+fn object_len(ob: &SynthObject) -> usize {
+    2 + lstr_len(&ob.class)
+        + 4
+        + ob.props
+            .iter()
+            .map(|p| lstr_len(&p.name) + 1 + 4 + 2 + value_len(&p.value))
+            .sum::<usize>()
+}
+
+fn plane_poly_len(p: &SynthPlanePoly) -> usize {
+    1 + 12 * p.0.len() + 12 + 4
+}
+
+fn soup_len(s: &[(Vec3, f32, Vec<Vec3>)]) -> usize {
+    4 + s.iter().map(|p| 20 + 12 * p.2.len()).sum::<usize>() + 4
+}
+
+/// The bytes one block of a render section takes in the file (what [`SynthWorld::build`] writes for it).
+// SPEC: FMT_DAT85.md §10.2
+pub fn render_block_len(b: &SynthBlock) -> usize {
+    24 + 4
+        + b.sections
+            .iter()
+            .map(|s| {
+                lstr_len(&s.textures[0])
+                    + lstr_len(&s.textures[1])
+                    + 1
+                    + 4
+                    + lstr_len(&s.effect)
+                    + 12
+                    + s.lightmap.len()
+            })
+            .sum::<usize>()
+        + 4
+        + 68 * b.vertices.len()
+        + 4
+        + 16 * b.triangles.len()
+        + 4
+        + b.sky_portals.iter().map(plane_poly_len).sum::<usize>()
+        + 4
+        + b.occluders
+            .iter()
+            .map(|(p, _)| plane_poly_len(p) + 4)
+            .sum::<usize>()
+        + 4
+        + b.light_groups
+            .iter()
+            .map(|(name, _, data, slots)| {
+                lstr_len(name)
+                    + 12
+                    + 4
+                    + data.len()
+                    + 4
+                    + slots
+                        .iter()
+                        .map(|patches| 4 + patches.iter().map(|(_, d)| 20 + d.len()).sum::<usize>())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+        + 9
+}
+
+/// The bytes one named render model (its name and its render world) takes in the file.
+// SPEC: FMT_DAT85.md §10.1
+pub fn render_model_len(name: &[u8], w: &SynthRenderWorld) -> usize {
+    lstr_len(name) + render_world_len(w)
+}
+
+/// The bytes a render world (its blocks, then its named models) takes in the file.
+// SPEC: FMT_DAT85.md §10.1
+pub fn render_world_len(w: &SynthRenderWorld) -> usize {
+    4 + w.blocks.iter().map(render_block_len).sum::<usize>()
+        + 4
+        + w.models
+            .iter()
+            .map(|(n, sub)| render_model_len(n, sub))
+            .sum::<usize>()
+}
+
+/// The bytes one named grid takes in the file.
+pub fn grid_len(g: &SynthGrid) -> usize {
+    lstr_len(&g.0) + 36 + g.4.len()
+}
+
+/// The bytes of an empty render section with no named grids (no block, no model, no grid): what a world built
+/// without its render data carries in the section's place.
+pub const EMPTY_RENDER_LEN: usize = 12;
+
 impl SynthWorld {
-    /// Serialises the description; header offsets are filled in so the sections tile the file.
+    /// The length of the file [`SynthWorld::build`] writes, with the light grid already packed (`packed_grid`
+    /// bytes).
+    fn encoded_len(&self, packed_grid: usize) -> usize {
+        crate::HEADER_BYTES
+            + 4
+            + self.info.len()
+            + 60
+            + 8
+            + self.tree_shape.len().div_ceil(8)
+            + 4
+            + self.models.iter().map(model_len).sum::<usize>()
+            + 4
+            + self.objects.iter().map(object_len).sum::<usize>()
+            + 4
+            + self.blind.iter().map(|(_, d)| 8 + d.len()).sum::<usize>()
+            + 40
+            + packed_grid
+            + soup_len(&self.blockers)
+            + soup_len(&self.particle_blockers)
+            + render_world_len(&self.render)
+            + 4
+            + self.grids.iter().map(grid_len).sum::<usize>()
+    }
+
+    /// Serialises the description; header offsets are filled in so the sections tile the file. The buffer is
+    /// allocated once at the file's length (no growing copies of a large world).
     pub fn build(&self) -> Vec<u8> {
-        let mut o = Out(vec![0u8; crate::HEADER_BYTES]);
+        let packed = pack_light_grid(&self.grid_rgb);
+        let mut buf = Vec::with_capacity(self.encoded_len(packed.len()));
+        buf.resize(crate::HEADER_BYTES, 0);
+        let mut o = Out(buf);
         o.u32(self.info.len() as u32);
         o.0.extend_from_slice(&self.info);
         o.vec3(self.extent_min);
@@ -442,7 +588,6 @@ impl SynthWorld {
         o.vec3(self.grid_origin);
         o.vec3(self.grid_cell);
         self.grid_dims.iter().for_each(|&d| o.u32(d));
-        let packed = pack_light_grid(&self.grid_rgb);
         o.u32(packed.len() as u32);
         o.0.extend_from_slice(&packed);
 

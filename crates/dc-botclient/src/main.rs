@@ -1,7 +1,7 @@
 //! `dc-botclient`: one headless 2009-protocol player.
 //!
 //! ```text
-//! dc-botclient --lobby <host:port> --name <nick> --room <n|new|any> [--walk | --hunt] [--duration <s>] [--log <jsonl>]
+//! dc-botclient --lobby <host:port> --name <nick> --room <n|new|any|wait> [--walk | --hunt] [--duration <s>] [--log <jsonl>]
 //!              [--capture <jsonl>] [--report <json>] [--user <id>] [--start-after <n>] [--password <p>]
 //!              [--login-password <pw>] [--mod-set-hash <hex>] [--content-hash <hex|0>]
 //!              [--mode <n>] [--title <t>] [--max-players <n>] [--channel <id>] [--force-updates]
@@ -9,7 +9,7 @@
 //!              [--match-wait <s>] [--loss <permille>] [--loss-seed <n>] [--drop-over <bytes>] [--net <profile[,k=v..]>] [--no-aim-quat]
 //!              [--join-timeout <s>] [--idle-exit <s>] [--respawn-after <ms>] [--shooter | --hold-fire] [--fire-interval <ms>]
 //!              [--throw-every <ms>]
-//!              [--hit-node <n>] [--skill <0..100|lo-hi|off>] [--goal <n|min>] [--gun-game] [--stay-after-result] [--matches <n>]
+//!              [--hit-node <n>] [--skill <0..100|lo-hi|off>] [--style <classic|human>] [--goal <n|min>] [--gun-game] [--stay-after-result] [--matches <n>]
 //!              [--filler <prefix>] [--pool]
 //!              [--timeline <file>]   (timeline lines: team, host, setting, sync <nick> [ms], @<ms> <verb>)
 //! dc-botclient --udp <host:port> --name <nick> [same game options]      (join a game server directly)
@@ -48,7 +48,7 @@ use dc_botclient::run::{open_rom, run_bot, run_game_with, session_report, BotCon
 use dc_botclient::session::{BotSession, GameConfig};
 
 const USAGE: &str = "usage: dc-botclient swarm --help     (a few bots that join a public lobby with you, docs/BOTS.md)
-       dc-botclient (--lobby <host:port> | --udp <host:port> [--ticket <32 hex> | env DC_SEAT_TICKET]) --name <nick> [--room <n|new|any>]
+       dc-botclient (--lobby <host:port> | --udp <host:port> [--ticket <32 hex> | env DC_SEAT_TICKET]) --name <nick> [--room <n|new|any|wait>]
        [--walk | --hunt] [--duration <s>] [--log <jsonl>] [--log-max <bytes>] [--log-transport] [--capture <jsonl>] [--report <json>] [--user <id>]
        [--start-after <n>] [--password <p>] [--login-password <pw>] [--mod-set-hash <hex>] [--content-hash <hex|0>]
        [--mode <n>] [--title <t>] [--max-players <n>] [--mod-cache <dir>] [--room-title <part>]
@@ -58,7 +58,7 @@ const USAGE: &str = "usage: dc-botclient swarm --help     (a few bots that join 
        [--match-wait <s>] [--loss <permille>] [--loss-seed <n>] [--drop-over <bytes>] [--net <profile[,k=v..]>] [--no-aim-quat]
        [--join-timeout <s>] [--idle-exit <s>] [--respawn-after <ms>] [--shooter | --hold-fire] [--fire-interval <ms>]
        [--throw-every <ms>] [--grenades <chance 0..1>]
-       [--hit-node <n>] [--skill <0..100|lo-hi|off>] [--goal <n|min>] [--gun-game] [--stay-after-result] [--matches <n>]
+       [--hit-node <n>] [--skill <0..100|lo-hi|off>] [--style <classic|human>] [--goal <n|min>] [--gun-game] [--stay-after-result] [--matches <n>]
        [--timeline <file>]   (timeline lines: team, host, setting, sync <nick> [ms], @<ms> <verb>)";
 
 struct Cli {
@@ -238,6 +238,12 @@ fn parse(args: Vec<String>) -> Result<Cli, String> {
             "--hit-node" => c.cfg.hit_node = num("--hit-node", val("--hit-node")?)? as u8,
             // BOT-91: `<n>`, `off`, or `<lo>-<hi>` (one level per bot, picked from its name once the name is known)
             "--skill" => skill_text = Some(val("--skill")?),
+            // BOT-203: the play style (`classic` = the bot as it was before the switch)
+            "--style" => {
+                let v = val("--style")?;
+                c.cfg.style = dc_botclient::style::Style::parse(&v)
+                    .ok_or_else(|| format!("--style: classic or human, not {v}"))?
+            }
             "--goal" => {
                 let v = val("--goal")?;
                 c.cfg.goal = Some(if v == "min" {
@@ -343,9 +349,14 @@ fn parse(args: Vec<String>) -> Result<Cli, String> {
             start_after: c.start_after.max(1),
         },
         "any" => RoomChoice::Any,
+        // OPS-34: on the channel in no room (a roaming bot of the lobby's bot groups that no room wants yet)
+        "wait" => {
+            c.cfg.room_wait = true;
+            RoomChoice::Any
+        }
         n => RoomChoice::Number(
             n.parse()
-                .map_err(|_| format!("--room: {n:?} is not new, any or a number"))?,
+                .map_err(|_| format!("--room: {n:?} is not new, any, wait or a number"))?,
         ),
     };
     Ok(c)
@@ -418,6 +429,7 @@ fn main() {
         gc.update_hz = c.cfg.update_hz;
         gc.load_ms = c.cfg.load_ms;
         gc.aim_quat = c.cfg.aim_quat;
+        gc.style = c.cfg.style;
         gc.idle_exit_ms = c.cfg.idle_exit.as_millis().min(u32::MAX as u128) as u32;
         gc.join_timeout_ms = c.cfg.join_timeout.as_millis().min(u32::MAX as u128) as u32;
         gc.respawn_after_ms = c
@@ -514,6 +526,19 @@ mod tests {
         assert!(parse(args(&["--content-hash", &"g".repeat(64)])).is_err());
     }
 
+    /// OPS-34: `--room wait` is the room-less wait of a roaming bot; a room number and `any` are as before.
+    #[test]
+    fn room_wait_logs_in_to_no_room() {
+        let c = parse(args(&["--room", "wait"])).ok().unwrap();
+        assert!(c.cfg.room_wait);
+        assert_eq!(c.cfg.room, RoomChoice::Any);
+        let c = parse(args(&["--room", "7"])).ok().unwrap();
+        assert!(!c.cfg.room_wait);
+        assert_eq!(c.cfg.room, RoomChoice::Number(7));
+        assert!(!parse(args(&["--room", "any"])).ok().unwrap().cfg.room_wait);
+        assert!(parse(args(&["--room", "later"])).is_err());
+    }
+
     /// LG-327: `--ticket` on a direct `--udp` join reaches the hello blob after the 2009 bytes, as a lobby-pushed
     /// ticket does; a value that is no ticket, or a ticket without `--udp`, is a usage error.
     #[test]
@@ -543,6 +568,17 @@ mod tests {
         // the environment form reads the same way (the variable itself is not set here: tests share the process)
         assert_eq!(seat_ticket(TICKET_ENV, &format!(" {hex}\n")), Ok(t));
         assert!(seat_ticket(TICKET_ENV, "abc").is_err());
+    }
+
+    /// BOT-203: `--style` reaches the configuration; the default is classic; any other word is a usage error.
+    #[test]
+    fn the_style_flag_is_parsed_and_defaults_to_classic() {
+        use dc_botclient::style::Style;
+        assert_eq!(parse(args(&[])).ok().unwrap().cfg.style, Style::Classic);
+        assert_eq!(parse(args(&["--style", "classic"])).ok().unwrap().cfg.style, Style::Classic);
+        assert_eq!(parse(args(&["--style", "human"])).ok().unwrap().cfg.style, Style::Human);
+        assert!(parse(args(&["--style", "legacy"])).is_err());
+        assert!(parse(args(&["--style"])).is_err());
     }
 
     /// ENG-3: `--game <dir>` loads the content profile into the bot's configuration (where the session reads it);

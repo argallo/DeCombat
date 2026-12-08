@@ -130,9 +130,22 @@ struct Outcome {
     camera_fov: usize,
     errors: Vec<String>,
     hide_changes: u32,
+    /// The round when the first AI was killed (the first round fought).
+    first_kill_round: Option<u32>,
 }
 
 fn play(rom: &std::path::Path, key: &str, w: &WorldInfo, goal: u32) -> Outcome {
+    play_from(rom, key, w, goal, 1)
+}
+
+/// `play` with the `start_round` key (DSV-684, DSV-696).
+fn play_from(
+    rom: &std::path::Path,
+    key: &str,
+    w: &WorldInfo,
+    goal: u32,
+    start_round: u32,
+) -> Outcome {
     let rounds = w.coop.rounds.clone().expect("a round world");
     let (tables, _) = RomTables::load(rom);
     let mut cfg = ServerTuning::default();
@@ -141,6 +154,7 @@ fn play(rom: &std::path::Path, key: &str, w: &WorldInfo, goal: u32) -> Outcome {
     cfg.game.coop.hit_chance = [0.0; 3];
     cfg.game.coop.melee_hit = 0.0;
     cfg.game.fall.enabled = false;
+    cfg.game.coop.start_round = start_round;
     let trig = trig_field(rom, key, &w.announce, goal);
     let mut server = Server::with_tables(cfg, w.clone(), tables, 0);
     assert!(server.handle_line(
@@ -177,6 +191,7 @@ fn play(rom: &std::path::Path, key: &str, w: &WorldInfo, goal: u32) -> Outcome {
     let mut killed = 0u32;
     let mut first_statement_round = None;
     let mut first_drop_round = None;
+    let mut first_kill_round = None;
     // DC-DEFAULT: the cap is far above the longest difficulty (20 rounds of at most ~110 s and the 12 s breaks)
     let cap = 3 * 3600 * 1000;
     while now < cap {
@@ -202,6 +217,9 @@ fn play(rom: &std::path::Path, key: &str, w: &WorldInfo, goal: u32) -> Outcome {
             for s in alive {
                 server.harness_kill_ai(now, s, pid);
                 killed += 1;
+                if first_kill_round.is_none() {
+                    first_kill_round = Some(server.game().coop().unwrap().round);
+                }
             }
             let c = server.game().coop().unwrap();
             if first_statement_round.is_none() && c.mission_spawns > 0 {
@@ -243,6 +261,7 @@ fn play(rom: &std::path::Path, key: &str, w: &WorldInfo, goal: u32) -> Outcome {
         camera_fov: p.client.seen.camera_fov.len(),
         errors: p.client.seen.errors.clone(),
         hide_changes: c.show.hide_changes,
+        first_kill_round,
     };
     println!(
         "difficulty {goal}: {out:?} in {} s; {} statements skipped, {} client-only",
@@ -573,4 +592,85 @@ fn rom_cabin_fever_mission_timer_ends_the_match() {
     }
     assert_eq!(server.game().coop().unwrap().stage, Some(STAGE_TIMEOUT));
     assert!(now >= 60_000, "not before the time ran out ({now} ms)");
+}
+
+/// DSV-687: a `-goal` naming another difficulty than the room line's rebuilds the room line's difficulty values
+/// (`trig`, `obj`, `map`, `goal`) from the GMS objective row of that difficulty, as the lobby builds them; the same
+/// goal leaves the line as it came.
+#[test]
+fn rom_goal_override_rebuilds_the_room_lines_difficulty() {
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let Some((key, w)) = round_world(&rom) else {
+        println!("skipped: no co-op round world");
+        return;
+    };
+    let vfs = RezVfs::new(&rom);
+    let doc = dc_dserver::coop_rom::find_gms(&vfs, &key, &w.announce).expect("the world's GMS");
+    let want = dc_bute::room_triggers(&doc, "Object2").expect("Extreme triggers");
+    let hard = dc_bute::room_triggers(&doc, "Object1").expect("Hard triggers");
+    assert_ne!(want, hard, "the difficulties end on their own triggers");
+    let line = format!("room key={key} type=5 goal=1 ff=0 time=36000 trig={hard} obj=Hard_one");
+    for (goal, trig, g) in [
+        (Some(2), &want, "2"),
+        (Some(1), &hard, "1"),
+        (None, &hard, "1"),
+    ] {
+        let (tables, _) = RomTables::load(&rom);
+        let mut cfg = ServerTuning::default();
+        cfg.game.goal = goal;
+        let mut server: Server<u32> = Server::with_tables(cfg, w.clone(), tables, 0);
+        assert!(server.handle_line(0, &line));
+        let room = server.room();
+        assert_eq!(room.get("trig"), Some(trig.as_str()), "-goal {goal:?}");
+        assert_eq!(room.get("goal"), Some(g));
+        assert_eq!(
+            server.game().coop().map(|c| c.goal),
+            Some(g.parse().unwrap())
+        );
+        if goal == Some(2) {
+            assert_ne!(
+                room.get("obj"),
+                Some("Hard_one"),
+                "the objective row's own name"
+            );
+        }
+    }
+}
+
+/// DSV-696: a `start_round` at or past a difficulty's last round starts the room at that last round: the round is
+/// fought (AI come and die) and its end completes the mission; it never ends before (with the key at 1, the test
+/// above: every round in order).
+#[test]
+fn rom_cabin_fever_start_round_stops_at_each_difficultys_last_round() {
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let Some((key, w)) = round_world(&rom) else {
+        println!("skipped: no co-op round world");
+        return;
+    };
+    for (goal, last) in [(0u32, 10u32), (1, 15), (2, 20)] {
+        for start in [last, last + 4] {
+            let o = play_from(&rom, &key, &w, goal, start);
+            assert_eq!(
+                o.stage,
+                Some(STAGE_COMPLETE),
+                "difficulty {goal} from {start}: {o:?}"
+            );
+            assert_eq!(
+                o.round, last,
+                "difficulty {goal} from {start}: the last round"
+            );
+            assert_eq!(o.cleared, last, "difficulty {goal} from {start}");
+            assert_eq!(
+                o.first_kill_round,
+                Some(last),
+                "difficulty {goal} from {start}: the last round was fought"
+            );
+            assert!(o.killed > 0);
+            assert_eq!(
+                o.banners,
+                [format!("Wave {last} / {last}")],
+                "difficulty {goal}"
+            );
+        }
+    }
 }

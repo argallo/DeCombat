@@ -71,6 +71,17 @@ fn rom_the_blocker_grid_finds_the_plain_scans_hits_on_every_world() {
                     }
                 }
             }
+            // the standing body's overlap test near the spawn takes the grid too
+            for (dx, dz) in dirs {
+                for r in [0.0f32, 20.0, 45.0, 120.0] {
+                    let at = *s + V3::new(dx * r, 0.0, dz * r);
+                    assert_eq!(
+                        grid.overlaps(&shape, at),
+                        plain.overlaps(&shape, at),
+                        "map {mi}: overlap at {at:?}"
+                    );
+                }
+            }
             let to = *s - V3::new(0.0, 3000.0, 0.0);
             assert_eq!(
                 grid.sweep(&shape, *s, to),

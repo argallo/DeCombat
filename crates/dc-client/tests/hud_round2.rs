@@ -196,6 +196,7 @@ fn rom_waiting_banner_and_intro_banner() {
             round_secs: 3,
             win_team: 1,
             wins: [0, 0],
+            coop: None,
         },
         20_000,
         0.0,

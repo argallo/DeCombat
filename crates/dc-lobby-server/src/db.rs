@@ -369,6 +369,18 @@ pub fn prepare(conn: &Connection) -> DbResult<()> {
     }
     // LG-389: the dashboard's bot groups (new tables: older DBs get them empty)
     conn.execute_batch(crate::botgroups::SCHEMA)?;
+    // LG-452: bot groups gained the play style; existing rows are classic (the bots as before)
+    let mut has = false;
+    conn.pragma(None, "table_info", "bot_groups", |r| {
+        let name: String = r.get(1)?;
+        has |= name == "style";
+        Ok(())
+    })?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE bot_groups ADD COLUMN style TEXT NOT NULL DEFAULT 'classic';",
+        )?;
+    }
     Ok(())
 }
 

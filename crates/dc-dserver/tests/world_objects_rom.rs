@@ -601,3 +601,271 @@ fn rom_snow_valley_doors_have_their_sounds() {
         }
     }
 }
+
+/// DSV-659 (player report v0.7.0-beta8: "While playing CTF on Junk Flea, I sometimes spawn in the middle of the map
+/// instead of our base"): a capture-the-flag room draws every spawn from the team's own flag set, never from that
+/// team's points of another mode (Junk Flea, Warhead and Two Towers tag 20 Quarantine points across the map with
+/// team 1's name; the S&D worlds add their bomb bases).
+#[test]
+fn rom_ctf_junk_flea_never_spawns_in_the_middle_of_the_map() {
+    use dc_dserver::game::bomb::CTF_SPAWN_FILTER;
+    use dc_dserver::game::{Game, GameTuning};
+    use dc_dserver::pipe::RoomSettings;
+    use dc_dserver::rom_tables::RomTables;
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let (tables, _) = RomTables::load(&rom);
+    let mut checked = Vec::new();
+    for listed in world_entries(&rom) {
+        let base = listed.rsplit('\\').next().unwrap_or(&listed);
+        let up = base.to_ascii_uppercase().replace('_', "");
+        if !["JUNKFLEA", "WARHEAD", "TWOTOWERS", "SNOWVALLEY"]
+            .iter()
+            .any(|n| up.starts_with(n))
+        {
+            continue;
+        }
+        let arg = format!("Worlds\\{}", &base[..base.len() - WORLD_EXT.len()]);
+        let w = load_from_rom(&rom, &arg, NameForm::Listed, None).expect("world");
+        let in_set = |i: usize| {
+            w.spawn_modes[i].as_deref().is_some_and(|m| {
+                dc_dserver::chars::name_key(m.trim_ascii().to_ascii_lowercase().as_slice())
+                    == CTF_SPAWN_FILTER
+            })
+        };
+        if !(0..w.spawns.len()).any(in_set) {
+            continue; // a variant world without a flag room (e.g. a Quarantine-only file)
+        }
+        let team_of = |i: usize| tables.teams.team_of(w.spawns[i].team_filter.as_deref());
+        let mut g = Game::new(
+            GameTuning {
+                trace: false,
+                ..GameTuning::default()
+            },
+            &w,
+            tables.clone(),
+        );
+        let mut room = RoomSettings::default();
+        room.pairs.insert("type".into(), "7".into());
+        room.pairs.insert("key".into(), "CTF".into());
+        g.set_room(&room);
+        for team in [1u8, 2] {
+            assert!(
+                (0..w.spawns.len()).any(|i| in_set(i) && team_of(i) == Some(team)),
+                "{arg} team {team}: no flag set"
+            );
+            for _ in 0..300 {
+                let (pos, _) = g.choose_spawn(team);
+                // points of several modes share positions: any flag-set point of the team there counts
+                assert!(
+                    (0..w.spawns.len())
+                        .any(|i| w.spawns[i].pos == pos && in_set(i) && team_of(i) == Some(team)),
+                    "{arg} team {team}: spawned off the flag set at {pos:?}"
+                );
+            }
+        }
+        checked.push(up);
+    }
+    println!("flag worlds checked: {checked:?}");
+    assert!(
+        checked.iter().any(|n| n.starts_with("JUNKFLEA")) && checked.len() >= 3,
+        "flag worlds checked: {checked:?}"
+    );
+}
+
+/// The spawn-set audit (DSV-659 follow-up; player report v0.7.0-beta8 "While playing CTF on Junk Flea, I sometimes
+/// spawn in the middle of the map"): for every room our lobby can open on the original copy (every plain and clan
+/// mode row, every map whose table has the mode's GMS, the world and the room line as the lobby resolves them), the
+/// spawn points `choose_spawn` can draw for teams 1 and 2. A room fails when it finds no point of its own set for a
+/// team (the team fallback then draws every point of the team from every mode) while the world tags points for some
+/// mode, or when it draws a point that only another mode's room claims. The table prints the world (index), the
+/// mode row, the team, the points of the room's own set and the points drawn; filter texts appear as short hashes.
+// OBSERVED: ROM world spawn points and mode rows read at run time
+#[test]
+fn rom_every_mode_spawns_on_its_own_set() {
+    use dc_dserver::game::{Game, GameTuning};
+    use dc_dserver::rom_tables::RomTables;
+    use std::collections::{BTreeMap, BTreeSet};
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let vfs = dc_rez::RezVfs::new(&rom);
+    let Ok(gr) = dc_bute::GameRoomData::from_vfs(&vfs) else {
+        println!("skipped: no game room data");
+        return;
+    };
+    let (tables, _) = RomTables::load(&rom);
+    let unq = |s: &str| s.trim().trim_matches('"').to_string();
+    let tagged = |m: Option<&[u8]>| m.is_some_and(|t| !t.trim_ascii().is_empty());
+    let set_hash = |m: Option<&[u8]>| match m.filter(|t| !t.trim_ascii().is_empty()) {
+        None => "-".to_string(),
+        Some(t) => {
+            let k = dc_dserver::chars::name_key(t.trim_ascii().to_ascii_lowercase().as_slice());
+            format!("{:02x}{:02x}", k.0[0], k.0[1])
+        }
+    };
+    struct RoomRun {
+        label: String,
+        set: Vec<bool>,
+        /// Per team 1 / 2: (own set, drawn) point indices.
+        teams: Vec<(u8, Vec<usize>, Vec<usize>)>,
+    }
+    let mut by_world: BTreeMap<String, (dc_dserver::world::WorldInfo, Vec<RoomRun>)> =
+        BTreeMap::new();
+    for clan in [false, true] {
+        for (mode, m) in gr.modes(clan).iter().enumerate() {
+            let Some(key) = m.get("Key").map(|k| unq(k)) else {
+                continue;
+            };
+            for (map, row) in gr.maps().iter().enumerate() {
+                if !row.contains_key(&format!("GMS_{key}")) {
+                    continue;
+                }
+                let world = dc_bute::world_for_room(&rom, &gr, map, mode, clan, None);
+                if world.is_empty() {
+                    continue;
+                }
+                let cfg = dc_bute::RoomConfig {
+                    map,
+                    mode,
+                    clan,
+                    ..dc_bute::RoomConfig::default()
+                };
+                let line =
+                    dc_bute::room_line_with_vfs(&vfs, &gr, &cfg, &dc_bute::RoomOptions::default());
+                let dc_dserver::pipe::Control::Room(room) = dc_dserver::pipe::parse_control(&line)
+                else {
+                    continue;
+                };
+                if !by_world.contains_key(&world) {
+                    let Ok(w) = load_from_rom(&rom, &world, NameForm::Listed, None) else {
+                        continue;
+                    };
+                    by_world.insert(world.clone(), (w, Vec::new()));
+                }
+                let (w, runs) = by_world.get_mut(&world).expect("loaded");
+                let mut g = Game::new(
+                    GameTuning {
+                        trace: false,
+                        ..GameTuning::default()
+                    },
+                    w,
+                    tables.clone(),
+                );
+                g.set_room(&room);
+                let set = g.spawn_set();
+                let open: Vec<bool> = {
+                    let o: Vec<bool> = (0..w.spawns.len())
+                        .map(|i| !g.spawn_locks().get(i).copied().unwrap_or(false))
+                        .collect();
+                    if o.iter().any(|x| *x) {
+                        o
+                    } else {
+                        vec![true; w.spawns.len()]
+                    }
+                };
+                let team_of = |i: usize| tables.teams.team_of(w.spawns[i].team_filter.as_deref());
+                let class = room.get("type").and_then(|t| t.trim().parse::<u32>().ok());
+                // a class no DeCombat mode name maps to is not offered by the lobby (GMD-26)
+                if class
+                    .and_then(dc_config::modes::mode_name_of_class)
+                    .is_none()
+                {
+                    println!("{world} mode {mode} {key}: class {class:?} not playable, skipped");
+                    continue;
+                }
+                // DSV-150 free-for-all, DSV-664 Spy Hunt and Quarantine: any point of the set for either team
+                let ffa = g.is_ffa();
+                let any_team = matches!(class, Some(9 | 11));
+                let mut teams = Vec::new();
+                for team in [1u8, 2] {
+                    let own: Vec<usize> = (0..w.spawns.len())
+                        .filter(|&i| {
+                            set[i] && open[i] && (ffa || any_team || team_of(i) == Some(team))
+                        })
+                        .collect();
+                    // the fallback chain of `Game::choose_spawn_for` (no player in the world)
+                    let pick = |f: &dyn Fn(usize) -> bool| -> Vec<usize> {
+                        (0..w.spawns.len()).filter(|&i| open[i] && f(i)).collect()
+                    };
+                    let mut drawn = own.clone();
+                    if drawn.is_empty() && !ffa {
+                        drawn = pick(&|i| team_of(i) == Some(team));
+                    }
+                    if drawn.is_empty() {
+                        drawn = pick(&|i| team_of(i).is_none());
+                    }
+                    if drawn.is_empty() {
+                        drawn = pick(&|_| true);
+                    }
+                    for _ in 0..200 {
+                        let (pos, _) = g.choose_spawn(team);
+                        assert!(
+                            drawn.iter().any(|&i| w.spawns[i].pos == pos)
+                                || (drawn.is_empty() && w.spawns.is_empty()),
+                            "{world} mode {mode} clan {clan} team {team}: the audit's candidates miss {pos:?}"
+                        );
+                    }
+                    teams.push((team, own, drawn));
+                }
+                runs.push(RoomRun {
+                    label: format!(
+                        "{}{mode} {key} type {}",
+                        if clan { "clan" } else { "mode" },
+                        room.get("type").unwrap_or("?")
+                    ),
+                    set,
+                    teams,
+                });
+            }
+        }
+    }
+    let mut faults = Vec::new();
+    let mut rows = 0;
+    println!("world | room | team | own set | drawn | drawn sets");
+    for (wi, (world, (w, runs))) in by_world.iter().enumerate() {
+        let filter = |i: usize| w.spawn_modes.get(i).and_then(|m| m.as_deref());
+        // a tagged point no room of this world counts as its set (a set whose text no rule matches)
+        let unclaimed = |i: usize| tagged(filter(i)) && !runs.iter().any(|r| r.set[i]);
+        for run in runs {
+            for (team, own, drawn) in &run.teams {
+                rows += 1;
+                let sets: BTreeSet<String> = drawn.iter().map(|&i| set_hash(filter(i))).collect();
+                println!(
+                    "w{wi:02} | {} | {team} | {} | {} | {sets:?}",
+                    run.label,
+                    own.len(),
+                    drawn.len()
+                );
+                // the fallback while an unclaimed set waits (the room's own set under a text no rule matches),
+                // unless the fallback draws only that set (a world with one set, e.g. the co-op worlds)
+                if own.is_empty()
+                    && (0..w.spawns.len()).any(unclaimed)
+                    && drawn.iter().any(|&i| !unclaimed(i))
+                {
+                    faults.push(format!(
+                        "w{wi:02} {world} {} team {team}: no point of its own set, the fallback draws {}",
+                        run.label,
+                        drawn.len()
+                    ));
+                    continue;
+                }
+                // a drawn point that only another mode's room claims
+                let foreign = drawn
+                    .iter()
+                    .filter(|&&i| !run.set[i] && runs.iter().any(|r| r.set[i]))
+                    .count();
+                if foreign > 0 {
+                    faults.push(format!(
+                        "w{wi:02} {world} {} team {team}: {foreign} drawn points of another mode's set",
+                        run.label
+                    ));
+                }
+            }
+        }
+    }
+    println!("{} worlds, {rows} room / team rows", by_world.len());
+    assert!(rows > 0, "no room audited");
+    assert!(
+        faults.is_empty(),
+        "spawn-set faults:\n{}",
+        faults.join("\n")
+    );
+}
