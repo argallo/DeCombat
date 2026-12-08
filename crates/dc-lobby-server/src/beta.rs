@@ -406,7 +406,7 @@ fn confirm_mail(c: &Ctx, s: &Signup) -> Mail {
 }
 
 /// Where the community talks (Discord), shown in the beta mails.
-pub const DISCORD_URL: &str = "https://discord.gg/hNWcXpTST";
+pub const DISCORD_URL: &str = "https://discord.gg/nDRbm4CwD";
 /// The release page of the project, shown next to the download address in the invite mail.
 pub const RELEASES_URL: &str = "https://github.com/argallo/DeCombat/releases";
 

@@ -67,7 +67,7 @@ fn a_signup_is_pending_until_the_mailed_link_is_opened() {
         m.body
     );
     assert!(
-        m.body.contains("https://discord.gg/hNWcXpTST"),
+        m.body.contains("https://discord.gg/nDRbm4CwD"),
         "{}",
         m.body
     );
@@ -420,7 +420,7 @@ fn an_invite_is_mailed_and_using_its_code_marks_the_signup_registered() {
         "Get-FileHash",
         "shasum -a 256",
         "Open Anyway",
-        "https://discord.gg/hNWcXpTST",
+        "https://discord.gg/nDRbm4CwD",
         "Reply to this mail",
         "/report",
         "accounts and progress may be reset before the full launch",

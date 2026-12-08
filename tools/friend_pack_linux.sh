@@ -201,7 +201,7 @@ Every release has a \`SHA256SUMS\` file on the release page (https://github.com/
 
 This is a beta: accounts and progress may be reset before the full launch.
 
-- Discord: https://discord.gg/hNWcXpTST
+- Discord: https://discord.gg/nDRbm4CwD
 - Mail: contact@decombat.com
 - In the game: the **Report a Bug** form in the menu, or type \`/report\` in the chat.
 
