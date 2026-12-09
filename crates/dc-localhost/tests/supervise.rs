@@ -308,8 +308,19 @@ fn in_the_background_the_bots_start_after_the_players_join_and_stop_with_the_han
     assert!(rec.contains("eof"), "{rec}");
 }
 
-/// A supervised match whose server is the stand-in in `mode` (DC_FAKE_SERVER).
+/// A supervised match whose server is the stand-in in `mode` (DC_FAKE_SERVER), with three bots.
 fn fake_server(dir: &Path, mode: &str, extra: &[(&str, &str)]) -> Result<LocalHost, Error> {
+    fake_server_bots(dir, mode, extra, 3)
+}
+
+/// [`fake_server`] with `bots` bots. The ready deadline is the generous [`WAIT`]: a stand-in that prints `@ready` at
+/// once reaches it in milliseconds; a loaded machine may take seconds to start the process.
+fn fake_server_bots(
+    dir: &Path,
+    mode: &str,
+    extra: &[(&str, &str)],
+    bots: u8,
+) -> Result<LocalHost, Error> {
     let programs = Programs {
         server: fake_bot_exe(),
         bot: fake_bot_exe(),
@@ -320,23 +331,22 @@ fn fake_server(dir: &Path, mode: &str, extra: &[(&str, &str)]) -> Result<LocalHo
     ];
     env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     let options = Options {
-        ready_timeout: Duration::from_secs(20),
+        ready_timeout: WAIT,
         log_dir: Some(dir.join("logs")),
         env,
         ..Options::default()
     };
-    LocalHost::start(&spec(dir, 3), &programs, options)
+    LocalHost::start(&spec(dir, bots), &programs, options)
 }
 
 /// A line that is not UTF-8 before `@ready`: the start still sees `@ready` (it used to stop reading the server and
-/// then wait for it forever).
+/// then wait for it forever). The start returning the port proves it: a start that stopped reading would end in
+/// `NotReady` at the deadline. (No wall-clock bound: the first call may also compile the stand-in.)
 #[test]
 fn a_bad_line_before_ready_does_not_stop_the_start() {
     let dir = temp_dir("bad-before");
-    let t = Instant::now();
     let host = fake_server(&dir, "bad-before", &[]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(host.port(), 40000);
-    assert!(t.elapsed() < Duration::from_secs(15));
 }
 
 /// A line that is not UTF-8 after `@ready`: later events still arrive, the bad line as text with replacements.
@@ -392,24 +402,34 @@ fn the_join_secret_is_not_on_the_servers_command_line() {
     );
 }
 
-/// Bots that ignore the end of their stdin are stopped together: the teardown takes one grace (2 s), not one per bot.
+/// Bots that ignore the end of their stdin are stopped together: the teardown takes one grace, not one per bot. Six
+/// stubborn bots: one grace each would take at least six graces; the teardown waits the one grace (it cannot be
+/// shorter: the bots never end by themselves) and then the kills and the server's own quit, which a loaded machine
+/// may stretch by seconds, so the bound is the per-bot sum, not one grace plus a small margin.
 #[test]
 fn stubborn_bots_are_stopped_within_one_grace() {
+    use dc_localhost::supervise::BOT_QUIT_GRACE;
+    const BOTS: u8 = 6;
     let dir = temp_dir("stubborn");
-    let mut host = fake_server(&dir, "ready", &[("DC_FAKE_BOT", "stubborn")])
+    let mut host = fake_server_bots(&dir, "ready", &[("DC_FAKE_BOT", "stubborn")], BOTS)
         .unwrap_or_else(|e| panic!("{e}"));
     host.start_bots().unwrap();
-    for n in 1..=3 {
-        wait_file(&dir.join(format!("Bot{n}.txt")), "ticket ");
+    for n in 1..=BOTS {
+        let rec = wait_file(&dir.join(format!("Bot{n}.txt")), "ticket ");
+        assert!(rec.contains("ticket "), "Bot{n} started: {rec}");
     }
     let t = Instant::now();
     host.shutdown();
     let took = t.elapsed();
-    assert!(
-        took < dc_localhost::supervise::BOT_QUIT_GRACE + Duration::from_secs(2),
-        "{took:?}"
-    );
     assert!(!host.running());
+    assert!(
+        took >= BOT_QUIT_GRACE,
+        "the stubborn bots got their grace: {took:?}"
+    );
+    assert!(
+        took < BOT_QUIT_GRACE * u32::from(BOTS),
+        "one grace for all, not one per bot: {took:?}"
+    );
 }
 
 /// `dc-botclient` in this profile's target folder, else built with the same cargo.
