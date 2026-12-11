@@ -49,6 +49,16 @@ pub const GOAL_GRACE_MS: u32 = 1500;
 /// so an enemy at the edge does not start and stop the run within a tick).
 pub const START_HEAR_RANGE: f32 = 1500.0;
 
+/// BOT-262: the human style's knife run: it starts on a way of [`HUMAN_LEG`] or more, [`HUMAN_QUIET_MS`] after the
+/// last contact it knows of (a foe seen, heard or marked within [`HEAR_RANGE`]: not a foe it does not know of) and
+/// [`HUMAN_REARM_MS`] after its last run. The recorded people had the knife out 32 % of their travelling time, the
+/// bots under 1 %.
+// DC-DEFAULT: BOT-262 (proposed) 300 units, 2000 ms, 2000 ms, a mark 3000 ms old at most
+pub const HUMAN_LEG: f32 = 300.0;
+pub const HUMAN_QUIET_MS: u32 = 2000;
+pub const HUMAN_REARM_MS: u32 = 2000;
+pub const HUMAN_MARK_MS: u32 = 3000;
+
 /// Goal kinds a run may go on toward: the uncontested walks (any way left keeps the run) ...
 pub const FREE_KINDS: [&str; 2] = ["roam", "lost"];
 /// ... and the contested ones (the run ends within [`LEG_STOP`] of the goal).
@@ -84,6 +94,21 @@ pub struct Situation {
     pub run_ms: u32,
     /// BOT-182: how long the walk has had no goal of a kind a run goes toward (0: it has one now).
     pub goal_lost_ms: u32,
+    /// BOT-262: the human style's run (its own thresholds).
+    pub human: bool,
+    /// BOT-278: a knife gap jump lies on the way ahead (within [`LEAP_DRAW`]), and the body is in the flight of one.
+    pub leap_ahead: bool,
+    pub leap_flight: bool,
+}
+
+/// BOT-278: how far along the way ahead a knife gap jump has the knife drawn (the run-up and the switch fit in it).
+// DC-DEFAULT: BOT-278 (proposed) 300 units
+pub const LEAP_DRAW: f32 = 300.0;
+
+/// BOT-278: what keeps a bot from starting a knife gap jump (and puts the gun back before one): a foe in sight or
+/// aimed at, a hit, within the quiet time. A bot under fire takes the fight (or the grid's other way), not the leap.
+fn fight(s: &Situation) -> Option<&'static str> {
+    unrest(s).filter(|w| matches!(*w, "sighting" | "target" | "hurt"))
 }
 
 /// The run's next step.
@@ -96,9 +121,10 @@ pub enum Verdict {
 
 /// Why the bot must hold its gun now (contact, a hit, a team mate down, a bar); `None`: quiet.
 fn unrest(s: &Situation) -> Option<&'static str> {
-    let recent = |ago: Option<u32>| ago.is_some_and(|a| a < QUIET_MS);
+    let quiet = if s.human { HUMAN_QUIET_MS } else { QUIET_MS };
+    let recent = |ago: Option<u32>| ago.is_some_and(|a| a < quiet);
     if let Some((kind, ago)) = s.contact {
-        if ago < QUIET_MS {
+        if ago < quiet {
             return Some(kind);
         }
     }
@@ -115,6 +141,19 @@ fn unrest(s: &Situation) -> Option<&'static str> {
 pub fn verdict(knifing: bool, s: &Situation) -> Verdict {
     let free = s.kind.is_some_and(|k| FREE_KINDS.contains(&k));
     let contested = s.kind.is_some_and(|k| CONTESTED_KINDS.contains(&k));
+    // BOT-278: the knife held through a knife gap jump's flight; before it, out unless there is a fight (the walk,
+    // the mode or the bomb do not matter); after the landing the run goes on by the rules below
+    if s.leap_flight {
+        return Verdict::Stay;
+    }
+    if s.leap_ahead {
+        return match (knifing, fight(s)) {
+            (true, Some(why)) => Verdict::Stop(why),
+            (true, None) => Verdict::Stay,
+            (false, None) if s.ready => Verdict::Start("leap"),
+            (false, _) => Verdict::Stay,
+        };
+    }
     if knifing {
         if let Some(why) = unrest(s) {
             // an enemy in sight (or aimed at), a hit: the gun at once; the rest waits out the minimum run
@@ -134,12 +173,15 @@ pub fn verdict(knifing: bool, s: &Situation) -> Verdict {
         }
         return Verdict::Stay;
     }
-    let rested = s.since_stop.is_none_or(|t| t >= REARM_MS);
+    let rested = s
+        .since_stop
+        .is_none_or(|t| t >= if s.human { HUMAN_REARM_MS } else { REARM_MS });
+    let leg = if s.human { HUMAN_LEG } else { start_leg(s.level) };
     if s.ready
         && rested
         && unrest(s).is_none()
         && (free || contested)
-        && s.left.is_some_and(|l| l > start_leg(s.level))
+        && s.left.is_some_and(|l| l > leg)
     {
         return Verdict::Start("long_leg");
     }
@@ -163,6 +205,11 @@ impl Shooter {
     /// BOT-172: whether a knife run is on (a gun put away for the melee weapon).
     pub fn knifing(&self) -> bool {
         self.knife_run.is_some()
+    }
+
+    /// BOT-278: whether the bot has a melee weapon to draw (a knife gap jump is a way for it).
+    pub fn has_melee(&self) -> bool {
+        self.melee_grant().is_some()
     }
 
     /// A granted melee weapon (item type 7, else slot 2) the bot can draw.
@@ -208,6 +255,22 @@ impl Shooter {
             .filter(|p| !self.down.contains_key(&p.pid) && unseen_reason(p).is_none())
             .filter_map(|p| p.pos)
             .any(|p| (p[0] - own[0]).hypot(p[2] - own[2]) <= hear);
+        near.then_some("near")
+    }
+
+    /// BOT-262: the human style's contact: an enemy in clear sight now, a target, or a mark (seen or heard) younger than
+    /// [`HUMAN_MARK_MS`] within `hear`; never a foe it does not know of.
+    pub fn contact_known(&self, now: Millis, view: &View, hear: f32) -> Option<&'static str> {
+        if self.vis.values().any(|v| since(now, v.1) <= FLICKER_MS) {
+            return Some("sighting");
+        }
+        if self.target.is_some() {
+            return Some("target");
+        }
+        let own = view.own_pos;
+        let near = self.memory.lead_all(now).into_iter().any(|(_, m)| {
+            since(now, m.at) <= HUMAN_MARK_MS && (m.place[0] - own[0]).hypot(m.place[2] - own[2]) <= hear
+        });
         near.then_some("near")
     }
 
@@ -293,6 +356,22 @@ impl Shooter {
 
 #[cfg(test)]
 mod tests {
+    /// BOT-262: the human style starts on a shorter way, sooner after a contact and after its last run; the classic
+    /// thresholds stay.
+    #[test]
+    fn bot262_the_human_style_runs_on_shorter_quieter_ways() {
+        let h = |s: Situation| Situation { human: true, ..s };
+        assert_eq!(verdict(false, &h(quiet("roam", 450.0))), Verdict::Start("long_leg"));
+        assert_eq!(verdict(false, &quiet("roam", 450.0)), Verdict::Stay);
+        let heard = Situation { contact: Some(("near", 2500)), ..quiet("roam", 900.0) };
+        assert_eq!(verdict(false, &h(heard)), Verdict::Start("long_leg"));
+        assert_eq!(verdict(false, &heard), Verdict::Stay);
+        let ran = Situation { since_stop: Some(2500), ..quiet("roam", 900.0) };
+        assert_eq!(verdict(false, &h(ran)), Verdict::Start("long_leg"));
+        assert_eq!(verdict(false, &ran), Verdict::Stay);
+        assert_eq!(verdict(false, &h(Situation { contact: Some(("sighting", 1000)), ..quiet("roam", 900.0) })), Verdict::Stay);
+    }
+
     use std::sync::Arc;
 
     use super::*;
@@ -307,6 +386,31 @@ mod tests {
             ready: true,
             ..Situation::default()
         }
+    }
+
+    /// BOT-278: a knife gap jump ahead draws the knife on any walk, a short one, in a mode without runs; not under
+    /// fire (a foe in sight, a target, a hit): then the gun stays, and comes back if the knife was out. In the flight
+    /// the knife stays whatever happens; after the landing the run's own rules hold (a mode without runs: the gun).
+    #[test]
+    fn bot278_a_knife_gap_jump_has_the_knife_out_unless_there_is_a_fight() {
+        let leap = |s: Situation| Situation { leap_ahead: true, ..s };
+        let barred = Situation { barred: Some("mode"), ..quiet("objective", 120.0) };
+        assert_eq!(verdict(false, &leap(barred)), Verdict::Start("leap"));
+        assert_eq!(verdict(false, &leap(Situation { ready: false, ..barred })), Verdict::Stay);
+        for (c, ago) in [("sighting", 100), ("target", 100)] {
+            let s = Situation { contact: Some((c, ago)), ..barred };
+            assert_eq!(verdict(false, &leap(s)), Verdict::Stay, "{c}");
+            assert_eq!(verdict(true, &leap(s)), Verdict::Stop(c), "{c}");
+            assert_eq!(verdict(true, &Situation { leap_flight: true, ..s }), Verdict::Stay, "{c}");
+        }
+        let hurt = Situation { hurt_ago: Some(100), ..barred };
+        assert_eq!(verdict(false, &leap(hurt)), Verdict::Stay);
+        // a foe heard near is no fight
+        let heard = Situation { contact: Some(("near", 100)), ..barred };
+        assert_eq!(verdict(false, &leap(heard)), Verdict::Start("leap"));
+        // landed: the mode's bar puts the gun back once the run's minimum is over
+        let landed = Situation { run_ms: MIN_RUN_MS, ..barred };
+        assert_eq!(verdict(true, &landed), Verdict::Stop("mode"));
     }
 
     /// A long quiet walk starts a run; a short one, a recent contact or hit, a team mate down, a bar, a reload or
@@ -448,11 +552,13 @@ mod tests {
             players,
             time_ms: 0,
             world: None,
+            shot_world: None,
             facing: None,
             moving: Default::default(),
             prefer: None,
             mates: Vec::new(),
             rushers: Vec::new(),
+            claw: None,
         }
     }
 

@@ -43,11 +43,13 @@ fn world_file() -> WorldFile {
     }
 }
 
-/// A player who does nothing (the target).
-struct Idle;
+/// A player who does nothing (the target); its first frame opens the shooter's gate.
+struct Idle(FirstFrame);
 
 impl InputSource for Idle {
-    fn frame(&mut self, _view: &mut ViewAngles) {}
+    fn frame(&mut self, _view: &mut ViewAngles) {
+        self.0.open();
+    }
     fn tick(&mut self, _tick: u64, _hz: u32, _view: &mut ViewAngles) -> Commands {
         Commands::default()
     }
@@ -56,14 +58,21 @@ impl InputSource for Idle {
     }
 }
 
-fn shooter(port: u16, world: PathBuf, secs: u64) -> std::thread::JoinHandle<BotSession> {
+fn shooter(
+    port: u16,
+    world: PathBuf,
+    secs: u64,
+    gate: FirstFrame,
+) -> std::thread::JoinHandle<BotSession> {
     std::thread::spawn(move || {
+        // the shooter's timeline starts with the client's frames (see [`FirstFrame`])
+        gate.wait(Duration::from_secs(60));
         let mut cfg = GameConfig::new("Shooter");
         cfg.hello_tag = "shooter".into();
         cfg.motion = MotionKind::Stand;
         cfg.world_file = Some(world);
-        // the shooter comes in late, once the client's frame loop runs (its first HUD frame loads the textures)
-        cfg.load_ms = 7000;
+        // the shooter comes in 2 s after the client's first frame (that frame loads the HUD textures)
+        cfg.load_ms = 2000;
         // one kill: the shooter takes the target up again only after a minute
         cfg.shooter = Some(ShooterConfig {
             shot_period_ms: 150,
@@ -101,7 +110,7 @@ fn log_events(text: &str, kind: &str) -> Vec<serde_json::Value> {
 fn client_takes_damage_dies_respawns_and_leaves_the_result_screen() {
     let dir = scratch("matchloop");
     let world = synth_world_file(&dir);
-    // a 22 s round ended by its time limit (scoreboard set at once, 0x3f 800 ms later), 20 Hz stream, a weapon
+    // a 30 s round ended by its time limit (scoreboard set at once, 0x3f 800 ms later), 20 Hz stream, a weapon
     // table index without the ROM (the server's default clip and damage, 34 per hit: three hits kill)
     let (mut srv, port) = start_dserver(
         &world,
@@ -109,7 +118,7 @@ fn client_takes_damage_dies_respawns_and_leaves_the_result_screen() {
             "-tick",
             "20",
             "-roundsecs",
-            "22",
+            "30",
             "-holds",
             "1500,800",
             "-timeout-hold",
@@ -124,10 +133,11 @@ fn client_takes_damage_dies_respawns_and_leaves_the_result_screen() {
         ],
     );
     // a TDM room (mode class 1): the client arms its own respawn wait and asks; the server keeps no timer (DSV-32)
-    srv.line("room key=TDM type=1 goal=50 ff=0 time=22");
+    srv.line("room key=TDM type=1 goal=50 ff=0 time=30");
     srv.line("user 1 1 1 0 0 MatchClient");
     srv.line("user 2 2 2 1 0 Shooter");
-    let bot = shooter(port, world.clone(), 38);
+    let gate = FirstFrame::default();
+    let bot = shooter(port, world.clone(), 46, gate.clone());
 
     let log = dir.join("client_events.jsonl");
     let mut o = NetOptions::new(
@@ -146,7 +156,7 @@ fn client_takes_damage_dies_respawns_and_leaves_the_result_screen() {
     let shots = dir.join("shots");
     std::fs::create_dir_all(&shots).unwrap();
     let opts = HeadlessOptions {
-        frames: 60 * 38,
+        frames: 60 * 46,
         frame_us: 16_667,
         width: 640,
         height: 480,
@@ -167,7 +177,7 @@ fn client_takes_damage_dies_respawns_and_leaves_the_result_screen() {
         state_shots: true,
         ..HeadlessOptions::default()
     };
-    let mut idle = Idle;
+    let mut idle = Idle(gate);
     let r = run_headless(&mut net, Some(&mut idle as &mut dyn InputSource), &opts)
         .expect("headless run");
     let st = handle.shutdown(Duration::from_secs(5));
@@ -332,9 +342,11 @@ fn client_takes_damage_dies_respawns_and_leaves_the_result_screen() {
     assert_eq!(req.len(), 1, "{req:?}");
     assert_eq!(req[0]["shell"], "0x89");
     let waited = req[0]["waited_ms"].as_u64().unwrap_or(0);
+    // the request goes on the first frame after the wait: a frame stalled by a loaded machine sends it that late
     assert!(
-        waited > 7000 && waited < 7300,
-        "the request {waited} ms after the death"
+        waited > 7000 && waited < 7300 + u64::from(r.longest_frame_ms),
+        "the request {waited} ms after the death (longest frame {} ms)",
+        r.longest_frame_ms
     );
     let i = st
         .life_states

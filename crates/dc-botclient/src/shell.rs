@@ -63,6 +63,9 @@ pub mod c2s {
     pub const BYE: u8 = 6;
     pub const RATE: u8 = 7;
     pub const LOAD_STATE: u8 = 9;
+    /// `C2S_CONSOLE` `[command:zstr8]`.
+    // SPEC: UDP_SESSION_2009_B.md §9.4 (host engine+0x92270)
+    pub const CONSOLE: u8 = 10;
     pub const SHELL_MSG: u8 = 11;
     pub const FILE_ACK: u8 = 0x36;
 }
@@ -217,6 +220,14 @@ pub fn rate(rate_bps: u32) -> BitWriter {
 // SPEC: UDP_SESSION_2009_A.md §5.6
 pub fn bye() -> BitWriter {
     with_id(c2s::BYE)
+}
+
+/// `C2S_CONSOLE`: `[10][command:zstr8]` (at most 120 bytes are read by our server, the rest is cut).
+// SPEC: UDP_SESSION_2009_B.md §9.4
+pub fn console(command: &str) -> BitWriter {
+    let mut m = with_id(c2s::CONSOLE);
+    m.write_zstr8(command.as_bytes());
+    m
 }
 
 /// `C2S_SHELL_MSG`: `[11][shell_id][body]`.
@@ -1049,6 +1060,17 @@ pub fn write_rotation(w: &mut BitWriter, q: [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI-1998: `C2S_CONSOLE` is the id 10 and the text as a zero-terminated string (the server's reader:
+    /// dc_dserver::msg `C2S_CONSOLE => read_zstr8`).
+    #[test]
+    fn console_is_id_10_and_a_zero_terminated_text() {
+        let m = console("place k 1 2 3 0");
+        let mut want = vec![10u8];
+        want.extend_from_slice(b"place k 1 2 3 0");
+        want.push(0);
+        assert_eq!(m.as_bytes(), want.as_slice());
+    }
 
     #[test]
     fn engine_writers_match_the_slice_byte_strings() {

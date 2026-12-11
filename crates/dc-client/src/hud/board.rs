@@ -133,9 +133,27 @@ pub enum BoardKey {
     TaskAt,
     /// CLI-1910: the row's clan mark point.
     ClanMarkAt,
+    /// CLI-2008: the infection board's points header (string index, place), in place of the mission header.
+    PointsLabel,
+    PointsLabelPos,
+    /// CLI-2008: the single-list window of the infection board: its window picture, the operation title picture
+    /// (texture, place, size), the operation map picture (place, size), the round picture (format, place, size) and
+    /// the mode picture (texture, place, size).
+    SingleWindow,
+    OperationTex,
+    OperationPos,
+    OperationSize,
+    OperationMapPos,
+    OperationMapSize,
+    RoundPicSize,
+    InfectRoundPic,
+    InfectRoundPicPos,
+    InfectModePic,
+    ModePicPos,
+    ModePicSize,
 }
 
-const BOARD_PINS: [(BoardKey, u32, &str, usize, u32); 17] = [
+const BOARD_PINS: [(BoardKey, u32, &str, usize, u32); 31] = [
     (
         BoardKey::PlacePos,
         0x3d1fa8,
@@ -250,9 +268,61 @@ const BOARD_PINS: [(BoardKey, u32, &str, usize, u32); 17] = [
         18,
         0x536b0,
     ),
+    // CLI-2008: the class-11 header (cshell+0xc05a0) and the single-list window (cshell+0xbfc90) read their keys in
+    // layout set 0 by the literals the routines push
+    // EVIDENCE: cshell+0xc05a0 (mode class 0xb: the two mission header labels take the string of the points index
+    // key at the points place; other classes the mission label keys of cshell+0x53020 / 0x53090)
+    (BoardKey::PointsLabel, 0x3d9a28, "1238e5f4dd665b20", 18, 0xc05a0),
+    (BoardKey::PointsLabelPos, 0x3d9a1c, "c1c858f34ad9acdc", 9, 0xc05a0),
+    // EVIDENCE: cshell+0xbfc90 (the window's picture; operation title picture at its place with its size; the
+    // operation map picture = the 0x45 caption at its place with its size; class 0xb: the round picture = the format
+    // key printed with board +0x7c at the infection place with the score size, the mode picture key at the mode place
+    // with its size; every place relative to the window)
+    (BoardKey::SingleWindow, 0x3d99d0, "0c48537f307389cf", 17, 0xbfc90),
+    (BoardKey::OperationTex, 0x3d99b8, "9a19c5b29ff7e18f", 20, 0xbfc90),
+    (BoardKey::OperationPos, 0x3d99a0, "6980208ea12bf28f", 23, 0xbfc90),
+    (BoardKey::OperationSize, 0x3d9984, "4aa668a18c27f7f8", 24, 0xbfc90),
+    (BoardKey::OperationMapPos, 0x3d9968, "a1236e871490f75d", 26, 0xbfc90),
+    (BoardKey::OperationMapSize, 0x3d994c, "80e207dd1a1ee78c", 27, 0xbfc90),
+    (BoardKey::RoundPicSize, 0x3d9934, "6f8eb4e543ab52b6", 20, 0xbfc90),
+    (BoardKey::InfectRoundPic, 0x3d991c, "2723068b02f81e9d", 21, 0xbfc90),
+    (BoardKey::InfectRoundPicPos, 0x3d9908, "2819c17c1bcba31b", 19, 0xbfc90),
+    (BoardKey::InfectModePic, 0x3d98f0, "e85df845a6b6e3be", 23, 0xbfc90),
+    (BoardKey::ModePicPos, 0x3d987c, "e53f63b5e14834df", 24, 0xbfc90),
+    (BoardKey::ModePicSize, 0x3d9860, "b25cb0a2c9f756fe", 25, 0xbfc90),
 ];
 
+/// CLI-2008: the mode class whose board takes the points header and the single-list window.
+pub const INFECT_CLASS: u8 = 11;
+
+/// CLI-2008: the single-list window of the infection board as the layout gives it (places relative to the window).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SingleWindow {
+    /// The window's picture (in place of the team board's; the window keeps its place and size).
+    pub window: String,
+    /// Operation title picture, place, size.
+    pub operation: Option<(String, [i32; 2], [i32; 2])>,
+    /// The operation map picture's place and size (the picture is the 0x45 caption).
+    pub map: Option<([i32; 2], [i32; 2])>,
+    /// The round picture's format (`%d` = the round limit), place, size.
+    pub round: Option<(String, [i32; 2], [i32; 2])>,
+    /// The mode picture, place, size.
+    pub mode: Option<(String, [i32; 2], [i32; 2])>,
+}
+
+/// CLI-2008: the round picture's texture: the format with its first `%d` replaced by `n` (the 2009 `sprintf` of
+/// the format with one integer; any other `%` form is left as it is).
+// EVIDENCE: cshell+0xbfc90 (`sprintf(buffer, format, board +0x7c)`, the buffer then names the picture)
+pub fn round_picture(format: &str, n: i32) -> String {
+    format.replacen("%d", &n.to_string(), 1)
+}
+
 impl BoardKey {
+    /// CLI-2008: the keys the class-11 routines read in layout set 0 (the literal of set 0 is pushed with them).
+    pub fn set_zero(self) -> bool {
+        self as usize >= BoardKey::PointsLabel as usize
+    }
+
     pub fn pin(self) -> Pin {
         let r = BOARD_PINS[self as usize];
         Pin {
@@ -293,6 +363,10 @@ pub struct BoardColumns {
     pub mission: Option<[i32; 2]>,
     /// CLI-1910: the clan mark control's top-left point, relative to the row.
     pub clan_mark_at: Option<[i32; 2]>,
+    /// CLI-2008: the infection board's points header (text, place relative to the window).
+    pub points_label: Option<(String, [i32; 2])>,
+    /// CLI-2008: the infection board's single-list window.
+    pub single_window: Option<SingleWindow>,
 }
 
 impl BoardColumns {
@@ -311,7 +385,10 @@ impl BoardColumns {
             .collect::<Result<_, _>>()
             .ok()?;
         Some(Self::from_table(
-            |k| table.hud_raw(set, &keys[k as usize]).map(str::to_string),
+            |k| {
+                let set = if k.set_zero() { 0 } else { set };
+                table.hud_raw(set, &keys[k as usize]).map(str::to_string)
+            },
             strings,
         ))
     }
@@ -342,6 +419,27 @@ impl BoardColumns {
             let s = strings?.get(u32::try_from(int(id)?).ok()?)?;
             Some((s.to_string(), pair(pos)?))
         };
+        // a text value with or without its quotes (as the co-op board reads its texts)
+        let text = |k: BoardKey| match value(k)? {
+            Value::Str(t) => Some(t.trim().trim_matches('"').to_string()).filter(|t| !t.is_empty()),
+            _ => None,
+        };
+        let picture = |tex: BoardKey, pos: BoardKey, size: BoardKey| Some((text(tex)?, pair(pos)?, pair(size)?));
+        let single_window = text(BoardKey::SingleWindow).map(|window| SingleWindow {
+            window,
+            operation: picture(
+                BoardKey::OperationTex,
+                BoardKey::OperationPos,
+                BoardKey::OperationSize,
+            ),
+            map: pair(BoardKey::OperationMapPos).zip(pair(BoardKey::OperationMapSize)),
+            round: picture(
+                BoardKey::InfectRoundPic,
+                BoardKey::InfectRoundPicPos,
+                BoardKey::RoundPicSize,
+            ),
+            mode: picture(BoardKey::InfectModePic, BoardKey::ModePicPos, BoardKey::ModePicSize),
+        });
         BoardColumns {
             place: pair(BoardKey::PlacePos),
             level: pair(BoardKey::LevelPos).zip(pair(BoardKey::LevelSize)),
@@ -355,6 +453,8 @@ impl BoardColumns {
             clan_colour: colour(BoardKey::ClanNameColour),
             mission: pair(BoardKey::TaskAt),
             clan_mark_at: pair(BoardKey::ClanMarkAt),
+            points_label: label(BoardKey::PointsLabel, BoardKey::PointsLabelPos),
+            single_window,
         }
     }
 }
@@ -681,6 +781,43 @@ mod tests {
         assert_eq!(board_slot(false, 1, &mut n), Some((0, 1, 2)));
     }
 
+    /// CLI-2008: the round picture takes the round limit at its first `%d`; the class-11 keys read set 0; the
+    /// single-list window comes from its keys.
+    #[test]
+    fn infection_board_window_from_its_keys() {
+        assert_eq!(round_picture("R_%d_x.dtx", 5), "R_5_x.dtx");
+        assert_eq!(round_picture("plain.dtx", 5), "plain.dtx");
+        assert!(BoardKey::PointsLabel.set_zero() && BoardKey::ModePicSize.set_zero());
+        assert!(!BoardKey::ClanMarkAt.set_zero() && !BoardKey::PlacePos.set_zero());
+        for (i, r) in BOARD_PINS.iter().enumerate() {
+            assert_eq!(r.0 as usize, i, "pin table in enum order");
+        }
+        let raw = |k: BoardKey| {
+            Some(
+                match k {
+                    BoardKey::SingleWindow => "\"w.dtx\"",
+                    BoardKey::OperationTex => "\"op.dtx\"",
+                    BoardKey::OperationPos => "(1,2)",
+                    BoardKey::OperationSize => "(3,4)",
+                    BoardKey::OperationMapPos => "(5,6)",
+                    BoardKey::OperationMapSize => "(7,8)",
+                    BoardKey::InfectRoundPic => "\"r%d.dtx\"",
+                    BoardKey::InfectRoundPicPos => "(9,10)",
+                    BoardKey::RoundPicSize => "(11,12)",
+                    _ => return None,
+                }
+                .to_string(),
+            )
+        };
+        let w = BoardColumns::from_table(raw, None).single_window.expect("window");
+        assert_eq!(w.window, "w.dtx");
+        assert_eq!(w.operation, Some(("op.dtx".into(), [1, 2], [3, 4])));
+        assert_eq!(w.map, Some(([5, 6], [7, 8])));
+        assert_eq!(w.round, Some(("r%d.dtx".into(), [9, 10], [11, 12])));
+        assert_eq!(w.mode, None, "no mode keys: no mode picture");
+        assert_eq!(BoardColumns::from_table(|_| None, None).single_window, None);
+    }
+
     #[test]
     fn level_icon_follows_the_picker_rule() {
         let small: Vec<String> = ["a.dtx", "b.dtx", "c.dtx"].map(String::from).to_vec();
@@ -802,6 +939,33 @@ mod tests {
         assert_eq!(mission_text(Some(&m), Some(1)), "1");
         assert_eq!(mission_text(Some(&m), Some(8)), "2/3");
         assert_eq!(mission_text(None, None), "0");
+    }
+
+    /// CLI-2008 with the user's ROM: the class-11 points header and every part of the single-list window resolve
+    /// (keys read in layout set 0), and their pictures load as HUD textures. Skipped without CA_ROM.
+    #[test]
+    fn rom_infection_board_window_resolves() {
+        let Ok(rom) = std::env::var("CA_ROM") else {
+            println!("skipped: CA_ROM unset");
+            return;
+        };
+        let mut hud = crate::hud::Hud::from_rom(Path::new(&rom), 1024, 768, None).expect("ROM HUD");
+        let c = hud.layout.board_columns.clone();
+        assert!(c.points_label.is_some(), "points header");
+        assert_ne!(c.points_label, c.mission_label, "a header of its own");
+        let w = c.single_window.expect("single-list window");
+        let (op, map, round, mode) = (
+            w.operation.clone().expect("operation title"),
+            w.map.expect("operation map place"),
+            w.round.clone().expect("round picture"),
+            w.mode.clone().expect("mode picture"),
+        );
+        assert!(round.0.contains("%d"), "the round picture is a format");
+        println!("window {w:?}");
+        for t in [w.window.clone(), op.0, mode.0, round_picture(&round.0, 5)] {
+            assert!(hud.assets.texture(&t).is_some(), "texture {t}");
+        }
+        assert!(map.1[0] > 0 && map.1[1] > 0);
     }
 
     /// CLI-1910 with the user's ROM: the clan mark point resolves (the pinned key is read, so the other board

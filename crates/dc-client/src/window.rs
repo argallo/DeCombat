@@ -2894,6 +2894,16 @@ impl App {
         if let Some(sky) = &fs.sky {
             live.world.apply_sky(sky);
         }
+        // CLI-2007: the sun follows the server's light
+        if let Some((l, n)) = fs.sun {
+            live.world.apply_sun(l, n);
+        }
+        // CLI-2009: the fog of the server's world-settings variables
+        if let Some(f) = &fs.server_fog {
+            live.world.apply_server_fog(f);
+            // CLI-2010: the server's lightmap factor (0 = white when it sent none)
+            live.renderer.set_lightmap_tfactor(f.lightmap_tfactor());
+        }
         for (kind, a) in &fs.view_sets {
             apply_view_set(&mut live.view, *kind, *a);
             live.twist.reset(live.view.yaw);
@@ -3164,6 +3174,7 @@ impl App {
             // client-destructfx: the effect models (a breaking crate's pieces, a launched drum)
             let fx_list = live.fx.runner.models_at(fx_ms);
             m.update_fx_models(&live.ctx, &live.renderer, &fx_list, lights);
+            live.fx.runner.set_model_points(m.fx_models.points());
             live.laps.lap(PS::Drops);
             m.set_own_look(fs.own_look.as_ref());
             m.place_view_weapon(

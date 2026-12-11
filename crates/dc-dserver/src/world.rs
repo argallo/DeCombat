@@ -73,6 +73,9 @@ pub struct WorldInfo {
     /// The plain world models with their file flags: the co-op AI's sight and shots stop at the ones solid or
     /// ray-hit (DSV-761).
     pub sight_models: Arc<[SightModel]>,
+    /// The models of the sliding doors, the rotating doors and the switches, where the file places them: the shot
+    /// trace stops at them where they are now (DSV-756).
+    pub mover_shapes: Arc<[MoverShape]>,
     /// The surface id of each world polygon over every BSP model (V-SURF-1: the shot and blast surface byte;
     /// DSV-62, proposed). `None` when the world has no model.
     pub surfaces: Option<Arc<crate::surface::SurfaceProbe>>,
@@ -93,6 +96,8 @@ pub struct WorldInfo {
     pub scripts: WorldScripts,
     /// The world's global directional light (DSV-40, proposed); `None` = the world has none.
     pub global_light: Option<crate::worldlight::GlobalLight>,
+    /// DSV-783: the global light object's parts (its name and the properties the world's statements may set).
+    pub sun_parts: Option<crate::worldlight::SunParts>,
     /// The occluder set of the visibility culling (VIS-3, proposed); `None` when the world has no polygon for it.
     pub occluders: Option<Arc<crate::visibility::Occluders>>,
     /// The co-op objects of the world file (spawners, AI templates, AI nodes); empty in the other worlds.
@@ -100,6 +105,10 @@ pub struct WorldInfo {
     /// The world-settings variables (DSV-47, proposed): names and values from the world file, names the file
     /// cannot give are filled from the ROM by [`load_from_rom`].
     pub world_vars: Vec<crate::evars::WorldVar>,
+    /// DSV-784: the name of the world-settings object (the target of its statements).
+    pub settings_name: Option<Vec<u8>>,
+    /// DSV-785: the client name of the lightmap-factor variable (from the user's own CShell.dll).
+    pub lightmap_factor_name: Option<Vec<u8>>,
     /// The mode filter text of each player spawn point (index-aligned with `spawns`; DSV-50, proposed).
     pub spawn_modes: Vec<Option<Vec<u8>>>,
     /// Whether each player spawn point is a DeCombat-vocabulary object (index-aligned with `spawns`; an empty mode
@@ -1287,6 +1296,41 @@ impl SightModel {
     }
 }
 
+/// A door's or switch's model as the file places it (the shot trace moves the ray into this frame, DSV-756).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoverShape {
+    /// The model's name (the door's or switch's name).
+    pub name: Vec<u8>,
+    pub shape: Arc<CollisionWorld>,
+    /// The model's box.
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+}
+
+/// The models named `names` (doors, rotating doors, switches), each once.
+// SPEC: FMT_DAT85.md §6.4 (models linked to objects by name; geometry in world space)
+// DC-DEFAULT: DSV-756 (proposed)
+fn mover_shapes_of<'a>(w: &World<'_>, names: impl Iterator<Item = &'a [u8]>) -> Vec<MoverShape> {
+    let mut out: Vec<MoverShape> = Vec::new();
+    for n in names {
+        if out.iter().any(|m| m.name.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        let Some(m) = w.models.iter().find(|m| m.name.eq_ignore_ascii_case(n)) else {
+            continue;
+        };
+        let model = dc_sim::from_world::coll_model(m);
+        let (lo, hi) = model.bounds();
+        out.push(MoverShape {
+            name: n.to_vec(),
+            shape: Arc::new(CollisionWorld::from_parts(vec![model], &[])),
+            lo: lo.to_array(),
+            hi: hi.to_array(),
+        });
+    }
+    out
+}
+
 /// The plain world models of a world (`models[i]` built from `w.models[i]`), with the solid, ray-hit and visible
 /// properties of their objects as the file gives them.
 // SPEC: FMT_DAT85.md §6.4 (models linked to objects by name)
@@ -1415,6 +1459,15 @@ fn world_from_bytes_as(
         .filter(|o| !o.is_empty())
         .map(Arc::new);
     let (trace, surfaces, sight_models) = trace_and_surfaces(&w);
+    let doors = crate::doors::door_infos(&w);
+    let turns = crate::doors::turn_infos(&w);
+    let mover_shapes = mover_shapes_of(
+        &w,
+        doors
+            .iter()
+            .map(|d| d.name.as_slice())
+            .chain(turns.iter().map(|t| t.name.as_slice())),
+    );
     let mut info = WorldInfo {
         announce: announce.to_string(),
         display: display_token(display),
@@ -1426,6 +1479,7 @@ fn world_from_bytes_as(
         sha256,
         trace: trace.map(Arc::new),
         sight_models: sight_models.into(),
+        mover_shapes: mover_shapes.into(),
         // DC-DEFAULT: DSV-62 (proposed)
         surfaces: surfaces.map(Arc::new),
         zones,
@@ -1437,6 +1491,7 @@ fn world_from_bytes_as(
         sounds,
         scripts,
         global_light: crate::worldlight::global_light(&w),
+        sun_parts: crate::worldlight::sun_parts(&w),
         occluders,
         coop: {
             // DC-DEFAULT: DSV-571 (proposed) a world whose triggers or AI death commands spawn AI is a mission world
@@ -1454,6 +1509,13 @@ fn world_from_bytes_as(
         },
         mission: mission_objects(&w),
         world_vars: crate::evars::world_vars(&w),
+        lightmap_factor_name: None,
+        settings_name: w
+            .objects
+            .iter()
+            .find(|o| o.role == Some(dc_world::ObjectRole::WorldSettings))
+            .and_then(|o| o.name())
+            .map(<[u8]>::to_vec),
         spawn_modes: w
             .objects_with_role(ObjectRole::PlayerSpawn)
             .filter(|o| o.position().is_some())
@@ -1482,8 +1544,8 @@ fn world_from_bytes_as(
         kill_shapes: crate::killvol::kill_shapes(&w),
         // DC-DEFAULT: DSV-607 (proposed)
         hazards: crate::killvol::hazard_shapes(&w),
-        doors: crate::doors::door_infos(&w),
-        turns: crate::doors::turn_infos(&w),
+        doors,
+        turns,
         triggers: crate::doors::script_triggers(&w),
         client_vars: Default::default(),
         // DC-DEFAULT: DSV-115 (proposed)
@@ -1571,6 +1633,7 @@ pub fn load_from_rom(
     let mut info = world_from_bytes(&data, &announce, arg)?;
     // DC-DEFAULT: DSV-47 (proposed) the client names of the world variables from the user's own CShell.dll
     crate::evars::resolve_names(&mut info.world_vars, rom);
+    info.lightmap_factor_name = crate::evars::lightmap_factor_name(rom);
     // DC-DEFAULT: DSV-53 (proposed) the step-height variable's name from the user's own CShell.dll
     info.client_vars = crate::clientvars::resolve(rom);
     Ok(info)
@@ -1638,6 +1701,7 @@ pub fn load_from_file_with_rom(
     let mut info = world_from_bytes_as(&world.bytes, world.full_len, sha256, announce, &display)?;
     if let Some(rom) = rom {
         crate::evars::resolve_names(&mut info.world_vars, rom);
+        info.lightmap_factor_name = crate::evars::lightmap_factor_name(rom);
         info.client_vars = crate::clientvars::resolve(rom);
     }
     Ok(info)

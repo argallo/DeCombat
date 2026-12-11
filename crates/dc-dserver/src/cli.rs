@@ -47,6 +47,8 @@ pub struct Args {
     pub config_notes: Vec<String>,
     /// The match recorder's caps in MiB (all files, one file; 0 = the default), DSV-673.
     pub record_caps_mb: (u64, u64),
+    /// `-seed` was given: the room's draws keep that seed's sequence (no per-room salt, DSV-763).
+    pub seed_given: bool,
 }
 
 impl Default for Args {
@@ -67,8 +69,28 @@ impl Default for Args {
             ignored: Vec::new(),
             config_notes: Vec::new(),
             record_caps_mb: (0, 0),
+            seed_given: false,
         }
     }
+}
+
+/// The per-room salt of a room's script draws (DSV-763): 0 with a given `-seed` (its draws stay as they are), else
+/// a mix of the process's start time (`nanos` since the epoch) and its game port, so two rooms the lobby starts draw
+/// apart.
+// DC-DEFAULT: DSV-763 (proposed; the 2009 server's draw source is not known)
+pub fn room_salt(seed_given: bool, port: u16, nanos: u128) -> u64 {
+    if seed_given {
+        return 0;
+    }
+    let mut x =
+        (nanos as u64) ^ ((nanos >> 64) as u64) ^ (u64::from(port) << 48) ^ 0x5851_f42d_4c95_7f2d;
+    // splitmix64 finaliser: nearby times and ports land far apart
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x | 1
 }
 
 /// DSV-671: the recorder's folder: an absolute path (made by the recorder when missing). An empty or relative one
@@ -112,7 +134,8 @@ pub const USAGE: &str = "usage: dc-dserver -port <udp> -world <Worlds\\name> [-g
        [-visibility on|off] [-visibility-window <ms>] [-visibility-radius <units>]
        [-coop <key>=<value>,...] [-directionalanims on|off] [-worldsounds on|off]
        [-stepheight <units>|off] [-worldnorth <radians>|off] [-hisec <key>=<value>,...]
-       [-drops <key>=<value>,...] [-destruct <key>=<value>,...] [-gungame <seed>:<weapon>,...] [-possession] [-pings] [-killcard]";
+       [-drops <key>=<value>,...] [-destruct <key>=<value>,...] [-gungame <seed>:<weapon>,...] [-possession] [-pings] [-killcard]
+       -loadout is for a player whose user line has no loadout= token; a lobby always sends one (a test behind a lobby sets it with the lobby's --start-loadout)";
 
 /// World tick rates offered by `-tick` (any 1..=240 is accepted, the range `dc-config` validates for
 /// `dserver.tick_hz`; these are the documented choices).
@@ -540,7 +563,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
                 }
                 a.server.vis.always_radius = r;
             }
-            "seed" => a.server.game.rng_seed = num("-seed", value())?,
+            "seed" => {
+                a.server.game.rng_seed = num("-seed", value())?;
+                a.seed_given = true;
+            }
             // DC-DEFAULT: DSV-121 (staged, arena-bots; renumber at fold if taken) the keyed spawn pick for the arena comparison harness
             "spawnpick" => {
                 a.server.game.spawn_pick = match value().as_deref() {
@@ -1556,6 +1582,12 @@ zone_factors = \"sideways\"
         );
         assert!(p("-world w -respawnbegin x").is_err());
         assert_eq!(g.rng_seed, 9);
+        // DSV-763: a given `-seed` is noted (the room's draws keep it); without it the room salts them
+        assert!(a.seed_given);
+        assert!(!p("-world w").unwrap().seed_given);
+        assert_ne!(room_salt(false, 27900, 5), room_salt(false, 27901, 5));
+        assert_ne!(room_salt(false, 27900, 5), room_salt(false, 27900, 6));
+        assert_ne!(room_salt(false, 0, 0), 0);
         assert_eq!(g.end_pause_ms, (300, 200));
         let a = p("-world w -coop lives=3,max_alive=4,ray_hits=off").unwrap();
         let c = &a.server.game.coop;

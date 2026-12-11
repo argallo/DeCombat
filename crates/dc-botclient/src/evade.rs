@@ -284,6 +284,39 @@ pub fn evade_safety(
     }
 }
 
+/// BOT-260: an evasive move makes way when its run on a copy ends at least this far (flat) from the body. BOT-297: 24
+/// units let a strafe toward a wall a step away count as open, and the strafe pressed at the wall for the rest of its
+/// way until the wall turn (FFA rooms: 38-48 % of the human style's time pressed at a wall was in a fight's strafe,
+/// mostly in corridors); a side now has to give a third of the probe's run.
+// DC-DEFAULT: BOT-297 (proposed) 80 units in PROBE_SECS (was BOT-260's 24)
+pub const ROOM_MIN: f32 = 80.0;
+
+/// BOT-260: which evasive moves make way (a wall or a crate beside or behind the body stops a strafe or a step back
+/// there): each move run on a copy for `secs` with the movement code.
+// DC-DEFAULT: BOT-260 (proposed)
+pub fn evade_room(body: &crate::motion::Body, yaw: f32, secs: f32) -> Safety {
+    let from = body.pos();
+    let made = |strafe: i8, back: bool| {
+        let path = body.probe_path(None, Some(evade_move(yaw, strafe, back, false)), secs, PROBE_SAMPLES);
+        let e = path[path.len() - 1];
+        (e[0] - from[0]).hypot(e[2] - from[2]) >= ROOM_MIN
+    };
+    Safety {
+        left: made(-1, false),
+        right: made(1, false),
+        back: made(0, true),
+    }
+}
+
+/// BOT-260: both sets of sides at once (a side is open when it is safe and makes way).
+pub fn both(a: Safety, b: Safety) -> Safety {
+    Safety {
+        left: a.left && b.left,
+        right: a.right && b.right,
+        back: a.back && b.back,
+    }
+}
+
 /// BOT-134: whether the evasive move `mv` (no jump) run on a copy for `secs` keeps the body out of danger, every
 /// place along it and one body width beyond its end. BOT-170: a push (`mv.push`, walking toward the target as it
 /// strafes) is tested this way before it is walked.
@@ -327,6 +360,29 @@ pub fn jump_safe(
     m.jump = true;
     let path = body.probe_path(steer, Some(m), JUMP_PROBE_SECS, JUMP_PROBE_SAMPLES);
     path_safe(world, kill, body.dims(), &path)
+}
+
+/// BOT-273: whether a gap jump of the grid (its flight run by the grid's own test) keeps the body out of the kill volumes
+/// now: its flight and landing run on a copy as [`jump_safe`]'s, no place of it in or above a kill volume and the last
+/// out of danger. The flight over the gap itself passes over a drop ([`jump_safe`] refuses every place above one of more
+/// than 300: Overdose's pit by the lift rooms is 320 deep).
+// DC-DEFAULT: BOT-273 (proposed)
+pub fn leap_safe(
+    body: &crate::motion::Body,
+    world: &dc_sim::CollisionWorld,
+    kill: &[dc_sim::ConvexVolume],
+    steer: Option<f32>,
+) -> bool {
+    let mut m = evade_move(body.angles[1], 0, false, false);
+    m.jump = true;
+    let path = body.probe_path(steer, Some(m), JUMP_PROBE_SECS, JUMP_PROBE_SAMPLES);
+    let d = body.dims();
+    let shape = dc_sim::Cylinder::from_dims(dc_sim::V3::new(d[0], d[1], d[2]));
+    let clear = path.iter().all(|p| {
+        let at = dc_sim::V3::new(p[0], p[1], p[2]);
+        !kill.iter().any(|k| k.touches(&shape, at))
+    });
+    clear && path.last().is_none_or(|e| !crate::nav::in_danger(world, kill, d, *e))
 }
 
 /// BOT-159: the way off a small island of the grid (a pit, a deck, a trench) is looked for at this many headings, each
@@ -941,6 +997,38 @@ mod tests {
         assert!(run(&mut e, 0, 10_000, 20, 3000.0, 100)
             .iter()
             .all(|(_, mv)| !mv.jump));
+    }
+
+    /// BOT-297: in a corridor 120 units wide both strafes end at a wall within the probe's run and give no room (the
+    /// bot stands rather than press at a wall); in the open both give room.
+    #[test]
+    fn bot297_a_corridor_gives_no_strafe_room() {
+        use dc_nav::testworld::solid_box;
+        let floor = solid_box([-3000.0, -64.0, -3000.0], [3000.0, 0.0, 3000.0]);
+        let mk = |walls: Vec<_>| {
+            let mut parts = vec![floor.clone()];
+            parts.extend(walls);
+            let w = std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(parts, &[]));
+            crate::motion::Body::new(
+                [0.0, 41.0, 0.0],
+                [16.0, 40.0, 16.0],
+                0.0,
+                crate::motion::MotionKind::Hunt,
+                60,
+                Some(w),
+            )
+        };
+        // the look along +z (yaw 0): the strafes go along x; walls at x = -60 and x = 60
+        let corridor = mk(vec![
+            solid_box([-100.0, 0.0, -2000.0], [-60.0, 200.0, 2000.0]),
+            solid_box([60.0, 0.0, -2000.0], [100.0, 200.0, 2000.0]),
+        ]);
+        let r = evade_room(&corridor, 0.0, PROBE_SECS);
+        assert!(!r.left && !r.right, "{r:?}");
+        assert!(r.back, "{r:?}");
+        let open = mk(vec![]);
+        let r = evade_room(&open, 0.0, PROBE_SECS);
+        assert!(r.left && r.right && r.back, "{r:?}");
     }
 
     /// BOT-145: a body at the edge of a deck over a drop (both strafes along the edge would run over it) steps inward,

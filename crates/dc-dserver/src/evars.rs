@@ -130,6 +130,68 @@ pub const SEND_ORDER: [PropHash; 35] = [
     ([0x03, 0x65, 0x66, 0x6c, 0x46, 0xf4, 0xde, 0x53], 12), // music_mood_min
 ];
 
+/// DSV-785: our label of the lightmap-factor world-settings variable.
+pub const LIGHTMAP_FACTOR_LABEL: &str = "lightmap_tfactor";
+
+/// DSV-785: the client's name key of the lightmap-factor variable (first 8 bytes of SHA-256 of the name, and its
+/// length; the name itself is resolved from the user's own CShell.dll like the others).
+// SPEC: CAPTURE_rust3_RUSTSTACK_VALIDATION.md §3.3 (h:4bfc9635c6295c1c/15, a world-settings property the reference
+// stack did not send, read at world entry by cshell+0x1a6900); RENDER_2009.md §13 (the engine setting of that name)
+pub const LIGHTMAP_FACTOR_KEY: PropHash = ([0x4b, 0xfc, 0x96, 0x35, 0xc6, 0x29, 0x5c, 0x1c], 15);
+
+/// DSV-785: the lightmap-factor variable with its client name (`None` when the name is not found).
+pub fn lightmap_factor_name(rom: &Path) -> Option<Vec<u8>> {
+    let mut v = vec![WorldVar {
+        label: LIGHTMAP_FACTOR_LABEL,
+        key: LIGHTMAP_FACTOR_KEY,
+        name: None,
+        value: Vec::new(),
+    }];
+    resolve_names(&mut v, rom);
+    v.pop().and_then(|v| v.name)
+}
+
+/// DSV-785: sets the lightmap-factor variable to the three components (each 0..=255, the text as the statement gives
+/// them), adding it after the others when the world's set does not have it; false when a component is out of range
+/// or missing (nothing changes) .
+pub fn set_lightmap_factor(vars: &mut Vec<WorldVar>, name: Option<&[u8]>, nums: &[f32]) -> bool {
+    if nums.len() < 3 || nums[..3].iter().any(|v| !(0.0..=255.0).contains(v)) {
+        return false;
+    }
+    let text = nums[..3]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into_bytes();
+    match vars.iter_mut().find(|w| w.label == LIGHTMAP_FACTOR_LABEL) {
+        Some(w) => w.value = text,
+        None => vars.push(WorldVar {
+            label: LIGHTMAP_FACTOR_LABEL,
+            key: LIGHTMAP_FACTOR_KEY,
+            name: name.map(<[u8]>::to_vec),
+            value: text,
+        }),
+    }
+    true
+}
+
+/// DSV-784: sets the variables of `labels` (in order) to `nums` (one number each, `%f` as the world file's values;
+/// a label the world does not have, or a missing number, is left out); how many values changed.
+pub fn set_values(vars: &mut [WorldVar], labels: &[&str], nums: &[f32]) -> usize {
+    let mut n = 0;
+    for (label, v) in labels.iter().zip(nums) {
+        let text = format!("{:.6}", *v as f64).into_bytes();
+        if let Some(w) = vars.iter_mut().find(|w| w.label == *label) {
+            if w.value != text {
+                w.value = text;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// One world variable of a loaded world: the client's name (`None` until it is found in the ROM), the name's hash,
 /// and the value text.
 #[derive(Debug, Clone, PartialEq)]
@@ -282,6 +344,56 @@ pub fn preload_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DSV-785: the lightmap factor is added with its name and the statement's three numbers, replaced by a later one,
+    /// and a component outside 0..255 (or fewer than three) changes nothing.
+    #[test]
+    fn the_lightmap_factor_variable_takes_three_components_in_range() {
+        let mut vars = Vec::new();
+        assert!(set_lightmap_factor(
+            &mut vars,
+            Some(b"N"),
+            &[180.0, 140.0, 130.0]
+        ));
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].value, b"180 140 130");
+        assert_eq!(vars[0].name.as_deref(), Some(&b"N"[..]));
+        assert!(set_lightmap_factor(&mut vars, Some(b"N"), &[1.0, 2.0, 3.5]));
+        assert_eq!((vars.len(), &vars[0].value[..]), (1, &b"1 2 3.5"[..]));
+        assert!(!set_lightmap_factor(
+            &mut vars,
+            Some(b"N"),
+            &[193.0, 170.0, 1168.0]
+        ));
+        assert!(!set_lightmap_factor(&mut vars, Some(b"N"), &[1.0, 2.0]));
+        assert_eq!(vars[0].value, b"1 2 3.5");
+    }
+
+    /// DSV-784: a statement's numbers set the variables of its labels in the world file's `%f` form; an unchanged
+    /// value or a label the world lacks counts nothing.
+    #[test]
+    fn statement_numbers_set_the_world_variables() {
+        let row = |label: &'static str, value: &[u8]| WorldVar {
+            label,
+            key: ([0; 8], 0),
+            name: None,
+            value: value.to_vec(),
+        };
+        let mut vars = vec![
+            row("fog_r", b"10.000000"),
+            row("fog_g", b"20.000000"),
+            row("fog_near_z", b"0.000000"),
+        ];
+        assert_eq!(
+            set_values(&mut vars, &["fog_r", "fog_g", "fog_b"], &[10.0, 5.5, 1.0]),
+            1
+        );
+        assert_eq!(vars[0].value, b"10.000000");
+        assert_eq!(vars[1].value, b"5.500000");
+        assert_eq!(set_values(&mut vars, &["fog_near_z"], &[300.0]), 1);
+        assert_eq!(vars[2].value, b"300.000000");
+        assert_eq!(set_values(&mut vars, &["fog_near_z"], &[]), 0);
+    }
 
     #[test]
     fn value_forms_and_hash_lookup() {

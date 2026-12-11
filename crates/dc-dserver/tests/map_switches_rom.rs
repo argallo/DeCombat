@@ -213,12 +213,26 @@ fn rom_overdose_light_switches_turn_and_switch_the_room_models() {
         .find(|t| t.info.name == sw.name)
         .map(|t| t.obj)
         .expect("switch created");
-    // DSV-561: the switch's entry is enabled and off on the client (the use prompt)
+    // DSV-561: the switch's entry is enabled and off on the client; DSV-759: its file names no activate type, so the
+    // entry has no row of the table (no door use prompt)
     assert_eq!(
         entry(&peers[0].client.seen.objects[&sobj]),
-        Some((0, false, 1)),
-        "an enabled switch entry, off"
+        Some((dc_dserver::doors::NO_ACTIVATE_ROW, false, 1)),
+        "an enabled switch entry without a row, off"
     );
+    for d in server.doors() {
+        assert_eq!(
+            peers[0]
+                .client
+                .seen
+                .objects
+                .get(&d.obj)
+                .and_then(entry)
+                .map(|e| e.0),
+            Some(dc_dserver::doors::DOOR_ACTIVATE_ROW),
+            "a door keeps the door row"
+        );
+    }
     // the lit models are not created at the start (none of the three flags), the unlit ones are, visible
     for (name, v) in &on {
         if *v {
@@ -231,7 +245,41 @@ fn rom_overdose_light_switches_turn_and_switch_the_room_models() {
     let mut stand = mid(sw.lo, sw.hi);
     stand[1] -= 60.0;
     stand_at(&mut server, &mut peers, &mut now, stand);
+    // DSV-755: the room's light group (the one the switch's on trigger names) reaches the client in a team room too,
+    // off as the file starts it
+    let group = w
+        .mission
+        .lights
+        .iter()
+        .map(|l| l.name.clone())
+        .find(|n| {
+            w.triggers.iter().any(|t| {
+                sw.cmds
+                    .open
+                    .windows(t.name.len())
+                    .any(|x| x.eq_ignore_ascii_case(&t.name))
+                    && t.cmds
+                        .iter()
+                        .any(|c| c.windows(n.len()).any(|x| x.eq_ignore_ascii_case(n)))
+            })
+        })
+        .expect("the switch's light group");
+    let lit = |peers: &[Peer]| {
+        peers[0]
+            .client
+            .seen
+            .light_groups
+            .iter()
+            .find(|g| g.0.eq_ignore_ascii_case(&group))
+            .map(|g| g.1)
+    };
+    assert_eq!(lit(&peers), Some(false), "the room's light starts off");
     press_use(&mut server, &mut peers, &mut now, 1000);
+    assert_eq!(
+        lit(&peers),
+        Some(true),
+        "the switch turns the room's light on"
+    );
     let t = server
         .turns()
         .iter()
@@ -260,6 +308,7 @@ fn rom_overdose_light_switches_turn_and_switch_the_room_models() {
         .any(|n| n.1 == sobj && (n.2, n.3) == (2, 0)));
     // the use key again: off, the models back
     press_use(&mut server, &mut peers, &mut now, 1000);
+    assert_eq!(lit(&peers), Some(false), "and off again");
     for (name, v) in &off {
         let (obj, vis) = brush_obj(&server, name).expect("model");
         assert_eq!(vis, *v);

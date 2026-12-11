@@ -269,6 +269,49 @@ pub fn match_path(path: &[[f32; 3]], hit: [f32; 3], ext: [f32; 3]) -> Option<[f3
     None
 }
 
+/// The factor on a body's half extents in the 2009 client's shot box test (CLI-300): its claimed hit point is where
+/// the shot enters the box twice the body's size, so a shot from below or above names a point up to one whole half
+/// height under or over the body box.
+pub const CLIENT_SHOT_BOX_SCALE: f32 = 2.0;
+
+/// The slack on the client's doubled box: about the vertical travel of a falling body in one 33 ms update.
+pub const CLIENT_SHOT_BOX_SLACK: f32 = 8.0;
+
+/// The second test of a claim the point test ([`match_path`]) refused: the point is judged against the box the client
+/// traced, per axis the larger of the body box plus `tol` and the doubled box ([`CLIENT_SHOT_BOX_SCALE`]) plus
+/// [`CLIENT_SHOT_BOX_SLACK`] (for a 15 x 50 x 15 body only the height grows, from 98 to 108; across, 63 stays), and
+/// the shot ray `origin + s dir` (unit `dir`) must cross the body box plus `tol` at the matched centre with the point
+/// not past where it leaves that box.
+// DC-DEFAULT: DSV-754 (proposed) the client's doubled shot box for the point, the ray through the grown body box
+pub fn match_ray(
+    path: &[[f32; 3]],
+    origin: [f32; 3],
+    dir: [f32; 3],
+    dist: f32,
+    dims: [f32; 3],
+    tol: f32,
+) -> Option<[f32; 3]> {
+    let hit: [f32; 3] = std::array::from_fn(|i| origin[i] + dir[i] * dist);
+    let ext: [f32; 3] = std::array::from_fn(|i| {
+        (dims[i] + tol).max(CLIENT_SHOT_BOX_SCALE * dims[i] + CLIENT_SHOT_BOX_SLACK)
+    });
+    let c = match_path(path, hit, ext)?;
+    let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+    for i in 0..3 {
+        let (min, max) = (c[i] - dims[i] - tol, c[i] + dims[i] + tol);
+        if dir[i].abs() < 1e-6 {
+            if origin[i] < min || origin[i] > max {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((min - origin[i]) / dir[i], (max - origin[i]) / dir[i]);
+        lo = lo.max(t0.min(t1));
+        hi = hi.min(t0.max(t1));
+    }
+    (lo <= hi && dist <= hi).then_some(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +365,79 @@ mod tests {
             c.summary(),
             "hits: 3 claims, 2 accepted (1 rewound); refused shooter_dead 1"
         );
+    }
+
+    /// (DSV-754's measurement) a body jumping a gap at 470 units/s (jump speed 330 up, gravity 1100), its updates every 33 ms, is
+    /// hit where the shooter's client shows it (the stream 70 ms behind, plus half the ping each way) at ping 30, 80
+    /// and 150 ms: every point of the body box is accepted by the rewind test (rewind 200 ms, tolerance 48, the
+    /// default stand box 15 x 50 x 15). The view is behind the rewind window only past about ping 130 (70 + ping >
+    /// 200) and then by under 10 units, inside the tolerance.
+    #[test]
+    fn a_jumping_body_is_hit_where_the_shooters_client_shows_it() {
+        let pos = |ms: f32| {
+            let t = (ms / 1000.0).max(0.0);
+            let y = 482.0 + (330.0 * t - 550.0 * t * t).max(-50.0);
+            [-1300.0 + 470.0 * t, y, 288.0]
+        };
+        let ext = [15.0 + 48.0, 50.0 + 48.0, 15.0 + 48.0];
+        for ping in [30u32, 80, 150] {
+            for shot in (0..700).step_by(25) {
+                let seen = pos(shot as f32 - 70.0 - ping as f32 / 2.0);
+                let check = shot + ping / 2;
+                let mut track = Track::default();
+                let mut t = 0;
+                while t <= check {
+                    track.push(1_000 + t, pos(t as f32));
+                    t += 33;
+                }
+                let now = 1_000 + check;
+                let current = pos((t - 33) as f32);
+                let path = track.path(now, 200, current);
+                for d in [
+                    [-15.0, -50.0, 0.0],
+                    [15.0, 50.0, 0.0],
+                    [15.0, -50.0, 15.0],
+                    [-15.0, 50.0, -15.0],
+                    [0.0; 3],
+                ] {
+                    let hit = [seen[0] + d[0], seen[1] + d[1], seen[2] + d[2]];
+                    assert!(
+                        match_path(&path, hit, ext).is_some(),
+                        "ping {ping} ms, shot {shot} ms into the jump, point {d:?} of the body"
+                    );
+                }
+            }
+        }
+    }
+    /// DSV-754: the shooter under a ledge hits a body standing on it (the 2009 client's claimed point is where its ray
+    /// enters the doubled box, 100 units under the centre): the point test refuses it, the ray test takes it. A ray
+    /// beside the body (past the tolerance) or a point beyond the body is still refused.
+    #[test]
+    fn a_shot_from_below_is_matched_by_its_ray() {
+        let dims = [15.0, 50.0, 15.0];
+        let tol = 48.0;
+        let ext = [dims[0] + tol, dims[1] + tol, dims[2] + tol];
+        let c = [-1170.0, 483.0, 287.0];
+        let origin = [-1108.0, 243.0, 288.0];
+        let unit = |v: [f32; 3]| {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            [v[0] / l, v[1] / l, v[2] / l]
+        };
+        // through the body: the doubled box's bottom (y 383) is met first
+        let to_body = unit([c[0] - origin[0], c[1] - origin[1], c[2] - origin[2]]);
+        let entry = (383.0 - origin[1]) / to_body[1];
+        let point: [f32; 3] = std::array::from_fn(|i| origin[i] + to_body[i] * entry);
+        assert!(
+            match_path(&[c], point, ext).is_none(),
+            "the point test alone refuses it"
+        );
+        assert_eq!(match_ray(&[c], origin, to_body, entry, dims, tol), Some(c));
+        // a ray passing 120 units beside the body, its point on the doubled box's reach
+        let beside = unit([c[0] + 120.0 - origin[0], c[1] - origin[1], c[2] - origin[2]]);
+        let d = (383.0 - origin[1]) / beside[1];
+        assert_eq!(match_ray(&[c], origin, beside, d, dims, tol), None);
+        // the right ray with a point past the body box
+        let far = (c[1] + dims[1] + tol + 10.0 - origin[1]) / to_body[1];
+        assert_eq!(match_ray(&[c], origin, to_body, far, dims, tol), None);
     }
 }

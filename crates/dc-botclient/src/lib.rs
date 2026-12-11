@@ -40,6 +40,7 @@ pub mod fightmove;
 pub mod flagrun;
 // DC-DEFAULT: BOT-75 (proposed) Spy Hunt: the nearest intel case, then the uplink
 pub mod fx;
+pub mod gate;
 pub mod gait;
 pub mod grenade;
 pub mod handaim;

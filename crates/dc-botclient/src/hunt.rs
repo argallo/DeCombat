@@ -62,6 +62,17 @@ pub fn line_clear(world: &dyn Collider, from: [f32; 3], to: [f32; 3]) -> bool {
         .is_none_or(|h| h.t >= 0.999)
 }
 
+/// True when a shot from `from` to `to` meets no world geometry: a ray (a zero-size shape), as the server traces a
+/// shot (DSV-756). [`line_clear`]'s 1-unit body sweep misses some faces a ray meets: a sloped face met from below,
+/// whose edge planes the body sweep sets from the cylinder's rim (BOT-289: Overdose's model under the catwalk, which
+/// the server found 496 units along a 543-unit claim the bot had taken as clear).
+// DC-DEFAULT: BOT-289 (proposed) the shot line is a ray like the server's trace
+pub fn shot_clear(world: &dyn Collider, from: [f32; 3], to: [f32; 3]) -> bool {
+    world
+        .sweep(&Cylinder::POINT, V3::from_array(from), V3::from_array(to))
+        .is_none_or(|h| h.t >= 0.999)
+}
+
 /// Yaw of the horizontal direction from `a` to `b` (the +Z-forward convention of the aim).
 pub(crate) fn yaw_to(a: [f32; 3], b: [f32; 3]) -> f32 {
     (b[0] - a[0]).atan2(b[2] - a[2])

@@ -38,6 +38,7 @@ fn rifle() -> Arc<RomWeapons> {
                 ..ConeRow::default()
             },
             cycle_ms: Some(100),
+            fire_radius: None,
         },
     );
     r.rows.insert(
@@ -55,6 +56,7 @@ fn rifle() -> Arc<RomWeapons> {
                 ..ConeRow::default()
             },
             cycle_ms: Some(70),
+            fire_radius: None,
         },
     );
     r.rows.insert(
@@ -72,6 +74,7 @@ fn rifle() -> Arc<RomWeapons> {
                 ..ConeRow::default()
             },
             cycle_ms: Some(700),
+            fire_radius: None,
         },
     );
     Arc::new(r)
@@ -125,11 +128,13 @@ fn shooter_scene(style: Style, level: u8, weapon: u16, seed: u64) {
         players: Vec::new(),
         time_ms: 0,
         world: Some(dc_nav::testworld::walled()),
+        shot_world: None,
         facing: Some((0.0, 0.0)),
         moving: MoveState::default(),
         prefer: None,
         mates: Vec::new(),
         rushers: Vec::new(),
+        claw: None,
     };
     let mut t = 0u32;
     while t <= 45_000 {

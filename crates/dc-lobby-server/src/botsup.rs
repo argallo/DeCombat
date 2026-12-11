@@ -955,7 +955,7 @@ impl Loadouts {
         match crate::accounts::repair_bot_kit(&st.db, &st.rom, &login) {
             Ok(Some(line)) => {
                 st.note(&format!(
-                    "bots: old random kit drawn again (LG-453): {line}"
+                    "bots: old random kit drawn again or dressed (LG-453, LG-454): {line}"
                 ));
                 true
             }

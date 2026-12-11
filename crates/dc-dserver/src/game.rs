@@ -875,6 +875,10 @@ pub struct GameTuning {
     // DC-DEFAULT: DSV-34 (proposed) on, 16 units
     pub trace: bool,
     pub trace_slack: f32,
+    /// The linked world models (closed doors, solid plain models) stop a claimed hit as the level does
+    /// (`combat.shot_models = on|off`); off, a claim a model would stop is only logged.
+    // DC-DEFAULT: DSV-758 (proposed) on
+    pub shot_models: bool,
     /// Bounded rewind: a hit point outside the victim's box at its latest position is tested against the victim's
     /// own reported path of the last `rewind_ms` (0 = off; `combat.rewind_ms`). The shooter saw the victim where the
     /// stream showed it, which lags the victim's latest update by the transport, the update interval and the client's
@@ -907,6 +911,10 @@ pub struct GameTuning {
     // DC-DEFAULT: DSV-159 (proposed) 64 units = two stand boxes (2 x 24) plus 16
     pub spawn_occupied_radius: f32,
     pub rng_seed: u64,
+    /// A per-room value mixed into the seed of a room's script draws (`Rand<n>` of the world's statements), so rooms
+    /// started without `-seed` draw differently; 0 keeps the seed's own draws (a given `-seed`, the tests).
+    // DC-DEFAULT: DSV-763 (proposed) the process's start time and its port when no `-seed` is given
+    pub script_salt: u64,
     // DC-DEFAULT: DC-C2S-13 (proposed)
     pub multi_kill_window_ms: u32,
     pub multi_kill_min: u32,
@@ -1019,6 +1027,11 @@ pub struct GameTuning {
     /// no spawn notes).
     // DC-DEFAULT: DSV-63 (proposed; project decision) 1750 ms
     pub spawn_note_ms: u32,
+    /// The extra spawn window of a person (not a bot) in a mode that respawns inside the round, while a bot is in
+    /// the room (`-combat spawn_shield_people_extra_ms=<ms>`, 0 = none): `spawn_note_ms` plus this, at most
+    /// [`SPAWN_FLAG_CLIENT_MS`].
+    // DC-DEFAULT: DSV-749 (OWNER REQUEST 2026-12-08) 1000 ms
+    pub spawn_shield_people_extra_ms: u32,
     /// Pain, fall, head-shot and bounce sounds as tracked sounds (`-combat event_sounds=on|off`).
     // DC-DEFAULT: DSV-64 (proposed) on
     pub event_sounds: bool,
@@ -1078,6 +1091,22 @@ pub const CORPSE_MS: u32 = 15_000;
 // DC-DEFAULT: DSV-63 (proposed)
 pub const SPAWN_NOTE_MS: u32 = 1_750;
 
+/// The extra spawn window of a person over a bot's (DSV-749): the owner asked for "slightly longer"; the 1000 ms is
+/// the coordinator's choice.
+// DC-DEFAULT: DSV-749 (OWNER REQUEST 2026-12-08) 1000 ms
+pub const SPAWN_SHIELD_PEOPLE_EXTRA_MS: u32 = 1_000;
+
+/// A co-op player's spawn window (DSV-768): the respawn panel's own note promises 3 seconds of invulnerability.
+// EVIDENCE: cshell+0xcc7e0 (the respawn wait element loads its note picture from the HUD set's note key); OBSERVED:
+// ROM, the note picture reads "invulnerable for 3 seconds after respawn" (frame of a Cabin Fever run)
+// DC-DEFAULT: DSV-768 (proposed) 3000 ms
+pub const COOP_SPAWN_SHIELD_MS: u32 = 3_000;
+
+/// The time after a start note (0xa6 sub 0x1f) at which a client clears the spawn flag on its own when no end note
+/// came: a person's longer window (DSV-749) stops here, so no client drops the shield before the server does.
+// EVIDENCE: cshell+0x203e20 (the flag cleared when 0xdac ms passed since the start note)
+pub const SPAWN_FLAG_CLIENT_MS: u32 = 3_500;
+
 /// A fire that arrives within this time of the player's spawn does not end its spawn window (DSV-477): it is taken
 /// for a shot that was in flight at the death (one-way latency), not a shot of the new life.
 // DC-DEFAULT: DSV-477 (amendment, proposed) 250 ms
@@ -1096,7 +1125,7 @@ struct SpawnNote {
 /// The `combat.*` keys an operator may set (`-combat key=value[,key=value...]`, later a `[combat]` table of
 /// `server.toml`); every damage multiplier of DSV-30 is one of them.
 // DC-DEFAULT: DSV-30 (proposed) the multipliers are config keys; DSV-34 (proposed) the trace keys
-pub const COMBAT_KEYS: [&str; 43] = [
+pub const COMBAT_KEYS: [&str; 45] = [
     "health_scale",
     "head_factor",
     "body_factor",
@@ -1114,6 +1143,7 @@ pub const COMBAT_KEYS: [&str; 43] = [
     "origin_tolerance",
     "trace",
     "trace_slack",
+    "shot_models",
     "rewind_ms",
     "corpse_ms",
     "blast_inner",
@@ -1124,6 +1154,7 @@ pub const COMBAT_KEYS: [&str; 43] = [
     "hit_continuation",
     "refused_hits",
     "spawn_note_ms",
+    "spawn_shield_people_extra_ms",
     "event_sounds",
     "cone_check",
     "cone_tolerance",
@@ -1202,6 +1233,7 @@ impl GameTuning {
             "origin_tolerance" => self.origin_tolerance = num()?,
             "trace" => self.trace = switch("on", "off")?,
             "trace_slack" => self.trace_slack = num()?,
+            "shot_models" => self.shot_models = switch("on", "off")?,
             "rewind_ms" => {
                 self.rewind_ms = (num()?.round() as u32).min(hits::TRACK_KEEP_MS);
             }
@@ -1230,6 +1262,10 @@ impl GameTuning {
             "spawn_shield" => self.spawn_shield = switch("on", "off")?,
             // DC-DEFAULT: DSV-63 (proposed)
             "spawn_note_ms" => self.spawn_note_ms = num()?.min(3_600_000.0).round() as u32,
+            // DC-DEFAULT: DSV-749 (OWNER REQUEST 2026-12-08)
+            "spawn_shield_people_extra_ms" => {
+                self.spawn_shield_people_extra_ms = num()?.min(3_600_000.0).round() as u32
+            }
             // DC-DEFAULT: DSV-64 (proposed)
             "event_sounds" => self.event_sounds = switch("on", "off")?,
             // DC-DEFAULT: DSV-102 (proposed)
@@ -1329,6 +1365,7 @@ impl Default for GameTuning {
             origin_tolerance: 160.0,
             trace: true,
             trace_slack: 16.0,
+            shot_models: true,
             rewind_ms: 200,
             verbose_hits: false,
             projectile: ProjectileTuning::default(),
@@ -1340,6 +1377,7 @@ impl Default for GameTuning {
             spawn_safe_radius: 512.0,
             spawn_occupied_radius: 64.0,
             rng_seed: 0x0DEC_0BA7_5EED,
+            script_salt: 0,
             multi_kill_window_ms: MULTI_KILL_WINDOW_MS,
             multi_kill_min: MULTI_KILL_MIN,
             stream_budget_bits: 4_000,
@@ -1361,6 +1399,7 @@ impl Default for GameTuning {
             refused_hits_miss: true,
             spawn_shield: true,
             spawn_note_ms: SPAWN_NOTE_MS,
+            spawn_shield_people_extra_ms: SPAWN_SHIELD_PEOPLE_EXTRA_MS,
             event_sounds: true,
             // DC-DEFAULT: DSV-102 (proposed)
             cone_check: crate::cone::ConeMode::Log,
@@ -1891,6 +1930,19 @@ pub struct Game {
     /// The world's plain models and their current (visible, solid) state (DSV-761).
     sight_models: std::sync::Arc<[crate::world::SightModel]>,
     sight_state: Vec<(bool, bool)>,
+    /// The plain models' state at a round's start from the room's plan (DSV-757; empty: the file's flags).
+    sight_start: Vec<(bool, bool)>,
+    /// The sight world's model index of each plain model in it (after the trace world's models), and the (AI slot,
+    /// plain model) pairs already logged this round (DSV-761).
+    sight_index: (usize, Vec<usize>),
+    sight_logged: std::collections::BTreeSet<(usize, usize)>,
+    /// The doors' and switches' models and where each is now (`None`: where the file places it; DSV-756).
+    mover_shapes: std::sync::Arc<[crate::world::MoverShape]>,
+    mover_pose: Vec<Option<MoverPose>>,
+    /// The plain models of the sight world without the level (model `k` = plain model `sight_index.1[k]`; DSV-756).
+    shot_models: Option<std::sync::Arc<dc_sim::CollisionWorld>>,
+    /// The name of the world model that stopped the last shot `shot_effect` traced (DSV-756; logs).
+    last_block_model: Option<Vec<u8>>,
     /// The geometry and the navigation grid of the co-op AI (FT-S11).
     coop_nav: coop::NavSlot,
     /// The surface id of each world polygon (V-SURF-1, DSV-62).
@@ -2032,6 +2084,57 @@ pub fn room_time_secs(v: i64) -> u32 {
     }
 }
 
+/// The entry and exit distances of the ray `o` + t `d` (t in 0..`len`) through the box `lo`..`hi` (slabs, a 1-unit
+/// margin), `None` when it misses.
+/// The box around every model of a collision world (`None` when it has none).
+fn shape_bounds(w: &dc_sim::CollisionWorld) -> Option<([f32; 3], [f32; 3])> {
+    w.models
+        .iter()
+        .map(|m| m.bounds())
+        .fold(None, |acc, (lo, hi)| {
+            let (lo, hi) = (lo.to_array(), hi.to_array());
+            Some(match acc {
+                None => (lo, hi),
+                Some((a, b)) => (
+                    [0, 1, 2].map(|k| a[k].min(lo[k])),
+                    [0, 1, 2].map(|k| b[k].max(hi[k])),
+                ),
+            })
+        })
+}
+
+fn ray_box(o: [f32; 3], d: [f32; 3], len: f32, lo: [f32; 3], hi: [f32; 3]) -> Option<(f32, f32)> {
+    let (mut t0, mut t1) = (0.0f32, len);
+    for k in 0..3 {
+        let (a, b) = (lo[k] - 1.0, hi[k] + 1.0);
+        if d[k].abs() < 1e-9 {
+            if o[k] < a || o[k] > b {
+                return None;
+            }
+            continue;
+        }
+        let (mut u, mut v) = ((a - o[k]) / d[k], (b - o[k]) / d[k]);
+        if u > v {
+            std::mem::swap(&mut u, &mut v);
+        }
+        t0 = t0.max(u);
+        t1 = t1.min(v);
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some((t0, t1))
+}
+
+/// Where a door's or switch's model is now against its place in the file: turned by `rot` (x, y, z, w) about
+/// `pivot`, then moved by `shift` (DSV-756).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoverPose {
+    pub shift: [f32; 3],
+    pub pivot: [f32; 3],
+    pub rot: [f32; 4],
+}
+
 impl Game {
     pub fn new(cfg: GameTuning, world: &WorldInfo, tables: RomTables) -> Self {
         let spawns = world
@@ -2050,6 +2153,13 @@ impl Game {
             sight: None,
             sight_models: world.sight_models.clone(),
             sight_state: Vec::new(),
+            sight_start: Vec::new(),
+            sight_index: (0, Vec::new()),
+            sight_logged: Default::default(),
+            mover_shapes: world.mover_shapes.clone(),
+            mover_pose: vec![None; world.mover_shapes.len()],
+            shot_models: None,
+            last_block_model: None,
             coop_nav: coop::NavSlot::new(world),
             surfaces: world.surfaces.clone(),
             spawns,
@@ -2737,12 +2847,34 @@ impl Game {
 
     /// The world's plain models back to their file state in the co-op AI's sight world (a round reset, DSV-761).
     pub fn reset_sight_models(&mut self) {
-        self.sight_state = self
+        self.sight_state = if self.sight_start.len() == self.sight_models.len() {
+            self.sight_start.clone()
+        } else {
+            self.sight_models
+                .iter()
+                .map(|m| (m.visible, m.solid))
+                .collect()
+        };
+        self.sight_logged.clear();
+        self.rebuild_sight();
+    }
+
+    /// The plain models' state at the start of a round as the room's plan of world objects leaves it (the start
+    /// scripts' visible / solid switches, the mode's own models): `planned` names each created model with its
+    /// (visible, solid); a model it does not name was not created (none of the three flags) and stops nothing.
+    // DC-DEFAULT: DSV-757 (proposed; amends DSV-761, whose start was the file's flags)
+    pub fn set_sight_start(&mut self, planned: &[(Vec<u8>, bool, bool)]) {
+        self.sight_start = self
             .sight_models
             .iter()
-            .map(|m| (m.visible, m.solid))
+            .map(|m| {
+                planned
+                    .iter()
+                    .find(|p| p.0.eq_ignore_ascii_case(&m.name))
+                    .map_or((false, false), |p| (p.1, p.2))
+            })
             .collect();
-        self.rebuild_sight();
+        self.reset_sight_models();
     }
 
     /// A statement made the plain models named `name` visible / invisible, solid / non-solid: the co-op AI's sight
@@ -2764,6 +2896,85 @@ impl Game {
         }
     }
 
+    /// Where the door or switch model `name` is now (DSV-756); the file's place when `pose` is `None`.
+    pub fn set_mover_pose(&mut self, name: &[u8], pose: Option<MoverPose>) {
+        for (m, p) in self.mover_shapes.iter().zip(self.mover_pose.iter_mut()) {
+            if m.name.eq_ignore_ascii_case(name) {
+                *p = pose;
+            }
+        }
+    }
+
+    /// The distance along the unit direction `dir` from `from`, within `len`, to the first linked world model that
+    /// stops a shot, and its name: a plain model solid or ray-hit in its current state (DSV-761's sight world), a
+    /// door's or switch's model where it is now, or a living breakable where it is now (DSV-780). The level is not
+    /// looked at ([`Game::wall_hit_along`] has it).
+    // DC-DEFAULT: DSV-756 (proposed)
+    pub fn model_along(&self, from: [f32; 3], dir: [f32; 3], len: f32) -> Option<(f32, Vec<u8>)> {
+        if !self.cfg.trace || !(len.is_finite() && len > 0.0) || !finite3(from) || !finite3(dir) {
+            return None;
+        }
+        let to = [0, 1, 2].map(|k| from[k] + dir[k] * len);
+        let mut best: Option<(f32, Vec<u8>)> = None;
+        if let Some(s) = self.shot_models.as_ref() {
+            if let Some(h) = s.ray(dc_sim::V3::from_array(from), dc_sim::V3::from_array(to)) {
+                if let Some(&i) = self.sight_index.1.get(h.model as usize) {
+                    best = Some((h.t.clamp(0.0, 1.0) * len, self.sight_models[i].name.clone()));
+                }
+            }
+        }
+        for (m, pose) in self.mover_shapes.iter().zip(&self.mover_pose) {
+            let limit = best.as_ref().map_or(len, |b| b.0);
+            // the ray in the model's file frame
+            let (o, d) = match pose {
+                None => (from, dir),
+                Some(p) => {
+                    let inv = [-p.rot[0], -p.rot[1], -p.rot[2], p.rot[3]];
+                    let rel = [0, 1, 2].map(|k| from[k] - p.shift[k] - p.pivot[k]);
+                    let t = crate::doors::quat_turn(inv, rel);
+                    (
+                        [0, 1, 2].map(|k| p.pivot[k] + t[k]),
+                        crate::doors::quat_turn(inv, dir),
+                    )
+                }
+            };
+            let Some((t0, _)) = ray_box(o, d, limit, m.lo, m.hi) else {
+                continue;
+            };
+            if t0 > limit {
+                continue;
+            }
+            let end = [0, 1, 2].map(|k| o[k] + d[k] * limit);
+            if let Some(h) = m
+                .shape
+                .ray(dc_sim::V3::from_array(o), dc_sim::V3::from_array(end))
+            {
+                best = Some((h.t.clamp(0.0, 1.0) * limit, m.name.clone()));
+            }
+        }
+        // DC-DEFAULT: DSV-780 (proposed) a living breakable (a window pane, a crate, a stage of the lock bars) where it
+        // is now (moved with its door, DSV-743); a broken one stops nothing
+        for b in self.destruct.items.iter().filter(|b| !b.dead) {
+            let limit = best.as_ref().map_or(len, |x| x.0);
+            let Some(shape) = self.destruct.world.shape(&b.name) else {
+                continue;
+            };
+            let o = [0, 1, 2].map(|k| from[k] - b.shift[k]);
+            let Some((lo, hi)) = shape_bounds(shape) else {
+                continue;
+            };
+            match ray_box(o, dir, limit, lo, hi) {
+                Some((t0, _)) if t0 <= limit => {}
+                _ => continue,
+            }
+            let end = [0, 1, 2].map(|k| o[k] + dir[k] * limit);
+            if let Some(h) = shape.ray(dc_sim::V3::from_array(o), dc_sim::V3::from_array(end)) {
+                best = Some((h.t.clamp(0.0, 1.0) * limit, b.name.clone()));
+            }
+        }
+        best
+    }
+
     /// The plain models that stop a ray now (names; tests and logs).
     pub fn sight_blockers(&self) -> Vec<&[u8]> {
         self.sight_models
@@ -2772,6 +2983,28 @@ impl Game {
             .filter(|(m, st)| crate::world::SightModel::blocks(st.0, st.1, m.rayhit))
             .map(|(m, _)| m.name.as_slice())
             .collect()
+    }
+
+    /// The plain model that stops the line `a`..`b` the level leaves clear (its index in the world's plain models).
+    // DC-DEFAULT: DSV-761 (proposed)
+    pub(crate) fn sight_model_between(&self, a: [f32; 3], b: [f32; 3]) -> Option<usize> {
+        let (a, b) = (dc_sim::V3::from_array(a), dc_sim::V3::from_array(b));
+        if self.trace.as_ref().is_some_and(|t| t.ray(a, b).is_some()) {
+            return None;
+        }
+        let hit = self.sight.as_ref()?.ray(a, b)?;
+        let k = (hit.model as usize).checked_sub(self.sight_index.0)?;
+        self.sight_index.1.get(k).copied()
+    }
+
+    /// Logs once a round per AI and plain model that the model stopped the AI's line to a human (DSV-761).
+    pub(crate) fn log_sight_model(&mut self, slot: usize, model: usize, pid: u8) {
+        if self.sight_logged.insert((slot, model)) {
+            let name = String::from_utf8_lossy(&self.sight_models[model].name).into_owned();
+            self.log(format!(
+                "co-op: AI {slot} holds fire: plain model {name} stops its line to client {pid} (DSV-761)"
+            ));
+        }
     }
 
     /// Builds the sight world from the trace world and the plain models that stop a ray in their current state.
@@ -2790,13 +3023,21 @@ impl Game {
             .map(|t| t.models.clone())
             .unwrap_or_default();
         let level = models.len();
-        models.extend(
-            self.sight_models
-                .iter()
-                .zip(&self.sight_state)
-                .filter(|(m, st)| crate::world::SightModel::blocks(st.0, st.1, m.rayhit))
-                .map(|(m, _)| m.model.clone()),
-        );
+        let mut index = Vec::new();
+        for (i, (m, st)) in self.sight_models.iter().zip(&self.sight_state).enumerate() {
+            if crate::world::SightModel::blocks(st.0, st.1, m.rayhit) {
+                models.push(m.model.clone());
+                index.push(i);
+            }
+        }
+        // DSV-756: the same plain models without the level, for the shot trace (the level is traced apart)
+        self.shot_models = (models.len() > level).then(|| {
+            std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(
+                models[level..].to_vec(),
+                &[],
+            ))
+        });
+        self.sight_index = (level, index);
         self.sight = (models.len() > level)
             .then(|| std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(models, &[])));
     }
@@ -3217,6 +3458,10 @@ impl Game {
         // DC-DEFAULT: DSV-322 (proposed) Spy Hunt: kills in the kill column, the points in the mission column
         let (kills, deaths, mission) = if self.is_spy() {
             self.spy_board(p.pid)
+        } else if self.is_infect() {
+            // DC-DEFAULT: DSV-782 (proposed) Quarantine: the points in the mission column (the 2009 source of class 11's
+            // column is untraced; the values are the ROM's ExpAndGPSetting QRT_* keys, our reading)
+            (kills, deaths, [self.qrt_points_of(p.pid), 0, 0])
         } else {
             (kills, deaths, self.flag_mission_of(p.pid))
         };
@@ -3288,6 +3533,8 @@ impl Game {
             self.send_round_start(pid, now, member);
             // DC-DEFAULT: DSV-511 (proposed) Quarantine: the running outbreak countdown to a later player
             self.infect_countdown_to(pid, now);
+            // DSV-782: the basic points of a player who enters play in a running round
+            self.qrt_basic_on_entry(pid);
             // DC-DEFAULT: HS-3 (amendment, proposed) the cases' reservation state to a client that joins later
             self.hisec_introduce(pid);
             return;
@@ -3333,7 +3580,8 @@ impl Game {
         }
         match self.phase {
             RoundPhase::Running { start } if self.rules.round_secs != 0 => {
-                let gone = since(now, start) / 1000;
+                // DSV-767: a stopped mission timer reads the moment it stopped
+                let gone = since(self.coop_clock_now(now), start) / 1000;
                 self.rules.round_secs.saturating_sub(gone).max(1)
             }
             _ => 0,
@@ -3647,6 +3895,7 @@ impl Game {
     }
 
     pub(crate) fn shot_effect(&mut self, pid: u8, f: &crate::up::UpFire) -> Option<f32> {
+        self.last_block_model = None;
         let p = self.players.get(&pid)?;
         let shooter = p.obj;
         let dl = len3(f.dir);
@@ -3674,10 +3923,27 @@ impl Game {
         let wall_first = |w: f32, sky: bool| ((!sky).then_some(0), along(w), sky);
         let (first, to, sky_stop) = match (f.hit, f.shot_end()) {
             (Some((dist, Some(obj))), Some(end)) if !refused => {
-                match self
+                // DC-DEFAULT: DSV-756 (proposed) a linked world model before the claimed hit (a closed door, the lock
+                // bars, a solid plain model) stops the shot as a level wall does
+                let slack = self.cfg.trace_slack;
+                let level = self
                     .wall_hit_along(f.origin, dir, dist)
-                    .filter(|(w, _)| *w + self.cfg.trace_slack < dist)
-                {
+                    .filter(|(w, _)| *w + slack < dist);
+                let mut model = self
+                    .model_along(f.origin, dir, level.map_or(dist, |l| l.0))
+                    .filter(|(w, _)| *w + slack < dist);
+                // DC-DEFAULT: DSV-758 (proposed) with the world models switched off the claim passes and the model
+                // that would have stopped it is logged (the A / B of DSV-756 on one build)
+                if !self.cfg.shot_models {
+                    if let Some((w, n)) = model.take() {
+                        self.log(format!(
+                            "client {pid}: hit claim at {dist:.0} units: world model {} {w:.0} units along would stop it (shot_models off)",
+                            String::from_utf8_lossy(&n)
+                        ));
+                    }
+                }
+                self.last_block_model = model.as_ref().map(|m| m.1.clone());
+                match model.map(|m| (m.0, false)).or(level) {
                     Some((w, sky)) => {
                         blocked = Some(w);
                         wall_first(w, sky)
@@ -4825,6 +5091,10 @@ impl Game {
         // DC-DEFAULT: DSV-472 (proposed) Spy Hunt names its winners per player (the lobby's team rule cannot: the
         // in-match teams are not the lobby's sides) and the agent who uploaded
         let spy = self.is_spy();
+        // DC-DEFAULT: DSV-770 (proposed) a Fire Team mission names every player's verdict too: all humans play one
+        // side, but the lobby seats a room's players on both of its sides (the team rule would mark the second side
+        // lost on a complete mission and won on a failed one)
+        let coop_won = self.is_coop().then_some(u32::from(win == 1));
         let (spy_wins, agent_uid) = if spy {
             self.spy_winner_uids()
         } else {
@@ -4840,6 +5110,8 @@ impl Game {
                         ("win", u32::from(spy_wins.contains(&e.uid))),
                         ("agent", u32::from(agent_uid == Some(e.uid))),
                     ]
+                } else if let Some(w) = coop_won {
+                    vec![("win", w)]
                 } else {
                     Vec::new()
                 };
@@ -4938,7 +5210,7 @@ impl Game {
     // 20261025_002236_tdm4 c6 seq 212 / 615, 815 / 1396; REFERENCE, accepted by the real client
     // DC-DEFAULT: DSV-63 (proposed)
     fn spawn_note_start(&mut self, pid: u8, now: Millis) {
-        let ms = self.cfg.spawn_note_ms;
+        let ms = self.spawn_window_ms(pid);
         let Some(obj) = self
             .players
             .get(&pid)
@@ -4962,6 +5234,32 @@ impl Game {
             due: now.wrapping_add(ms),
             to,
         });
+    }
+
+    /// The spawn window of `pid` (DSV-63's `spawn_note_ms`); DSV-749: a person's is `spawn_shield_people_extra_ms`
+    /// longer (at most [`SPAWN_FLAG_CLIENT_MS`], never shorter than the bots') in a mode that respawns inside the
+    /// round, while at least one bot is in the room. A bot keeps the plain window; so does everyone in a room of
+    /// people only and in the round modes (a death lasts to the round's end there). Bot or person: DSV-674.
+    // DC-DEFAULT: DSV-749 (OWNER REQUEST 2026-12-08: "real players should probably have a slightly longer spawn
+    // sheild in respawn games then the bots")
+    fn spawn_window_ms(&self, pid: u8) -> u32 {
+        let ms = self.cfg.spawn_note_ms;
+        // DC-DEFAULT: DSV-768 (proposed) a co-op player's window is the respawn note's 3 s (AIs are not bots, so
+        // DSV-749's extra never applies in class 5)
+        if ms != 0 && self.rules.mode_class == gs::MODE_COOP {
+            return ms.clamp(COOP_SPAWN_SHIELD_MS, SPAWN_FLAG_CLIENT_MS);
+        }
+        let extra = self.cfg.spawn_shield_people_extra_ms;
+        if ms == 0 || extra == 0 || self.respawn_rule() == RespawnRule::NextRound {
+            return ms;
+        }
+        let Some(p) = self.players.get(&pid) else {
+            return ms;
+        };
+        if record::is_bot(p) || !self.players.values().any(record::is_bot) {
+            return ms;
+        }
+        ms.saturating_add(extra).min(SPAWN_FLAG_CLIENT_MS).max(ms)
     }
 
     /// A client introduced while spawn-note windows are open gets their start notes (unreliable) and joins their
@@ -5022,6 +5320,11 @@ impl Game {
     /// and must not strip the new life's shield; a live shot cannot arrive before the client learnt of the spawn.
     // DC-DEFAULT: DSV-477 (proposed; project decision; amendment: the grace is ours)
     fn end_spawn_note_of(&mut self, pid: u8, now: Millis) {
+        // DC-DEFAULT: DSV-769 (proposed; amends DSV-477 for class 5) a co-op player keeps the respawn note's 3 s
+        // (DSV-768) when it fires: there is no other player to be unfair to
+        if self.rules.mode_class == gs::MODE_COOP {
+            return;
+        }
         let fresh = self.players.get(&pid).is_some_and(|p| {
             p.life != Life::Alive || now.wrapping_sub(p.spawned_at) < SPAWN_FIRE_GRACE_MS
         });
@@ -6538,6 +6841,65 @@ mod tests {
         assert_ne!(g.players[&1].life, Life::Alive);
         let o = g.take_out();
         assert!(!shell_ids(&o, 1).contains(&gs::GS_MATCH_BEGIN));
+    }
+
+    /// DSV-473 (amended): a co-op respawn sends no `GS_MATCH_BEGIN` (no round-start voice at every respawn; the clock
+    /// keeps the 0x44 value it runs from).
+    #[test]
+    fn a_coop_respawn_sends_no_match_begin() {
+        let mut g = Game::new(GameTuning::default(), &world(), tables());
+        let mut room = RoomSettings::default();
+        room.pairs.insert("type".into(), "5".into());
+        room.pairs.insert("time".into(), "600".into());
+        g.set_room(&room);
+        assert_eq!(g.rules.mode_class, gs::MODE_COOP);
+        let e = entry(7, 0, "P");
+        g.note_identified(&e);
+        g.add_player(0, Some(&e), None, 1, [0.0; 3], [0.0; 3], 0);
+        g.on_up(0, Up::PlayerInfo(Box::default()), 10);
+        g.on_up(0, Up::WorldReady, 20);
+        g.tick(100);
+        g.take_out();
+        g.players.get_mut(&0).unwrap().life = Life::Dying { died: 1_000 };
+        g.spawn(0, 8_100);
+        g.respawn_match_begin(0, 8_100);
+        assert_eq!(g.players[&0].life, Life::Alive);
+        let ids = shell_ids(&g.take_out(), 0);
+        assert!(ids.contains(&gs::GS_PLAYER_STATE), "{ids:x?}");
+        assert!(!ids.contains(&gs::GS_MATCH_BEGIN), "{ids:x?}");
+    }
+
+    /// DSV-770: a Fire Team report names every player's verdict, whichever lobby side the room seated him on: all
+    /// won on a complete mission (win 1), all lost on a failed one (win 2).
+    #[test]
+    fn a_coop_report_names_every_players_verdict() {
+        for (win, want) in [(1u8, " win=1 name="), (2, " win=0 name=")] {
+            let mut g = Game::new(GameTuning::default(), &world(), tables());
+            let mut room = RoomSettings::default();
+            room.pairs.insert("type".into(), "5".into());
+            g.set_room(&room);
+            for (pid, uid, side, nick) in [(0, 7, 0, "A"), (1, 8, 1, "B")] {
+                let e = entry(uid, side, nick);
+                g.note_identified(&e);
+                g.add_player(pid, Some(&e), None, 1, [0.0; 3], [0.0; 3], 0);
+            }
+            g.take_out();
+            g.report(win);
+            let pipe: Vec<String> = g
+                .take_out()
+                .into_iter()
+                .filter_map(|x| match x {
+                    GameOut::Pipe(l) => Some(l),
+                    _ => None,
+                })
+                .collect();
+            let players: Vec<&String> = pipe.iter().filter(|l| l.starts_with("@player")).collect();
+            assert_eq!(players.len(), 2, "{pipe:?}");
+            assert!(
+                players.iter().all(|l| l.contains(want)),
+                "win {win}: {pipe:?}"
+            );
+        }
     }
 
     /// DSV-242: plain Search and Destroy (class 2) keeps its sides at half the rounds; the clan class 3 switches.
@@ -8347,6 +8709,117 @@ mod tests {
         assert!(matches!(g.phase(), RoundPhase::Over { win: 2, .. }));
     }
 
+    /// DSV-782: the Quarantine points tally from the room's `qrt` values: basic once at the first round's start,
+    /// infect / infected at a claw, dead / kill at a death, the win values to the winning side at the round's end;
+    /// the 0x6b `v64` carries it.
+    #[test]
+    fn quarantine_points_follow_the_room_values() {
+        use super::infect::{QrtPoints, COUNTDOWN_SECS};
+        assert_eq!(QrtPoints::parse(Some("1,2,3")), QrtPoints::default());
+        let mut g = Game::new(GameTuning::default(), &world(), tables());
+        let mut room = RoomSettings::default();
+        room.pairs.insert("type".into(), "11".into());
+        room.pairs.insert("goal".into(), "2".into());
+        room.pairs.insert("qrt".into(), "20,3,-1,2,0,20,3".into());
+        g.set_room(&room);
+        g.tables.weapons.commands = vec![10, 20, 30];
+        g.tables.weapons.class_ends = vec![1, 2, 3];
+        for (pid, uid, obj) in [(0u8, 7u32, 1u16), (1, 8, 3), (2, 9, 5)] {
+            let e = entry(uid, 0, "P");
+            g.note_identified(&e);
+            g.add_player(pid, Some(&e), None, obj, [0.0; 3], [0.0; 3], 0);
+            g.on_up(pid, Up::PlayerInfo(Box::default()), 10);
+            g.on_up(pid, Up::WorldReady, 20);
+        }
+        g.tick(100);
+        assert!(
+            (0..3).all(|p| g.qrt_points_of(p) == 20),
+            "basic at the first round"
+        );
+        g.tick(100 + COUNTDOWN_SECS * 1000 + 50);
+        g.take_out();
+        let host = *g.infect().infected.iter().next().unwrap();
+        let humans: Vec<u8> = (0..3).filter(|p| *p != host).collect();
+        let t = 30_000;
+        let src = |weapon| super::combat::DamageSource { weapon, dtype: 0 };
+        g.apply_damage(humans[0], Some(host), 50.0, [1.0, 0.0, 0.0], src(30), 2, t);
+        assert_eq!(
+            (g.qrt_points_of(host), g.qrt_points_of(humans[0])),
+            (22, 20)
+        );
+        // the record goes out again with the new value
+        let o = g.take_out();
+        assert!(shell_ids(&o, humans[1]).contains(&gs::GS_PLAYER_INFO));
+        assert_eq!(
+            g.info_of(&g.players[&host], gs::INFO_UPDATE).mission,
+            [22, 0, 0]
+        );
+        g.kill(host, Some(humans[1]), 10, false, t + 100);
+        assert_eq!(
+            (g.qrt_points_of(host), g.qrt_points_of(humans[1])),
+            (21, 23)
+        );
+        g.apply_damage(
+            humans[1],
+            Some(humans[0]),
+            50.0,
+            [1.0, 0.0, 0.0],
+            src(30),
+            2,
+            t + 9000,
+        );
+        assert!(matches!(g.phase(), RoundPhase::Over { win: 2, .. }));
+        // everyone ended on the infected side: +3 each
+        assert_eq!(
+            (
+                g.qrt_points_of(host),
+                g.qrt_points_of(humans[0]),
+                g.qrt_points_of(humans[1])
+            ),
+            (24, 25, 26)
+        );
+    }
+
+    /// DSV-782: a player who enters play in a running Quarantine round takes the basic points then, once: the next
+    /// round's start does not credit him again.
+    #[test]
+    fn quarantine_basic_points_for_a_player_entering_a_running_round() {
+        let mut g = Game::new(GameTuning::default(), &world(), tables());
+        let mut room = RoomSettings::default();
+        room.pairs.insert("type".into(), "11".into());
+        room.pairs.insert("goal".into(), "3".into());
+        room.pairs.insert("qrt".into(), "20,3,-1,2,0,20,3".into());
+        g.set_room(&room);
+        g.tables.weapons.commands = vec![10, 20, 30];
+        g.tables.weapons.class_ends = vec![1, 2, 3];
+        let join = |g: &mut Game, pid: u8, uid: u32, obj: u16, t: u32| {
+            let e = entry(uid, 0, "P");
+            g.note_identified(&e);
+            g.add_player(pid, Some(&e), None, obj, [0.0; 3], [0.0; 3], t);
+            g.on_up(pid, Up::PlayerInfo(Box::default()), t + 10);
+            g.on_up(pid, Up::WorldReady, t + 20);
+        };
+        join(&mut g, 0, 7, 1, 0);
+        join(&mut g, 1, 8, 3, 0);
+        g.tick(100);
+        assert!(matches!(g.phase(), RoundPhase::Running { .. }));
+        assert_eq!([g.qrt_points_of(0), g.qrt_points_of(1)], [20, 20]);
+        // the third player joins the running round
+        join(&mut g, 2, 9, 5, 3_000);
+        g.tick(3_030);
+        assert_eq!(
+            g.qrt_points_of(2),
+            20,
+            "basic when he enters the running round"
+        );
+        g.infect_round_start(4_000, true);
+        assert_eq!(
+            [g.qrt_points_of(0), g.qrt_points_of(1), g.qrt_points_of(2)],
+            [20, 20, 20],
+            "not again at the next round's start"
+        );
+    }
+
     /// A three-player Quarantine room (class 11, `goal` rounds); `ready`: every player is in the world.
     fn quarantine_room(goal: &str, ready: bool) -> Game {
         let mut g = Game::new(GameTuning::default(), &world(), tables());
@@ -9792,7 +10265,11 @@ mod tests {
 
     /// Two players spawned at their team points (-300, 0, 0) and (300, 0, 0).
     fn duel(cfg: GameTuning) -> Game {
-        let mut g = Game::new(cfg, &world(), tables());
+        duel_in(cfg, &world())
+    }
+
+    fn duel_in(cfg: GameTuning, w: &WorldInfo) -> Game {
+        let mut g = Game::new(cfg, w, tables());
         for (pid, uid, team, obj) in [(0u8, 7u32, 0u8, 1u16), (1, 8, 1, 3)] {
             let e = entry(uid, team, "P");
             g.note_identified(&e);
@@ -9900,6 +10377,128 @@ mod tests {
         let f = hit_report(&g, 0, 1, 0.0, None);
         g.on_up(0, Up::Fire(Box::new(f)), 100);
         assert_eq!(g.players[&1].health, 75.0);
+    }
+
+    /// DSV-756 / DSV-758: a closed door's model between the shooter and the victim refuses the claimed hit and names
+    /// itself; with `combat.shot_models = off` the same claim does its damage and the model is only logged.
+    #[test]
+    fn a_door_model_refuses_a_hit_unless_the_world_models_are_off() {
+        use dc_sim::{CollModel, CollisionWorld, ConvexPoly, SURF_SOLID, V3};
+        let door = ConvexPoly::from_corners(
+            vec![
+                V3::new(-150.0, -100.0, 500.0),
+                V3::new(-150.0, 300.0, 500.0),
+                V3::new(-150.0, 300.0, -500.0),
+                V3::new(-150.0, -100.0, -500.0),
+            ],
+            SURF_SOLID,
+        );
+        let mut w = world();
+        w.mover_shapes = vec![crate::world::MoverShape {
+            name: b"Door1".to_vec(),
+            shape: std::sync::Arc::new(CollisionWorld::from_parts(
+                vec![CollModel::from_polys(std::slice::from_ref(&door))],
+                &[],
+            )),
+            lo: [-150.0, -100.0, -500.0],
+            hi: [-150.0, 300.0, 500.0],
+        }]
+        .into();
+        let cfg = GameTuning {
+            move_check: false,
+            ..GameTuning::default()
+        };
+        let mut g = duel_in(cfg.clone(), &w);
+        let f = hit_report(&g, 0, 1, 0.0, None);
+        g.on_up(0, Up::Fire(Box::new(f)), 100);
+        let o = g.take_out();
+        assert_eq!(g.players[&1].health, 100.0, "no damage through the door");
+        assert!(o
+            .iter()
+            .any(|x| matches!(x, GameOut::Log(l) if l.contains("refused (world model Door1"))));
+        let mut g = duel_in(
+            GameTuning {
+                shot_models: false,
+                ..cfg
+            },
+            &w,
+        );
+        let f = hit_report(&g, 0, 1, 0.0, None);
+        g.on_up(0, Up::Fire(Box::new(f)), 100);
+        let o = g.take_out();
+        assert_eq!(g.players[&1].health, 75.0, "off: the hit lands");
+        assert!(o.iter().any(
+            |x| matches!(x, GameOut::Log(l) if l.contains("world model Door1") && l.contains("would stop it"))
+        ));
+    }
+
+    /// DSV-780: a living breakable (a window pane) between the shooter and the victim refuses the claimed hit and
+    /// names itself, where it is now (moved with its door); once it is broken the same claim lands; with
+    /// `combat.shot_models = off` it is only logged.
+    #[test]
+    fn a_living_pane_refuses_a_hit_and_a_broken_one_does_not() {
+        use dc_sim::{CollModel, CollisionWorld, ConvexPoly, SURF_SOLID, V3};
+        let pane = ConvexPoly::from_corners(
+            vec![
+                V3::new(-150.0, -100.0, 500.0),
+                V3::new(-150.0, 300.0, 500.0),
+                V3::new(-150.0, 300.0, -500.0),
+                V3::new(-150.0, -100.0, -500.0),
+            ],
+            SURF_SOLID,
+        );
+        let mut w = world();
+        w.destructibles.breakables = vec![crate::destructibles::BreakableInfo {
+            name: b"Pane1".to_vec(),
+            hit_points: 10.0,
+            death: Vec::new(),
+            skipped: 0,
+            script: Vec::new(),
+        }];
+        w.destructibles.shapes = vec![(
+            b"pane1".to_vec(),
+            std::sync::Arc::new(CollisionWorld::from_parts(
+                vec![CollModel::from_polys(std::slice::from_ref(&pane))],
+                &[],
+            )),
+        )];
+        let cfg = GameTuning {
+            move_check: false,
+            ..GameTuning::default()
+        };
+        let shoot = |g: &mut Game, at: u32| {
+            let f = hit_report(g, 0, 1, 0.0, None);
+            g.on_up(0, Up::Fire(Box::new(f)), at);
+            g.take_out()
+        };
+        let mut g = duel_in(cfg.clone(), &w);
+        g.bind_breakables(&[(40, b"Pane1".to_vec(), [-150.0, 100.0, 0.0])]);
+        let o = shoot(&mut g, 100);
+        assert_eq!(g.players[&1].health, 100.0, "no damage through the pane");
+        assert!(o
+            .iter()
+            .any(|x| matches!(x, GameOut::Log(l) if l.contains("refused (world model Pane1"))));
+        // moved off the line with its door (DSV-743): the claim lands
+        g.shift_breakables(b"pane1", [0.0, 0.0, 2000.0]);
+        shoot(&mut g, 200);
+        assert_eq!(g.players[&1].health, 75.0, "moved away");
+        g.shift_breakables(b"pane1", [0.0; 3]);
+        // broken: the claim lands
+        g.destruct.items[0].dead = true;
+        shoot(&mut g, 300);
+        assert_eq!(g.players[&1].health, 50.0, "broken");
+        // switched off: logged, the hit lands
+        let mut g = duel_in(
+            GameTuning {
+                shot_models: false,
+                ..cfg
+            },
+            &w,
+        );
+        g.bind_breakables(&[(40, b"Pane1".to_vec(), [-150.0, 100.0, 0.0])]);
+        let o = shoot(&mut g, 100);
+        assert_eq!(g.players[&1].health, 75.0, "off: the hit lands");
+        assert!(o.iter().any(|x| matches!(x, GameOut::Log(l) if l.contains("world model Pane1") && l.contains("would stop it"))));
     }
 
     /// MAP-24: a shot whose first solid is a sky face (surface flag 0x10) is refused like any wall but its effect is
@@ -14237,5 +14836,122 @@ S0 = \"B\"
             g.players[&0].life == Life::Alive && own < area.damage * scale,
             "own {own}"
         );
+    }
+}
+
+#[cfg(test)]
+mod mover_tests {
+    use super::*;
+    use dc_sim::{ConvexPoly, SURF_SOLID, V3};
+
+    /// A box's six faces (outward, counter-clockwise from outside).
+    fn box_faces(a: V3, b: V3) -> Vec<ConvexPoly> {
+        let c = |x: f32, y: f32, z: f32| V3::new(x, y, z);
+        let f = |v: Vec<V3>| ConvexPoly::from_corners(v, SURF_SOLID);
+        vec![
+            f(vec![
+                c(a.x, b.y, a.z),
+                c(a.x, b.y, b.z),
+                c(b.x, b.y, b.z),
+                c(b.x, b.y, a.z),
+            ]),
+            f(vec![
+                c(a.x, a.y, a.z),
+                c(b.x, a.y, a.z),
+                c(b.x, a.y, b.z),
+                c(a.x, a.y, b.z),
+            ]),
+            f(vec![
+                c(a.x, a.y, a.z),
+                c(a.x, a.y, b.z),
+                c(a.x, b.y, b.z),
+                c(a.x, b.y, a.z),
+            ]),
+            f(vec![
+                c(b.x, a.y, a.z),
+                c(b.x, b.y, a.z),
+                c(b.x, b.y, b.z),
+                c(b.x, a.y, b.z),
+            ]),
+            f(vec![
+                c(a.x, a.y, a.z),
+                c(a.x, b.y, a.z),
+                c(b.x, b.y, a.z),
+                c(b.x, a.y, a.z),
+            ]),
+            f(vec![
+                c(a.x, a.y, b.z),
+                c(b.x, a.y, b.z),
+                c(b.x, b.y, b.z),
+                c(a.x, b.y, b.z),
+            ]),
+        ]
+    }
+
+    /// DSV-756: a door's model stops a shot where the door is now: closed it stops a ray through its middle, slid
+    /// its width aside the ray passes, turned a quarter about its hinge it stops a ray along its new place only.
+    #[test]
+    fn a_door_model_stops_a_shot_where_the_door_is_now() {
+        let mut w = crate::world::world_from_bytes(
+            &crate::world::synthetic_world_bytes(),
+            "Worlds\\S.dat",
+            "S",
+        )
+        .unwrap();
+        // a door 100 wide (x 0..100), 4 thick (z -2..2), 100 high
+        let (lo, hi) = (V3::new(0.0, 0.0, -2.0), V3::new(100.0, 100.0, 2.0));
+        let model = dc_sim::CollModel::from_polys(&box_faces(lo, hi));
+        w.mover_shapes = vec![crate::world::MoverShape {
+            name: b"Door1".to_vec(),
+            shape: std::sync::Arc::new(dc_sim::CollisionWorld::from_parts(vec![model], &[])),
+            lo: lo.to_array(),
+            hi: hi.to_array(),
+        }]
+        .into();
+        w.trace = None;
+        let mut g = Game::new(GameTuning::default(), &w, RomTables::default());
+        let through = |g: &Game| g.model_along([50.0, 50.0, -50.0], [0.0, 0.0, 1.0], 100.0);
+        let (d, name) = through(&g).expect("the closed door stops the shot");
+        assert!((d - 48.0).abs() < 0.5, "{d}");
+        assert_eq!(name, b"Door1");
+        // short of the door: nothing
+        assert!(g
+            .model_along([50.0, 50.0, -50.0], [0.0, 0.0, 1.0], 40.0)
+            .is_none());
+        // slid open by its width
+        g.set_mover_pose(
+            b"DOOR1",
+            Some(MoverPose {
+                shift: [100.0, 0.0, 0.0],
+                pivot: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+            }),
+        );
+        assert!(through(&g).is_none(), "open: the shot passes");
+        assert!(
+            g.model_along([150.0, 50.0, -50.0], [0.0, 0.0, 1.0], 100.0)
+                .is_some(),
+            "the door where it slid to"
+        );
+        // turned a quarter about the hinge at x 0 (about +y): the door now runs along z 0..-100... or +100
+        let q = crate::doors::axis_angle_quat([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2);
+        g.set_mover_pose(
+            b"door1",
+            Some(MoverPose {
+                shift: [0.0; 3],
+                pivot: [0.0, 0.0, 0.0],
+                rot: q,
+            }),
+        );
+        assert!(through(&g).is_none(), "turned away: the old place is clear");
+        let tip = crate::doors::quat_turn(q, [50.0, 50.0, 0.0]);
+        let hit = g.model_along([tip[0] - 50.0, 50.0, tip[2]], [1.0, 0.0, 0.0], 100.0);
+        assert!(
+            hit.as_ref().is_some_and(|h| (h.0 - 48.0).abs() < 0.5),
+            "{hit:?}"
+        );
+        // back to the file's place
+        g.set_mover_pose(b"Door1", None);
+        assert!(through(&g).is_some());
     }
 }

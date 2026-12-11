@@ -59,8 +59,32 @@ dc-botclient swarm list | stop
   while it hits (BOT-242..244); it sprints on its walks (BOT-245) and walks quietly only near an enemy it just
   heard (BOT-246). It takes its time over the first shot at a foe who has not seen it and fires sooner at one
   who aims at it or hits it (BOT-248); its view is loose between bursts and on the foe when it fires (BOT-249).
+  In Quarantine an infected swings its claws at a human in front of it without aiming a crosshair (BOT-251),
+  hears a shot out to the gun's own sound radius (BOT-252) and knows humans only from what it saw or heard and
+  the places humans hold (BOT-253). It reads the lift's lock boxes and bars (BOT-255); an infected claws
+  the bars of a locked lift (BOT-256), a human locks it when infected come (BOT-257) and infected come from different
+  sides (BOT-258). It keeps the foe it picked and answers the one shooting it (BOT-259), strafes only where it
+  makes way (BOT-260), crouches less and hops more in a fight (BOT-261), runs with the knife on quiet ways (BOT-262),
+  aims at the body at every level (BOT-263) and shoots a foe met in its crosshair without the settle (BOT-264).
+  It aims lower at the low and middle levels (BOT-265), fires longer bursts (BOT-266) and fewer crouched shots (BOT-267),
+  and posts for a lift lock's room stand on the box's floor (BOT-268). It sees any part of a foe (BOT-269), fires with the
+  crosshair on his body (BOT-270), takes a foe in sight while the kept one is hidden (BOT-271), steps its aim and starts
+  a burst on the body only (BOT-272), pulls the recoil climb down (BOT-275) and ends a burst when the crosshair climbs
+  over the body (BOT-276). It sees and aims at a foe's side past a post (BOT-277) and starts a burst a little wider of
+  its aim point (BOT-279). It sees a foe at the places the server's sight set takes (BOT-280) and starts a burst
+  with the crosshair on the body's height within the people's spread across (BOT-281).
+  Every bot's grid has gap jumps the movement code clears (BOT-273), and wider ones a bot jumps with the knife out when
+  no fight is on (BOT-278); a way that ends short tries the gap jumps near its end at once (BOT-282). The human
+  style presses a lock box from the server's reach of it (BOT-283); a way short of a lock box is not walked on by
+  the greedy way-finder, and a `lock_why` event says why a human at a box does or does not press (BOT-285).
+  With a target the human style's view stays where its hand aims while its legs follow the way (BOT-287).
+  Standing on a slow target its hand holds still, and a flick is one move with no swing back, as people's (BOT-288,
+  BOT-290). With the knife out and no target its running jumps on a straight way chain, the next within the
+  people's 400 ms of landing (BOT-292, BOT-293). Near a cover spot or a hunt goal a body held by a wall has
+  arrived (BOT-296), and a fight's strafe goes only to a side with room for it (BOT-297).
   `--style classic`, the default, is the bot as it was before them. A single bot started by hand
   (`dc-botclient --lobby ...`) takes the same option.
+  Both styles test a shot line as the server traces a shot: a ray, ray-hit models included (BOT-289).
 - `DC_SERVER_FINGERPRINT` pins the lobby's certificate. Otherwise the first one seen is remembered in the client's own
   `known_servers.txt`.
 

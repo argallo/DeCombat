@@ -4,7 +4,7 @@
 //! tick rates. The world is the synthetic one with made-up spawn points and team names (no ROM content).
 
 use dc_dserver::game::hits::{HitCounters, HitVerdict};
-use dc_dserver::game::{GameTuning, StartOrder, SPAWN_NOTE_MS};
+use dc_dserver::game::{GameTuning, StartOrder, SPAWN_NOTE_MS, SPAWN_SHIELD_PEOPLE_EXTRA_MS};
 use dc_dserver::rom_tables::{RomTables, TeamNames};
 use dc_dserver::session::{Output, Server, ServerTuning, Step};
 use dc_dserver::synth_client::{ClientState, SynthClient, SynthConfig, View};
@@ -2260,6 +2260,68 @@ fn coop_ai_created_hit_killed_hidden_and_reused() {
         "{:?}",
         net.c(0).seen.errors
     );
+}
+
+/// DSV-768: a co-op player's spawn window is 3 s (the respawn note's promise) and an AI shot inside it is drawn as a
+/// miss and hurts nothing; the first hit lands after the end note. DSV-769: firing inside it does not end it.
+#[test]
+fn coop_spawn_shield_holds_ai_shots_for_three_seconds() {
+    use dc_dserver::game::coop::CoopTuning;
+    let cfg = coop_cfg(CoopTuning {
+        max_alive: 1,
+        waves: 1,
+        lives: Some(5),
+        first_wave_ms: 300,
+        hit_chance: [1.0; 3],
+        fire_ms: 100,
+        shot_range: 4000.0,
+        default_damage: 5.0,
+        ..CoopTuning::default()
+    });
+    let mut net = coop_net(cfg, COOP_ROOM);
+    coop_add(&mut net, 1, "Dave");
+    // DSV-769: Dave fires (misses) every 200 ms from 400 ms after his spawn note; in class 5 that does not end the
+    // window
+    assert!(net.run_until(20_000, |n| n
+        .c(0)
+        .seen
+        .spawn_notes
+        .iter()
+        .any(|x| x.2 == 0x1f)));
+    let mut fired = 0;
+    while net.c(0).seen.damage.is_empty() && net.now < 40_000 {
+        net.run_for(200);
+        net.cm(0).fire_at_point(0, [10_000.0, 0.0, 10_000.0], false);
+        fired += 1;
+    }
+    assert!(fired > 5 && !net.c(0).seen.damage.is_empty());
+    let s = &net.c(0).seen;
+    let start = s
+        .spawn_notes
+        .iter()
+        .find(|n| n.2 == 0x1f)
+        .expect("start note")
+        .0;
+    let end = s
+        .spawn_notes
+        .iter()
+        .find(|n| n.2 == 0x25)
+        .expect("end note")
+        .0;
+    let window = end - start;
+    assert!((2_900..=3_100).contains(&window), "window {window} ms");
+    let shots = s
+        .effects
+        .iter()
+        .filter(|e| e.1 == 6 && e.0 >= start && e.0 < end)
+        .count();
+    assert!(shots > 0, "the AI fired inside the window");
+    let first_hit = s.damage[0].0;
+    assert!(
+        first_hit + 100 >= end,
+        "first hit at {first_hit}, window end {end}"
+    );
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
 }
 
 /// FT-L1 / FIRETEAM_2009.md §2.3: with 2 lives, the first death sends 0xd7 sub 2 [1][1] before 0x67 state 2 (the
@@ -6086,6 +6148,99 @@ fn first_shot_ends_the_spawn_shield() {
     );
     net.shoot(0, 1, 1, [0.0; 3]);
     assert_eq!(net.c(1).seen.damage.len(), 1, "Dave hits Erin back");
+}
+
+/// DSV-749 (owner request 2026-12-08): in a mode that respawns inside the round, a person's spawn window (the
+/// shield of DSV-156 and the notes the clients get) is `spawn_shield_people_extra_ms` longer than a bot's while a bot
+/// is in the room; in a room of people only, and in a round mode, everyone keeps `spawn_note_ms`.
+#[test]
+fn people_get_a_longer_spawn_shield_than_bots_in_respawn_modes() {
+    // (room line, second player, Dave's window, the second player's window)
+    let people = SPAWN_NOTE_MS + SPAWN_SHIELD_PEOPLE_EXTRA_MS;
+    let cases = [
+        (
+            "room key=TDM type=1 goal=20 ff=0 time=0",
+            "pcbot1",
+            people,
+            SPAWN_NOTE_MS,
+        ),
+        (
+            "room key=TDM type=1 goal=20 ff=0 time=0",
+            "Big Erin",
+            SPAWN_NOTE_MS,
+            SPAWN_NOTE_MS,
+        ),
+        (
+            "room key=TMM type=2 goal=3 ff=0 time=300",
+            "pcbot1",
+            SPAWN_NOTE_MS,
+            SPAWN_NOTE_MS,
+        ),
+    ];
+    assert!(
+        people <= 3_500,
+        "the clients clear the flag 3500 ms after the start note on their own"
+    );
+    for (line, other, want_dave, want_other) in cases {
+        let cfg = ServerTuning {
+            game: GameTuning {
+                default_loadout: vec![3, 4],
+                ..GameTuning::default()
+            },
+            ..ServerTuning::default()
+        };
+        let mut net = Net::with(cfg, character_tables(), line);
+        // the bot's roster line (the person rows are Net's own); bot or person by the name rule, DSV-674
+        assert!(net.server.handle_line(0, "user 9 4 56 1 0 pcbot1"));
+        net.server.insert_rig("BODY\\b.ltb", rig());
+        net.add(1, "Dave", 0.0);
+        net.add(2, other, 0.0);
+        assert!(
+            net.run_until(20_000, |n| n.c(0).life_state() == 1
+                && n.c(1).life_state() == 1),
+            "{line} with {other}: both alive"
+        );
+        if want_dave > want_other {
+            // the server holds it as long: past the bot's window and inside Dave's, the bot's shot does nothing;
+            // after Dave's end note it hits (the bot's own shot ends no window of Dave's, DSV-477)
+            net.run_for(SPAWN_NOTE_MS + SPAWN_SHIELD_PEOPLE_EXTRA_MS / 2);
+            net.shoot(1, 0, 1, [0.0; 3]);
+            assert!(net.c(0).seen.damage.is_empty(), "Dave is still shielded");
+            net.run_for(SPAWN_SHIELD_PEOPLE_EXTRA_MS);
+            net.shoot(1, 0, 1, [0.0; 3]);
+            assert_eq!(
+                net.c(0).seen.damage.len(),
+                1,
+                "Dave is hit after his window"
+            );
+        }
+        net.run_for(4_000);
+        let window = |n: &Net, viewer: usize, o: u16| -> u32 {
+            let notes: Vec<(u32, u8)> = n
+                .c(viewer)
+                .seen
+                .spawn_notes
+                .iter()
+                .filter(|x| x.1 == o)
+                .map(|x| (x.0, x.2))
+                .collect();
+            assert_eq!(
+                notes.iter().map(|x| x.1).collect::<Vec<_>>(),
+                vec![0x1f, 0x25],
+                "{line} {other}: {notes:?}"
+            );
+            notes[1].0 - notes[0].0
+        };
+        for viewer in 0..2 {
+            for (o, want) in [(net.obj(0), want_dave), (net.obj(1), want_other)] {
+                let d = window(&net, viewer, o);
+                assert!(
+                    (want..=want + 60).contains(&d),
+                    "{line} with {other}, client {viewer}, object {o}: window {d} ms, want {want}"
+                );
+            }
+        }
+    }
 }
 
 /// Knife tables in the ROM key shape (made-up ids; the values of the user's knife row: `Range` 105, `InstDamage` 45,

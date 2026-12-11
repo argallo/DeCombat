@@ -190,6 +190,10 @@ pub fn on_points(s: &mut HudState, pid: u32, gained: u32, total: u32, record: bo
             s.coop_rows.entry(p).or_default().total = total;
         }
     }
+    // CLI-1981: sub 1 and sub 3 both write the board row's play points
+    if let Ok(p) = u8::try_from(pid) {
+        s.coop_rows.entry(p).or_default().play_points = total;
+    }
     if s.own_pid.map(u32::from) != Some(pid) {
         return;
     }

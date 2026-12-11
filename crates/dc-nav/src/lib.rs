@@ -18,6 +18,12 @@ pub mod testworld;
 /// Lattice step, units.
 // DC-DEFAULT: BOT-93 (proposed) 48 units (a body is 32 wide)
 pub const STEP: f32 = 48.0;
+
+/// BOT-282: how near (flat, and in height) a partial way's end or the goal a node's queued gap jumps are tried at
+/// once ([`NavGrid::leap_near`]).
+// DC-DEFAULT: BOT-282 (proposed) 3 lattice steps, 2 steps up or down
+pub const LEAP_NEAR: f32 = 3.0 * STEP;
+pub const LEAP_NEAR_RISE: f32 = 2.0 * STEP_UP;
 /// How high a link may climb (the mover's step height, MOVEMENT_2009.md §2 STEP_HEIGHT 30).
 pub const STEP_UP: f32 = 30.0;
 /// How far a link may drop (a walk down stairs or a ledge the mover takes without harm).
@@ -110,6 +116,56 @@ pub const JUMP_COST: f32 = 96.0;
 // DC-DEFAULT: BOT-139 (proposed) 285 units, 4 places
 pub const JUMP_RUN: f32 = 285.0;
 pub const JUMP_RUN_SAMPLES: u32 = 4;
+
+/// BOT-273: a gap jump (a running jump over a gap in the floor, landing no higher than a step above the take-off)
+/// lands at most this many lattice steps from its take-off node. A running jump at the rifle's speed (219 units/s)
+/// flies 0.6 s, 131 units, and the body rests on either rim by its half width: a gap of about 160 at most, with the
+/// take-off node up to a lattice step short of the near rim and the landing node a step past the far one.
+// DC-DEFAULT: BOT-273 (proposed) 5 lattice steps (240 units)
+pub const LEAP_STEPS: i32 = 5;
+/// BOT-273: the follower jumps when the floor ends this near ahead of its centre (its jump at the rim).
+// DC-DEFAULT: BOT-273 (proposed) 12 units
+pub const LEAP_EDGE: f32 = 12.0;
+/// BOT-273: the take-offs the grid's test of a gap jump must land from, each: the floor's end this near ahead of the
+/// body's centre (negative: behind it, the body over the rim by less than its half width, 16). The follower asks
+/// every 50 ms (11 units at run speed) and jumps once the rim lies within [`LEAP_EDGE`]; the jump is taken at the
+/// mover's next step (up to 4 units on), so its take-off lies anywhere between these. A gap only one of them clears
+/// is no way (with one take-off at 12 a follower fell short into Two Towers' water).
+// DC-DEFAULT: BOT-273 (proposed) 12 and -3 units
+pub const LEAP_TAKEOFFS: [f32; 2] = [LEAP_EDGE, -3.0];
+/// BOT-273: the grid's test of a gap jump also runs it toward places this far to either side of the landing node (the
+/// follower's heading at the rim differs by a few degrees): a landing on a beam narrower than that is no way (a
+/// follower fell off a pipe on Gray Hammer it leapt onto at a slant).
+// DC-DEFAULT: BOT-273 (proposed) 6 units
+pub const LEAP_SIDES: [f32; 3] = [0.0, 6.0, -6.0];
+/// BOT-273: how far above its take-off node a body on a gap jump's leg may be (the flight's top, about 50).
+pub const LEAP_RISE: f32 = 60.0;
+/// BOT-273: how far below its take-off node a body on a gap jump's leg may be (a body lower down is not at the rim
+/// but on a lower floor or sliding off a slope: the session's walk guard keeps it; on Two Towers a body 20 below the
+/// take-off walked unguarded into the water).
+pub const LEAP_LOW: f32 = 8.0;
+/// BOT-273: the speed penalty the grid's test of a gap jump runs the body at (the bots' rifle, 0.23: run speed 219),
+/// and how long the run lasts at most (from rest at the take-off node: the run-up, the flight, the landing).
+// DC-DEFAULT: BOT-273 (proposed) 0.25, 2.5 s (a run-up of 72, a gap jump of 5 lattice steps: 1.5 s at run speed)
+pub const LEAP_PENALTY: f32 = 0.25;
+pub const LEAP_SECS: f32 = 2.5;
+/// BOT-273: the run-up of the grid's test of a gap jump: the body starts from rest this far behind the take-off node
+/// (where the floor there is level with it; the follower comes along its way).
+// DC-DEFAULT: BOT-273 (proposed) 72 units (a lattice step and a half)
+pub const LEAP_RUNUP: f32 = STEP * 1.5;
+/// BOT-273: the body down on the far side of a gap jump has made it once it walks this near the landing node.
+// DC-DEFAULT: BOT-273 (proposed) 16 units
+pub const LEAP_REACHED: f32 = 16.0;
+/// BOT-273: how far beside the lattice line a gap jump's landing is tried (units, in this order).
+// DC-DEFAULT: BOT-273 (proposed) 0, 16 to either side
+pub const LEAP_ASIDE: [f32; 3] = [0.0, 16.0, -16.0];
+/// BOT-278: a gap jump the body makes only with the knife in hand (a melee weapon's `MovePenalty` is 0: run speed 285
+/// against the rifle's 219): tried where the rifle-speed test of BOT-273 fails, with the same proof (every take-off of
+/// the follower's spread, the side margin, a survivable fall short of it) at this penalty. Its link carries a flag: a
+/// way takes it only for a grid whose body can draw a knife ([`NavGrid::set_knife`]); people cross Overdose's pit to
+/// room 2's lock box with the knife out.
+// DC-DEFAULT: BOT-278 (proposed) penalty 0 (the knife row's)
+pub const KNIFE_LEAP_PENALTY: f32 = 0.0;
 /// BOT-139: a partial search whose goal node lies far from its goal looks at no more places than this in all.
 // DC-DEFAULT: BOT-139 (proposed) 3000 places
 pub const FAR_CLOSED: usize = 3000;
@@ -210,6 +266,19 @@ pub struct NavGrid {
     /// BOT-132: the links that take a jump up (from, to), and whether the last step probed was one.
     jumps: HashSet<(Key, Key)>,
     last_jump: bool,
+    /// BOT-273: the links that take a gap jump (from, to).
+    leaps: HashSet<(Key, Key)>,
+    /// BOT-278: of those, the ones made only with the knife in hand, and whether ways may take them.
+    knife_leaps: HashSet<(Key, Key)>,
+    knife: bool,
+    /// BOT-273: gap jumps are sought (off for [`Self::dead_end`]'s small grids: a dead end is a part with no walk off,
+    /// and the jumps' probes would spend its budget before the part closes).
+    leaping: bool,
+    /// BOT-273: the grid's build option for a follower that jumps gaps ([`Self::with_gap_jumps`]); off unless the
+    /// caller asks.
+    gap_jumps: bool,
+    /// BOT-273: the gap jumps to try (node, lattice direction) once the frontier is grown.
+    leap_queue: VecDeque<(Key, i32, i32)>,
     /// BOT-132: the ladders' foot and top places (and, once they joined the grid, the keys of the nodes that stand for
     /// the two ends, BOT-197), and the ladder links.
     ladders: Vec<(V3, V3, Option<[Key; 2]>)>,
@@ -277,6 +346,12 @@ impl NavGrid {
             )),
             jumps: HashSet::new(),
             last_jump: false,
+            leaps: HashSet::new(),
+            knife_leaps: HashSet::new(),
+            knife: false,
+            leaping: true,
+            gap_jumps: false,
+            leap_queue: VecDeque::new(),
             ladders: Vec::new(),
             climbs: HashSet::new(),
             nodes: HashMap::new(),
@@ -302,6 +377,14 @@ impl NavGrid {
     pub fn without_pits(mut self) -> Self {
         self.pits = false;
         self.escape = None;
+        self
+    }
+
+    /// BOT-273: the grid with gap jumps (links over a gap the movement code clears with a running jump). Only for a
+    /// follower that takes them (the bots' `Follower::stuck` jumps at the rim); a walker that does not jump walks such
+    /// a link off the rim (the server's co-op AI stood stuck in a pit on a ROM world).
+    pub fn with_gap_jumps(mut self) -> Self {
+        self.gap_jumps = true;
         self
     }
 
@@ -614,6 +697,278 @@ impl NavGrid {
                 .is_some_and(|h| h.t < 0.999)
     }
 
+    /// BOT-273: the landing of a gap jump from the standing place `from` along the lattice direction (`dx`, `dz`):
+    /// where the body fits a lattice step ahead at its height and finds no floor within [`STEP_DOWN`] below (a gap,
+    /// not a wall), the nearest standing place 2..=[`LEAP_STEPS`] lattice steps on at most [`STEP_UP`] above
+    /// `from`, with room for the body ([`Self::has_room`]), that the movement code's run from rest at `from` reaches
+    /// with a jump at the rim ([`Self::leap_run`]). Before, the grid had walks, drops and jumps up only: a strip whose
+    /// floor has a pit across it (Overdose's upper walk by the lift rooms) ended at the pit, which people jump.
+    // DC-DEFAULT: BOT-273 (proposed)
+    fn leap(&mut self, from: V3, dx: i32, dz: i32) -> Option<(V3, bool)> {
+        let l = ((dx * dx + dz * dz) as f32).sqrt();
+        let (ux, uz) = (dx as f32 / l, dz as f32 / l);
+        let ahead = |k: f32| V3::new(from.x + ux * STEP * k, from.y, from.z + uz * STEP * k);
+        let q1 = ahead(1.0);
+        self.probes += 1;
+        if self
+            .world
+            .overlaps(&self.shape, V3::new(q1.x, q1.y + STEP_UP * 0.5, q1.z))
+        {
+            return None;
+        }
+        let drop = self.dims[1] + STEP_UP;
+        // (first, cheaply: floor within a step of the body's height somewhere 2..LEAP_STEPS lattice steps on, on the
+        // line or at the widest of the places beside it; most rims have none: a drop, a ledge over a lower floor)
+        let mut floor = false;
+        'far: for k in 2..=LEAP_STEPS {
+            let q = ahead(k as f32);
+            // (beside the line at every other step only)
+            let offs: &[f32] = if k % 2 == 1 {
+                &[0.0, 24.0, -24.0]
+            } else {
+                &[0.0]
+            };
+            for &off in offs {
+                let a = V3::new(q.x - uz * off, q.y + STEP_UP, q.z + ux * off);
+                self.probes += 1;
+                if self
+                    .world
+                    .ray(a, V3::new(a.x, from.y - drop, a.z))
+                    .is_some_and(|h| h.t < 0.999)
+                {
+                    floor = true;
+                    break 'far;
+                }
+            }
+        }
+        if !floor {
+            return None;
+        }
+        // the landing on the line, else beside it (a gap crossed at a slant: a post on one rim)
+        'off: for off in LEAP_ASIDE {
+            let mut gap = false;
+            for k in 1..=LEAP_STEPS {
+                // a gap on the way there: a place every third of a step with no floor a step under the body
+                let mut fell = false;
+                for j in 0..3 {
+                    let t = (k - 1) as f32 + (j + 1) as f32 / 3.0;
+                    let a = ahead(t);
+                    let a = V3::new(
+                        a.x - uz * off * t / k as f32,
+                        a.y,
+                        a.z + ux * off * t / k as f32,
+                    );
+                    self.probes += 1;
+                    let open = self
+                        .world
+                        .ray(a, V3::new(a.x, a.y - drop, a.z))
+                        .is_none_or(|h| h.t >= 0.999);
+                    // a jump that falls short must leave the body alive: no gap over a kill volume, the void or
+                    // a fall of more than ESCAPE_DROP (Two Towers' water: a bot died there short of a jump); tried
+                    // at the first open place of each step
+                    if open && !fell {
+                        fell = true;
+                        if !self.survives_fall(a) {
+                            continue 'off;
+                        }
+                    }
+                    gap |= open;
+                }
+                if !gap {
+                    continue;
+                }
+                let q = ahead(k as f32);
+                let Some(at) = self.stand(V3::new(q.x - uz * off, q.y, q.z + ux * off)) else {
+                    continue;
+                };
+                // (the nearest far rim only: a farther one is a longer flight from the same run)
+                if at.y - from.y <= STEP_UP && self.has_room(at) {
+                    if self.leap_run(from, at, LEAP_PENALTY) {
+                        return Some((at, false));
+                    }
+                    // BOT-278: else with the knife in hand
+                    if self.leap_run(from, at, KNIFE_LEAP_PENALTY) {
+                        return Some((at, true));
+                    }
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    /// BOT-273: whether the body falling from `a` (its standing height) lands alive: on a floor at most
+    /// [`ESCAPE_DROP`] lower, out of the kill volumes.
+    fn survives_fall(&mut self, a: V3) -> bool {
+        let low = V3::new(a.x, a.y - ESCAPE_DROP, a.z);
+        self.probes += 1;
+        let Some(h) = self.world.sweep(&self.shape, a, low) else {
+            return false;
+        };
+        if h.t >= 0.999 {
+            return false;
+        }
+        let at = a + (low - a) * h.t;
+        !self
+            .kill
+            .iter()
+            .any(|v| v.touches(&self.shape, at) || v.touches(&self.shape, a + (at - a) * 0.5))
+    }
+
+    /// BOT-273: whether the body (the movement code at 60 steps a second, run speed less [`LEAP_PENALTY`]) running
+    /// from rest at the standing place `from` toward `to`, jumping at each of [`LEAP_TAKEOFFS`] (the floor's end ahead of
+    /// its centre, lands within half a lattice step of `to`'s line short of it or beyond it, at most a step from
+    /// `to`'s height, without falling more than a step below the lower of the two on the way.
+    /// BOT-278: `penalty` the held weapon's ([`LEAP_PENALTY`] the rifle's, [`KNIFE_LEAP_PENALTY`] the knife's).
+    fn leap_run(&mut self, from: V3, to: V3, penalty: f32) -> bool {
+        let d = flat(from, to).max(1.0);
+        let (nx, nz) = (-(to.z - from.z) / d, (to.x - from.x) / d);
+        LEAP_SIDES.iter().all(|side| {
+            let b = V3::new(to.x + nx * side, to.y, to.z + nz * side);
+            LEAP_TAKEOFFS
+                .iter()
+                .all(|e| self.leap_run_at(from, b, *e, penalty))
+        })
+    }
+
+    /// BOT-273: [`Self::leap_run`] with the jump once the floor ends within `edge` ahead.
+    fn leap_run_at(&mut self, from: V3, to: V3, edge: f32, penalty: f32) -> bool {
+        let p = MovementParams::default();
+        let d = flat(from, to).max(1.0);
+        let (ux, uz) = ((to.x - from.x) / d, (to.z - from.z) / d);
+        // the run-up: from rest [`LEAP_RUNUP`] behind the take-off, where the body stands level with it and walks to it
+        // (a take-off with no level run-up is none: the top of a ramp, where a follower that turned for the jump early
+        // walked off the ramp's side on Two Towers)
+        let back = V3::new(from.x - ux * LEAP_RUNUP, from.y, from.z - uz * LEAP_RUNUP);
+        let Some(start) = self.stand(back).filter(|b| {
+            (b.y - from.y).abs() <= LEVEL && self.supported(*b, from) && self.walkable(*b, from)
+        }) else {
+            return false;
+        };
+        let mut s =
+            dc_sim::PlayerState::new(start, V3::new(self.dims[0], self.dims[1], self.dims[2]), &p);
+        let input = |jump: bool, yaw: f32| dc_sim::TickInput {
+            commands: dc_sim::Commands {
+                forward: true,
+                run: true,
+                jump,
+                ..dc_sim::Commands::default()
+            },
+            yaw,
+            ctrl_state: 1,
+            mods: dc_sim::SpeedMods {
+                penalty,
+                ..dc_sim::SpeedMods::default()
+            },
+            ..dc_sim::TickInput::default()
+        };
+        let (mut jumped, mut flying, mut landed) = (false, false, false);
+        let low = from.y.min(to.y) - STEP_UP;
+        for _ in 0..(LEAP_SECS * 60.0) as u32 {
+            self.probes += 1;
+            let edge = !jumped && s.on_ground && {
+                let a = V3::new(s.pos.x + ux * edge, s.pos.y, s.pos.z + uz * edge);
+                let b = V3::new(a.x, a.y - self.dims[1] - STEP_UP, a.z);
+                self.world.ray(a, b).is_none_or(|h| h.t >= 0.999)
+            };
+            // (once down on the far side the body walks on to the landing node)
+            let yaw = if landed {
+                (to.x - s.pos.x).atan2(to.z - s.pos.z)
+            } else {
+                ux.atan2(uz)
+            };
+            s.step(&p, &*self.world, &input(edge, yaw), 1.0 / 60.0);
+            jumped |= edge;
+            flying |= jumped && !s.on_ground;
+            if s.pos.y < low || self.kill.iter().any(|v| v.touches(&self.kill_shape, s.pos)) {
+                return false;
+            }
+            if flying && s.on_ground && !landed {
+                // down on the far side: past the gap, at the landing's height
+                let along = (s.pos.x - from.x) * ux + (s.pos.z - from.z) * uz;
+                if along < d - STEP || (s.pos.y - to.y).abs() > STEP_UP {
+                    return false;
+                }
+                landed = true;
+            }
+            if landed && flat(s.pos, to) <= LEAP_REACHED && (s.pos.y - to.y).abs() <= STEP_UP {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// BOT-273: whether the leg from the body at `pos` to the way's point `to` is a gap jump: a gap jump link of the
+    /// grid leads onto `to`'s node from a node the body is on the way from (within half a lattice step of the line
+    /// between the two, from a lattice step before the take-off node on; up to [`LEAP_LOW`] below its height and
+    /// [`LEAP_RISE`] above it). A walk onto
+    /// a node some other gap jump lands on is no jump.
+    pub fn leap_leg(&self, pos: [f32; 3], to: [f32; 3]) -> bool {
+        self.leap_leg_link(pos, to).is_some()
+    }
+
+    /// BOT-278: whether that leg is a gap jump made only with the knife in hand.
+    pub fn knife_leap_leg(&self, pos: [f32; 3], to: [f32; 3]) -> bool {
+        self.leap_leg_link(pos, to)
+            .is_some_and(|l| self.knife_leaps.contains(&l))
+    }
+
+    /// BOT-278: whether the way's leg from the point `a` to the next point `b` is a knife gap jump of the grid.
+    pub fn knife_link(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        let k = |p: [f32; 3]| key_of(V3::new(p[0], p[1], p[2]));
+        self.knife_leaps.contains(&(k(a), k(b)))
+    }
+
+    /// BOT-278: whether the ways may take the knife gap jumps (a body that can draw a knife: not an infected with
+    /// claws, not one without a melee weapon); returns whether that changed.
+    pub fn set_knife(&mut self, on: bool) -> bool {
+        let changed = self.knife != on;
+        self.knife = on;
+        changed
+    }
+
+    /// BOT-278: whether the grid has a knife gap jump.
+    pub fn has_knife_leaps(&self) -> bool {
+        !self.knife_leaps.is_empty()
+    }
+
+    fn leap_leg_link(&self, pos: [f32; 3], to: [f32; 3]) -> Option<(Key, Key)> {
+        let t = V3::new(to[0], to[1], to[2]);
+        let (p, k) = (V3::new(pos[0], pos[1], pos[2]), key_of(t));
+        self.leaps.iter().copied().find(|(a, b)| {
+            *b == k
+                && self.nodes.get(a).is_some_and(|n| {
+                    let d = flat(n.pos, t).max(1.0);
+                    let (ux, uz) = ((t.x - n.pos.x) / d, (t.z - n.pos.z) / d);
+                    let (rx, rz) = (p.x - n.pos.x, p.z - n.pos.z);
+                    let along = rx * ux + rz * uz;
+                    let aside = (rx * uz - rz * ux).abs();
+                    (-STEP..=d).contains(&along)
+                        && aside <= STEP * 0.5
+                        && (-LEAP_LOW..=LEAP_RISE).contains(&(p.y - n.pos.y))
+                })
+        })
+    }
+
+    /// BOT-273: whether the floor ends within `ahead` of the body at `pos` toward `to` (the rim of a gap).
+    pub fn at_rim(&self, pos: [f32; 3], to: [f32; 3], ahead: f32) -> bool {
+        let (p, t) = (
+            V3::new(pos[0], pos[1], pos[2]),
+            V3::new(to[0], to[1], to[2]),
+        );
+        let d = flat(p, t);
+        if d < 1.0 {
+            return false;
+        }
+        let a = V3::new(
+            p.x + (t.x - p.x) / d * ahead,
+            p.y,
+            p.z + (t.z - p.z) / d * ahead,
+        );
+        let b = V3::new(a.x, a.y - self.dims[1] - STEP_UP, a.z);
+        self.world.ray(a, b).is_none_or(|h| h.t >= 0.999)
+    }
+
     /// BOT-118: whether the body walks from the standing place `a` to the known node at `b`: a flat step or a drop
     /// (a step up of at most [`STEP_UP`]) over floor, or a stairway that ends at `b`.
     // DC-DEFAULT: BOT-118 (proposed)
@@ -814,12 +1169,24 @@ impl NavGrid {
                         .map(|x| x.0);
                     match best {
                         Some(i) => self.frontier.remove(i).unwrap(),
-                        None => break,
+                        None => match self.leap_queue.pop_front() {
+                            Some((k, dx, dz)) => {
+                                added += self.grow_leap(k, dx, dz);
+                                continue;
+                            }
+                            None => break,
+                        },
                     }
                 }
                 None => match self.frontier.pop_front() {
                     Some(k) => k,
-                    None => break,
+                    None => match self.leap_queue.pop_front() {
+                        Some((k, dx, dz)) => {
+                            added += self.grow_leap(k, dx, dz);
+                            continue;
+                        }
+                        None => break,
+                    },
                 },
             };
             added += self.grow_node(k);
@@ -840,6 +1207,88 @@ impl NavGrid {
         }
         self.grow_node(k);
         true
+    }
+
+    /// BOT-282: the queued gap jumps (BOT-273) from the nodes within [`LEAP_NEAR`] (flat, and [`LEAP_NEAR_RISE`] in
+    /// height) of any of `places`, tried now rather than once every walk is grown: a grid grown a step at a time (a
+    /// bot's, rebuilt each round, its frontier never empty on a large world) never got to them, and a partial way that
+    /// ended at a gap's rim or near its goal stayed short. Returns the nodes added (none on a grid without gap jumps:
+    /// its queue is empty).
+    // DC-DEFAULT: BOT-282 (proposed)
+    pub fn leap_near(&mut self, places: &[[f32; 3]]) -> usize {
+        if self.leap_queue.is_empty() {
+            return 0;
+        }
+        let near = |p: V3| {
+            places.iter().any(|q| {
+                flat(p, V3::new(q[0], q[1], q[2])) <= LEAP_NEAR
+                    && (p.y - q[1]).abs() <= LEAP_NEAR_RISE
+            })
+        };
+        let queue = std::mem::take(&mut self.leap_queue);
+        let (mine, rest): (Vec<_>, Vec<_>) = queue
+            .into_iter()
+            .partition(|(k, _, _)| self.nodes.get(k).is_some_and(|n| near(n.pos)));
+        self.leap_queue = rest.into();
+        mine.into_iter()
+            .map(|(k, dx, dz)| self.grow_leap(k, dx, dz))
+            .sum()
+    }
+
+    /// BOT-273: the gap jump from the node at `k` toward the lattice direction (`dx`, `dz`), where no walk leads that
+    /// way: a link to its landing (a new node on the frontier, or the node known there when the body's run lands on
+    /// it). The grid tries these only once every walk is grown: tried as the nodes grew, their probes slowed the
+    /// growth of the walks, and on Two Towers a bot's partial way changed and it slid off a ramp's side into the water.
+    /// Returns the nodes added.
+    fn grow_leap(&mut self, k: Key, dx: i32, dz: i32) -> usize {
+        let Some(pos) = self.nodes.get(&k).map(|n| n.pos) else {
+            return 0;
+        };
+        let Some((at, knife)) = self.leap(pos, dx, dz) else {
+            return 0;
+        };
+        let penalty = if knife {
+            KNIFE_LEAP_PENALTY
+        } else {
+            LEAP_PENALTY
+        };
+        let qk = key_of(at);
+        if qk == k {
+            return 0;
+        }
+        let mut added = 0;
+        match self.nodes.get(&qk).map(|n| n.pos) {
+            Some(np) => {
+                if dist(np, at) > 1.0
+                    && ((np.y - pos.y).abs() > STEP_UP || !self.leap_run(pos, np, penalty))
+                {
+                    return 0;
+                }
+            }
+            None => {
+                self.nodes.insert(
+                    qk,
+                    Node {
+                        pos: at,
+                        links: Vec::new(),
+                        expanded: false,
+                    },
+                );
+                self.frontier.push_back(qk);
+                added += 1;
+            }
+        }
+        if let Some(n) = self.nodes.get_mut(&k) {
+            if !n.links.contains(&qk) {
+                n.links.push(qk);
+            }
+        }
+        self.leaps.insert((k, qk));
+        if knife {
+            self.knife_leaps.insert((k, qk));
+        }
+        self.changes += 1;
+        added
     }
 
     /// Grows the node at `k` once: a link to each lattice place around it the body walks to (new places become
@@ -887,26 +1336,30 @@ impl NavGrid {
                     found = self.step_to(node.pos, k, h);
                 }
             }
-            let Some(at) = found else {
-                continue;
-            };
-            let qk = key_of(at);
-            if qk == k {
-                continue;
-            }
             // BOT-118: the link leads to the node already known at that key, which may stand up to a lattice
             // step away from the place just probed (a half-step side probe, a stairway end): the body must reach
             // that node itself, or the link is not made (a link checked only to the probed place led bots into
             // railings and stair sides on Gray Hammer and kept them pushing there)
-            let at = match self.nodes.get(&qk).map(|n| n.pos) {
-                Some(np) if dist(np, at) > 1.0 => {
-                    if !self.reaches(node.pos, np) {
-                        continue;
-                    }
-                    np
-                }
-                _ => at,
+            let walked = match found {
+                None => None,
+                Some(at) if key_of(at) == k => continue,
+                Some(at) => match self.nodes.get(&key_of(at)).map(|n| n.pos) {
+                    Some(np) if dist(np, at) > 1.0 => match self.reaches(node.pos, np) {
+                        true => Some(np),
+                        false => continue,
+                    },
+                    _ => Some(at),
+                },
             };
+            // BOT-273: else (no floor that way at all) a gap jump that way, tried once the grid's walks are all grown
+            // (see `grow_leap`)
+            let Some(at) = walked else {
+                if self.leaping && self.gap_jumps {
+                    self.leap_queue.push_back((k, dx, dz));
+                }
+                continue;
+            };
+            let qk = key_of(at);
             if !links.contains(&qk) {
                 links.push(qk);
             }
@@ -1470,6 +1923,7 @@ impl NavGrid {
             .collect();
         g.standable = self.standable;
         g.corners = self.corners;
+        g.leaping = false;
         if !g.seed(at) {
             return false;
         }
@@ -1485,7 +1939,7 @@ impl NavGrid {
 
     /// Whether the frontier still has places to look at.
     pub fn growing(&self) -> bool {
-        !self.frontier.is_empty()
+        !self.frontier.is_empty() || !self.leap_queue.is_empty()
     }
 
     /// The known node nearest to `p` within `within` units (3D), by key.
@@ -1801,11 +2255,18 @@ impl NavGrid {
                 if closed.contains(&l) || !allow(&l) {
                     continue;
                 }
+                // BOT-278: a knife gap jump only for a body that can draw a knife
+                if !self.knife && self.knife_leaps.contains(&(key, l)) {
+                    continue;
+                }
                 let Some(ln) = self.nodes.get(&l) else {
                     continue;
                 };
                 // BOT-119: a fall of more than STEP_DOWN costs extra (a way down a stair or a short drop wins)
-                let fall = if self.jumps.contains(&(key, l)) || self.climbs.contains(&(key, l)) {
+                let fall = if self.jumps.contains(&(key, l))
+                    || self.climbs.contains(&(key, l))
+                    || self.leaps.contains(&(key, l))
+                {
                     // BOT-132: a jump or a ladder costs extra too (a way round on foot wins when it is not much
                     // longer)
                     JUMP_COST
@@ -2515,6 +2976,160 @@ mod tests {
         nav.seed([0.0, 40.0, 0.0]);
         grow(&mut nav, 30_000, Some([0.0, 40.0, 900.0]));
         assert!(nav.nodes.values().any(inside));
+    }
+
+    /// BOT-273: two floors with a pit 100 wide between them (z 300..400, its floor 300 down): the way from one floor to
+    /// the other is a gap jump over the pit, both ways; over a pit 220 wide (beyond a running jump) no way leads.
+    #[test]
+    fn a_gap_a_running_jump_clears_is_a_way_both_ways() {
+        use crate::testworld::solid_box;
+        for (wide, way) in [(100.0f32, true), (220.0, false)] {
+            let w = Arc::new(CollisionWorld::from_parts(
+                vec![
+                    solid_box([-600.0, -64.0, -600.0], [600.0, 0.0, 300.0]),
+                    solid_box([-600.0, -364.0, 300.0], [600.0, -300.0, 300.0 + wide]),
+                    solid_box([-600.0, -64.0, 300.0 + wide], [600.0, 0.0, 1200.0]),
+                ],
+                &[],
+            ));
+            let mut nav = NavGrid::new(w, [16.0, 40.0, 16.0]).with_gap_jumps();
+            nav.seed([0.0, 40.0, 0.0]);
+            while nav.growing() && nav.probes < 2_000_000 {
+                nav.expand(2_000, None);
+            }
+            let far = [0.0f32, 40.0, 800.0];
+            for (a, b) in [([0.0f32, 40.0, 0.0], far), (far, [0.0, 40.0, 0.0])] {
+                let p = nav.path(a, b).unwrap_or_default();
+                let reached = p.last().is_some_and(|e| {
+                    flat(V3::new(e[0], e[1], e[2]), V3::new(b[0], b[1], b[2])) < 60.0
+                });
+                assert_eq!(reached, way, "gap {wide}: {a:?} -> {b:?}: {p:?}");
+            }
+            assert_eq!(!nav.leaps.is_empty(), way, "gap {wide}");
+            // no node stands in the pit (the jump lands on the far floor)
+            assert!(nav.nodes.values().all(|n| n.pos.y > 0.0), "gap {wide}");
+        }
+    }
+
+    /// BOT-282: on a large grid grown a little at a time (its frontier never empty), the gap jumps queued near a
+    /// partial way's end are tried at once, and the way then leads over the gap; without that they wait for the whole
+    /// grid.
+    #[test]
+    fn queued_gap_jumps_near_a_partial_way_are_tried_at_once() {
+        use crate::testworld::solid_box;
+        let w = Arc::new(CollisionWorld::from_parts(
+            vec![
+                solid_box([-3000.0, -64.0, -3000.0], [3000.0, 0.0, 300.0]),
+                solid_box([-3000.0, -364.0, 300.0], [3000.0, -300.0, 400.0]),
+                solid_box([-600.0, -64.0, 400.0], [600.0, 0.0, 1200.0]),
+            ],
+            &[],
+        ));
+        let (from, far) = ([0.0f32, 40.0, 0.0], [0.0f32, 40.0, 800.0]);
+        let mut nav = NavGrid::new(w, [16.0, 40.0, 16.0]).with_gap_jumps();
+        nav.seed(from);
+        for _ in 0..20 {
+            nav.expand_between(2_000, from, far);
+        }
+        assert!(!nav.frontier.is_empty() && !nav.leap_queue.is_empty() && nav.leaps.is_empty());
+        let end = *nav.path(from, far).expect("a partial way").last().unwrap();
+        assert!(end[2] < 300.0, "{end:?}");
+        assert!(nav.leap_near(&[end, far]) > 0);
+        assert!(!nav.leaps.is_empty());
+        // (the next partial plans try the jumps queued as the far side grew: its way back over the gap; a side with no
+        // way back is a pit the ways keep out of, BOT-119)
+        let mut end = end;
+        for _ in 0..5 {
+            for _ in 0..10 {
+                nav.expand_between(2_000, from, far);
+            }
+            end = *nav.path(from, far).unwrap().last().unwrap();
+            nav.leap_near(&[end, far]);
+        }
+        assert!(
+            flat(
+                V3::new(end[0], end[1], end[2]),
+                V3::new(far[0], far[1], far[2])
+            ) < 60.0,
+            "{end:?}"
+        );
+        // a grid without gap jumps queues none
+        let mut plain = NavGrid::new(Arc::clone(&nav.world), [16.0, 40.0, 16.0]);
+        plain.seed(from);
+        plain.expand_between(20_000, from, far);
+        assert_eq!(plain.leap_near(&[end, far]), 0);
+    }
+
+    /// BOT-278: a pit too wide for a running jump with the rifle but not with the knife in hand is a knife gap jump:
+    /// a way over it only for a grid whose body can draw a knife; a pit narrow enough for the rifle stays a rifle jump.
+    #[test]
+    fn a_gap_only_the_knife_clears_is_a_knife_way() {
+        use crate::testworld::solid_box;
+        for (wide, rifle, knife) in [
+            (100.0f32, true, true),
+            (150.0, false, true),
+            (220.0, false, false),
+        ] {
+            let w = Arc::new(CollisionWorld::from_parts(
+                vec![
+                    solid_box([-600.0, -64.0, -600.0], [600.0, 0.0, 300.0]),
+                    solid_box([-600.0, -364.0, 300.0], [600.0, -300.0, 300.0 + wide]),
+                    solid_box([-600.0, -64.0, 300.0 + wide], [600.0, 0.0, 1200.0]),
+                ],
+                &[],
+            ));
+            let mut nav = NavGrid::new(w, [16.0, 40.0, 16.0]).with_gap_jumps();
+            nav.seed([0.0, 40.0, 0.0]);
+            while nav.growing() && nav.probes < 2_000_000 {
+                nav.expand(2_000, None);
+            }
+            let far = [0.0f32, 40.0, 800.0];
+            for on in [false, true] {
+                nav.set_knife(on);
+                for (a, b) in [([0.0f32, 40.0, 0.0], far), (far, [0.0, 40.0, 0.0])] {
+                    let p = nav.path(a, b).unwrap_or_default();
+                    let reached = p.last().is_some_and(|e| {
+                        flat(V3::new(e[0], e[1], e[2]), V3::new(b[0], b[1], b[2])) < 60.0
+                    });
+                    let want = rifle || (on && knife);
+                    assert_eq!(
+                        reached, want,
+                        "gap {wide} knife {on}: {a:?} -> {b:?}: {p:?}"
+                    );
+                    // the leg over the pit is flagged as the knife's when only the knife clears it
+                    if reached {
+                        let over = p.windows(2).any(|l| nav.knife_link(l[0], l[1]));
+                        assert_eq!(over, !rifle, "gap {wide}: {p:?}");
+                    }
+                }
+            }
+            assert_eq!(nav.has_knife_leaps(), knife && !rifle, "gap {wide}");
+        }
+    }
+
+    /// BOT-273: a grid built without asking for gap jumps (the server's co-op AI: its walker does not jump) has none.
+    #[test]
+    fn a_grid_has_gap_jumps_only_when_asked() {
+        use crate::testworld::solid_box;
+        let w = Arc::new(CollisionWorld::from_parts(
+            vec![
+                solid_box([-600.0, -64.0, -600.0], [600.0, 0.0, 300.0]),
+                solid_box([-600.0, -364.0, 300.0], [600.0, -300.0, 400.0]),
+                solid_box([-600.0, -64.0, 400.0], [600.0, 0.0, 1200.0]),
+            ],
+            &[],
+        ));
+        let mut nav = NavGrid::new(w, [16.0, 40.0, 16.0]);
+        assert!(!nav.gap_jumps);
+        nav.seed([0.0, 40.0, 0.0]);
+        while nav.growing() && nav.probes < 2_000_000 {
+            nav.expand(2_000, None);
+        }
+        assert!(nav.leaps.is_empty());
+        let p = nav
+            .path([0.0, 40.0, 0.0], [0.0, 40.0, 800.0])
+            .unwrap_or_default();
+        assert!(p.iter().all(|w| w[2] < 300.0), "{p:?}");
     }
 
     /// BOT-111: two floors with a gap between them (z 300..500) and a bridge at x 800..1000: the way from one floor

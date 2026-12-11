@@ -96,6 +96,9 @@ fn shooter(port: u16, world: PathBuf, secs: u64) -> std::thread::JoinHandle<BotS
     })
 }
 
+/// The bot's longest session (it ends earlier with the server's quit).
+const BOT_SECS: u64 = 120;
+
 fn wrap(a: f64) -> f64 {
     (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
@@ -145,7 +148,10 @@ fn recoil_follows_the_rule_and_hits_jar_the_camera_over_loopback() {
     );
     srv.line("user 1 1 1 0 0 RecoilClient");
     srv.line("user 2 2 2 1 0 Shooter");
-    let bot = shooter(port, world.clone(), 24);
+    // the bot's session is a wall-clock time while the client's run is a frame count paced to the wall clock after
+    // its join: with 14 copies side by side the first hit came 14 s into the old 24 (7.5 s idle); the bot now stays
+    // longer than any join and is ended by the server's quit below, not by its own clock
+    let bot = shooter(port, world.clone(), BOT_SECS);
 
     let mut o = NetOptions::new(
         Connect::Udp(format!("127.0.0.1:{port}").parse().unwrap()),
@@ -175,8 +181,8 @@ fn recoil_follows_the_rule_and_hits_jar_the_camera_over_loopback() {
     let r = run_headless(&mut net, Some(&mut input as &mut dyn InputSource), &opts)
         .expect("headless run");
     let st = handle.shutdown(Duration::from_secs(5));
-    let _ = bot.join();
     srv.quit();
+    let _ = bot.join();
     srv.finish(Duration::from_secs(5));
     srv.drain();
     println!("{}", r.summary());

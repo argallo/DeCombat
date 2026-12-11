@@ -29,7 +29,8 @@
 //! - `use {hold_ms}` (the use key pressed and let go after `hold_ms`, default 100, as a player's key; the client sends
 //!   what that key sends, e.g. `UP_USE`); `walk_to {x, z, within, sprint}` (the view turns toward the point and the
 //!   forward key is held, through the client's own movement, until the own body is within `within` units, default 40,
-//!   flat distance; `sprint: true` holds the sprint key too; `jump: true` presses the jump key every 250 ms, CLI-1979; the forward key is let go when the step ends or fails);
+//!   flat distance; `sprint: true` holds the sprint key too; `jump: true` presses the jump key every 250 ms, CLI-1979; `jump_within: D` holds it once, while the point is D to D - 60
+//!   units away, a running jump, CLI-1997; the forward key is let go when the step ends or fails);
 //! - test pilot only: `clear_ai {range, quiet, per_target}` (the view turns to the nearest AI of another team within
 //!   `range`, default 1500, and the fire key is held, until no AI was in range for `quiet` s, default 3; an AI fired
 //!   at for `per_target` s, default 6, is left: it may stand behind a wall); `shoot_at {x, y, z, ms}` (the view turns
@@ -140,12 +141,26 @@ pub enum Verb {
         /// CLI-1979: the jump key is pressed and let go every [`WALK_JUMP_MS`] while walking (a ledge or a low
         /// obstacle on the way).
         jump: bool,
+        /// CLI-1997: one running jump: the jump key is held while the point is between this distance and
+        /// [`RUN_JUMP_BAND`] less (the walk keeps its keys through the jump).
+        jump_within: Option<f32>,
     },
+    /// CLI-1998: test pilot: ask the server to put the own body at a point (the keyed test placement of the server,
+    /// DSV-146: `place <KEY> x y z yaw` with the key of `DC_PLACE_KEY`); done once the body stands there. For a
+    /// place no walk reaches in our collision (the step files say which).
+    PlaceAt { at: [f32; 3], yaw: f32 },
     /// Test pilot: walk to a point along a way over the walkable grid of the world (`walk_to` for each waypoint).
     GoTo {
         at: [f32; 3],
         within: f32,
         sprint: bool,
+    },
+    /// Test pilot (CLI-1980): walk over the pickups lying within `range` units of the own body, nearest first (the
+    /// jump key pressed now and then on the way), until none is left; a pickup still there after `per_target` s is
+    /// left.
+    Collect {
+        range: f32,
+        per_target: f32,
     },
     /// Test pilot: aim at the nearest AI of another team and fire until none is in range for `quiet` s.
     ClearAi {
@@ -153,11 +168,13 @@ pub enum Verb {
         quiet: f32,
         per_target: f32,
     },
-    /// Test pilot: aim at the nearest player of another team for `ms`, one press every `gap_ms` (0: held).
+    /// Test pilot: aim at the nearest player of another team for `ms`, one press every `gap_ms` (0: held); while the
+    /// own team is `chase_team`, also run at that player (a claw of an infected reaches only at arm's length).
     ShootPlayers {
         range: f32,
         ms: u64,
         gap_ms: u64,
+        chase_team: Option<u8>,
     },
     /// Test pilot: aim at a point and fire for `ms`.
     ShootAt {
@@ -199,8 +216,10 @@ impl Verb {
             Verb::Use { .. } => "use",
             Verb::WalkTo { .. } => "walk_to",
             Verb::GoTo { .. } => "go_to",
+            Verb::PlaceAt { .. } => "place",
             Verb::ShootPlayers { .. } => "shoot_players",
             Verb::ClearAi { .. } => "clear_ai",
+            Verb::Collect { .. } => "collect",
             Verb::ShootAt { .. } => "shoot_at",
             Verb::Shot(_) => "shot",
             Verb::Burst { .. } => "burst",
@@ -229,8 +248,10 @@ impl Verb {
             | Verb::Use { .. }
             | Verb::WalkTo { .. }
             | Verb::GoTo { .. }
+            | Verb::PlaceAt { .. }
             | Verb::ShootPlayers { .. }
             | Verb::ClearAi { .. }
+            | Verb::Collect { .. }
             | Verb::ShootAt { .. }
             | Verb::Leave => Place::Game,
             _ => Place::Any,
@@ -362,11 +383,13 @@ pub fn parse_step(line: usize, o: &Map<String, Value>) -> Result<Step, String> {
             within: num(o, "within").unwrap_or(40.0).max(1.0) as f32,
             sprint: o.get("sprint") == Some(&Value::Bool(true)),
             jump: o.get("jump") == Some(&Value::Bool(true)),
+            jump_within: num(o, "jump_within").map(|v| v.max(1.0) as f32),
         },
         "shoot_players" => Verb::ShootPlayers {
             range: num(o, "range").unwrap_or(1500.0).max(1.0) as f32,
             ms: num(o, "ms").unwrap_or(2000.0).max(0.0) as u64,
             gap_ms: num(o, "gap_ms").unwrap_or(0.0).max(0.0) as u64,
+            chase_team: num(o, "chase_team").map(|t| t.clamp(0.0, 255.0) as u8),
         },
         "go_to" => Verb::GoTo {
             at: [
@@ -377,10 +400,22 @@ pub fn parse_step(line: usize, o: &Map<String, Value>) -> Result<Step, String> {
             within: num(o, "within").unwrap_or(40.0).max(1.0) as f32,
             sprint: o.get("sprint") == Some(&Value::Bool(true)),
         },
+        "place" => Verb::PlaceAt {
+            at: [
+                num(o, "x").ok_or("place needs \"x\"")? as f32,
+                num(o, "y").ok_or("place needs \"y\"")? as f32,
+                num(o, "z").ok_or("place needs \"z\"")? as f32,
+            ],
+            yaw: num(o, "yaw").unwrap_or(0.0) as f32,
+        },
         "clear_ai" => Verb::ClearAi {
             range: num(o, "range").unwrap_or(1500.0).max(1.0) as f32,
             quiet: num(o, "quiet").unwrap_or(3.0).max(0.1) as f32,
             per_target: num(o, "per_target").unwrap_or(6.0).max(0.5) as f32,
+        },
+        "collect" => Verb::Collect {
+            range: num(o, "range").unwrap_or(600.0).max(1.0) as f32,
+            per_target: num(o, "per_target").unwrap_or(8.0).max(0.5) as f32,
         },
         "shoot_at" => Verb::ShootAt {
             at: [
@@ -1037,6 +1072,10 @@ pub struct StepRunner {
     map_presses: u32,
     /// CLI-1979: the score key is held until then.
     board_until: Option<Instant>,
+    /// CLI-1998: console lines for the server (the keyed placement requests), taken by the session each tick.
+    console: VecDeque<String>,
+    /// CLI-1998: the point and time of the last placement request of the running `place` step.
+    place_sent: Option<([f32; 3], Instant)>,
     quit: bool,
     leave: bool,
     pub ok: usize,
@@ -1062,6 +1101,8 @@ impl StepRunner {
             chat: VecDeque::new(),
             map_presses: 0,
             board_until: None,
+            console: VecDeque::new(),
+            place_sent: None,
             quit: false,
             leave: false,
             ok: 0,
@@ -1141,9 +1182,14 @@ impl StepRunner {
             Outcome::Fail(why) => self.finish(&step, Err(why)),
             Outcome::Wait(why) => {
                 if waited > step.timeout {
-                    // a walk that gave up lets its keys go
-                    if let (Verb::WalkTo { .. } | Verb::GoTo { .. }, Here::Game { out, .. }) =
-                        (&step.verb, &mut *here)
+                    // a walk (or a chase) that gave up lets its keys go
+                    if let (
+                        Verb::WalkTo { .. }
+                        | Verb::GoTo { .. }
+                        | Verb::ShootPlayers { .. }
+                        | Verb::Collect { .. },
+                        Here::Game { out, .. },
+                    ) = (&step.verb, &mut *here)
                     {
                         out.push(DeviceInput::Action(Action::Forward, false));
                         out.push(DeviceInput::Action(Action::Sprint, false));
@@ -1423,17 +1469,62 @@ impl StepRunner {
                     ))
                 }
             }
-            Verb::ShootPlayers { range, ms, gap_ms } => {
+            Verb::Collect { range, per_target } => {
+                let Here::Game { view, out } = here else {
+                    return Outcome::Wait("the match".into());
+                };
+                let Some(pos) = own_position() else {
+                    return Outcome::Wait("the own body's place".into());
+                };
+                match collect_toward(pos, *range, *per_target, now) {
+                    None => {
+                        out.push(DeviceInput::Action(Action::Forward, false));
+                        out.push(DeviceInput::Action(Action::Jump, false));
+                        Outcome::Done
+                    }
+                    Some((yaw, at)) => {
+                        view.yaw = yaw;
+                        out.push(DeviceInput::Action(Action::Forward, true));
+                        let phase =
+                            now.duration_since(self.started).as_millis() as u64 / WALK_JUMP_MS;
+                        out.push(DeviceInput::Action(Action::Jump, phase.is_multiple_of(4)));
+                        Outcome::Wait(format!(
+                            "own body at ({:.0}, {:.0}), walking to the pickup at ({:.0}, {:.0}, {:.0})",
+                            pos[0], pos[2], at[0], at[1], at[2]
+                        ))
+                    }
+                }
+            }
+            Verb::ShootPlayers {
+                range,
+                ms,
+                gap_ms,
+                chase_team,
+            } => {
                 let order = AimOrder::Players {
                     range: *range,
                     gap_ms: *gap_ms,
+                    chase_team: *chase_team,
                 };
                 let a = aim_state_order(order, now);
-                if now.duration_since(a.since) >= Duration::from_millis(*ms) {
+                let done = now.duration_since(a.since) >= Duration::from_millis(*ms);
+                // CLI-2001: the chase runs (sprints) at the target the aim chose last frame, up to arm's length
+                if chase_team.is_some() {
+                    if let Here::Game { out, .. } = here {
+                        let run = !done
+                            && match (aim_state().chase, own_position()) {
+                                (Some(to), Some(pos)) => walk_toward(pos, [to[0], to[2]], CHASE_WITHIN).is_some(),
+                                _ => false,
+                            };
+                        out.push(DeviceInput::Action(Action::Forward, run));
+                        out.push(DeviceInput::Action(Action::Sprint, run));
+                    }
+                }
+                if done {
                     set_aim_order(None);
                     Outcome::Done
                 } else {
-                    Outcome::Wait("aiming at the nearest enemy player".into())
+                    Outcome::Wait(players_wait_line(&aim_state(), *chase_team))
                 }
             }
             Verb::ShootAt { at, ms } => {
@@ -1451,6 +1542,7 @@ impl StepRunner {
                 within,
                 sprint,
                 jump,
+                jump_within,
             } => {
                 let Here::Game { view, out } = here else {
                     return Outcome::Wait("the match".into());
@@ -1468,7 +1560,7 @@ impl StepRunner {
                         for a in keys {
                             out.push(DeviceInput::Action(*a, false));
                         }
-                        if *jump {
+                        if *jump || jump_within.is_some() {
                             out.push(DeviceInput::Action(Action::Jump, false));
                         }
                         Outcome::Done
@@ -1480,7 +1572,10 @@ impl StepRunner {
                         }
                         if *jump {
                             let phase = now.duration_since(self.started).as_millis() as u64 / WALK_JUMP_MS;
-                            out.push(DeviceInput::Action(Action::Jump, phase % 2 == 0));
+                            out.push(DeviceInput::Action(Action::Jump, phase.is_multiple_of(2)));
+                        } else if let Some(d) = jump_within {
+                            let left = (pos[0] - x).hypot(pos[2] - z);
+                            out.push(DeviceInput::Action(Action::Jump, run_jump_held(left, *d)));
                         }
                         Outcome::Wait(format!(
                             "own body at ({:.0}, {:.0}), {:.0} units from ({x}, {z})",
@@ -1528,6 +1623,40 @@ impl StepRunner {
                         ))
                     }
                 }
+            }
+            Verb::PlaceAt { at, yaw } => {
+                if !matches!(here, Here::Game { .. }) {
+                    return Outcome::Wait("the match".into());
+                }
+                let Some(key) = std::env::var("DC_PLACE_KEY").ok().filter(|k| !k.trim().is_empty()) else {
+                    return Outcome::Fail(
+                        "place needs DC_PLACE_KEY (the key of the server's -place keyed=)".into(),
+                    );
+                };
+                let pos = own_position();
+                if let Some(p) = pos {
+                    if place_reached(p, *at) && self.place_sent.is_some_and(|(a, _)| a == *at) {
+                        self.place_sent = None;
+                        return Outcome::Done;
+                    }
+                }
+                // DC-DEFAULT: CLI-1998 (proposed) asked again every PLACE_RETRY while the body is not there (a
+                // request while dead is dropped by the server)
+                let due = self
+                    .place_sent
+                    .is_none_or(|(a, t)| a != *at || now.duration_since(t) >= PLACE_RETRY);
+                if due {
+                    self.console.push_back(place_line(key.trim(), *at, *yaw));
+                    self.place_sent = Some((*at, now));
+                    events::emit("place_request", json!({ "at": at, "yaw": yaw, "id": s.id }));
+                }
+                Outcome::Wait(format!(
+                    "placement at ({:.0}, {:.0}, {:.0}) asked; own body at {}",
+                    at[0],
+                    at[1],
+                    at[2],
+                    pos.map_or("unknown".into(), |p| format!("({:.0}, {:.0}, {:.0})", p[0], p[1], p[2]))
+                ))
             }
             Verb::Shot(name) => {
                 self.shots.push_back(name.clone());
@@ -1833,6 +1962,49 @@ fn own_position() -> Option<[f32; 3]> {
     *OWN_POS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The pickups in the match (object id and place; set by the match loops every frame, for `collect`).
+static PICKUPS: Mutex<Vec<(u16, [f32; 3])>> = Mutex::new(Vec::new());
+/// The pickup `collect` walks to and since when; the ones it left (still there after `per_target` s).
+type CollectState = (Option<(u16, Instant)>, Vec<u16>);
+static COLLECT: Mutex<CollectState> = Mutex::new((None, Vec::new()));
+
+/// The match loops tell the steps where the pickups lie (for `collect`).
+pub fn set_pickups(p: Vec<(u16, [f32; 3])>) {
+    *PICKUPS.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
+/// One frame of `collect` (CLI-1980): the yaw toward the nearest pickup within `range` (flat, and within 200 units in
+/// height) of `pos` that was not left, and its place; `None` when none is left (the verb's memory is cleared).
+fn collect_toward(
+    pos: [f32; 3],
+    range: f32,
+    per_target: f32,
+    now: Instant,
+) -> Option<(f32, [f32; 3])> {
+    let pickups = PICKUPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut c = COLLECT.lock().unwrap_or_else(|e| e.into_inner());
+    let d = |p: [f32; 3]| (p[0] - pos[0]).hypot(p[2] - pos[2]);
+    let best = pickups
+        .iter()
+        .filter(|(o, p)| !c.1.contains(o) && d(*p) <= range && (p[1] - pos[1]).abs() < 200.0)
+        .min_by(|a, b| d(a.1).total_cmp(&d(b.1)))
+        .copied();
+    let Some((obj, at)) = best else {
+        *c = (None, Vec::new());
+        return None;
+    };
+    match c.0 {
+        Some((o, since)) if o == obj => {
+            if now.duration_since(since).as_secs_f32() > per_target {
+                c.1.push(obj);
+                c.0 = None;
+            }
+        }
+        _ => c.0 = Some((obj, now)),
+    }
+    Some(((at[0] - pos[0]).atan2(at[2] - pos[2]), at))
+}
+
 /// `walk_to`: the yaw from the body at `pos` toward the flat point `to` (x, z), or `None` when the body is within
 /// `within` units of it (flat distance). The yaw is the client's own: forward = (sin yaw, cos yaw) over x, z.
 pub fn walk_toward(pos: [f32; 3], to: [f32; 2], within: f32) -> Option<f32> {
@@ -1937,8 +2109,36 @@ fn go_toward(
 enum AimOrder {
     Ai { range: f32, per_target: f32 },
     Point([f32; 3]),
-    Players { range: f32, gap_ms: u64 },
+    Players {
+        range: f32,
+        gap_ms: u64,
+        chase_team: Option<u8>,
+    },
 }
+
+/// The wait line of `shoot_players`: whether a target is in range and, with `chase_team`, whether the chase runs or
+/// why not (the own team is not the chase team: Quarantine's infected are team 2, the humans team 1). A player the
+/// server's visibility culling keeps from this client is not known to it: no target (proof runs that need the chase
+/// across a map run the server with `-visibility off`).
+// DC-DEFAULT: CLI-2006 (proposed; test pilot)
+fn players_wait_line(a: &AimState, chase_team: Option<u8>) -> String {
+    let team = a.own_team.map_or("none".to_string(), |t| t.to_string());
+    match (a.target, chase_team) {
+        (false, _) => format!("no enemy player in range (own team {team})"),
+        (true, None) => "aiming at the nearest enemy player".into(),
+        (true, Some(_)) if a.chase.is_some() => "chasing the nearest enemy player".into(),
+        (true, Some(t)) => format!("aiming at the nearest enemy player; no chase: own team {team}, chase team {t}"),
+    }
+}
+
+/// The chase of `shoot_players` stops this close (flat) to its target: inside a claw's reach.
+// DC-DEFAULT: CLI-2001
+const CHASE_WITHIN: f32 = 40.0;
+/// CLI-2006: farther than this (flat) from its target the chase follows a way over the walkable grid (as `go_to`)
+/// with the view along the way; within it, it runs straight at the target with the view on it.
+const CHASE_DIRECT: f32 = 250.0;
+/// CLI-2006: the chase plans a new way when its target has moved this far from the way's end.
+const CHASE_REGOAL: f32 = 200.0;
 
 #[derive(Debug, Clone, Default)]
 struct AimState {
@@ -1952,6 +2152,17 @@ struct AimState {
     fire: bool,
     /// The last press of a `shoot_players` order with a gap.
     last_press: Option<Instant>,
+    /// The target a chasing `shoot_players` runs at (its own team is the order's `chase_team`).
+    chase: Option<[f32; 3]>,
+    /// `shoot_players`: the own team and whether a target was in range on the last frame (the step's wait line
+    /// names both, so a chase that never runs says why; CLI-2006).
+    own_team: Option<u8>,
+    target: bool,
+    /// The place the chase's way over the walkable grid leads to (the target's place when it was planned; a new way
+    /// is planned when the target has moved [`CHASE_REGOAL`] from it; CLI-2006).
+    chase_goal: Option<[f32; 3]>,
+    /// When the chase last found no way (it runs straight until [`GO_REPLAN`] has passed, not planning every frame).
+    chase_no_way: Option<Instant>,
 }
 
 /// What `run` reads of the aim.
@@ -1969,6 +2180,11 @@ static AIM: Mutex<AimState> = Mutex::new(AimState {
     left: Vec::new(),
     fire: false,
     last_press: None,
+    chase: None,
+    own_team: None,
+    target: false,
+    chase_goal: None,
+    chase_no_way: None,
 });
 
 fn aim_state() -> MutexGuard<'static, AimState> {
@@ -2016,7 +2232,11 @@ fn pilot_aim(
             *view = crate::input::ShootTest::look_at(eye, p);
             a.fire = true;
         }
-        Some(AimOrder::Players { range, gap_ms }) => {
+        Some(AimOrder::Players {
+            range,
+            gap_ms,
+            chase_team,
+        }) => {
             let d = |p: [f32; 3]| {
                 ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt()
             };
@@ -2027,6 +2247,31 @@ fn pilot_aim(
                 .filter(|r| r.pos.iter().all(|c| c.is_finite()) && d(r.pos) <= range)
                 .min_by(|x, y| d(x.pos).total_cmp(&d(y.pos)))
                 .map(|r| [r.pos[0], r.pos[1] + 0.3 * r.half[1], r.pos[2]]);
+            a.chase = best.filter(|_| chase_team.is_some_and(|t| own_team == Some(t)));
+            a.own_team = own_team;
+            a.target = best.is_some();
+            // CLI-2006: a far chase target is reached by the walkable grid's way, the view along it, no fire
+            if let (Some(to), Some(pos)) = (a.chase, own_position()) {
+                let resting = a
+                    .chase_no_way
+                    .is_some_and(|t| now.duration_since(t) < GO_REPLAN);
+                if !resting && (to[0] - pos[0]).hypot(to[2] - pos[2]) > CHASE_DIRECT {
+                    let goal = match a.chase_goal {
+                        Some(g) if (g[0] - to[0]).hypot(g[2] - to[2]) <= CHASE_REGOAL => g,
+                        _ => to,
+                    };
+                    a.chase_goal = Some(goal);
+                    match go_toward(pos, goal, CHASE_WITHIN, now) {
+                        Ok(Some((yaw, _))) => {
+                            view.yaw = crate::look::wrap_angle(yaw);
+                            view.pitch = 0.0;
+                            return;
+                        }
+                        Err(_) => a.chase_no_way = Some(now),
+                        Ok(None) => {}
+                    }
+                }
+            }
             if let Some(to) = best {
                 *view = crate::input::ShootTest::look_at(eye, to);
                 let due = gap_ms == 0
@@ -2138,6 +2383,16 @@ pub fn take_map_presses() -> u32 {
 /// CLI-1979: half the period of a `walk_to` step's jump presses (pressed for this long, then let go as long).
 pub const WALK_JUMP_MS: u64 = 250;
 
+/// CLI-1997: the width of a `walk_to` step's running-jump band (the key is held while the point is between
+/// `jump_within` and this much less away: about an eighth of a second at a sprint; the body lands far past it).
+// DC-DEFAULT: CLI-1997 (proposed) 60 units
+pub const RUN_JUMP_BAND: f32 = 60.0;
+
+/// CLI-1997: whether a `walk_to` step with `jump_within` holds the jump key with the point `left` units away.
+pub fn run_jump_held(left: f32, jump_within: f32) -> bool {
+    left <= jump_within && left > jump_within - RUN_JUMP_BAND
+}
+
 /// CLI-1979: a step holds the score key now (the match loops show the board as the window's Tab does).
 pub fn board_held() -> bool {
     if !active() {
@@ -2166,6 +2421,31 @@ pub fn take_shot() -> Option<String> {
         return None;
     }
     runner().as_mut().and_then(StepRunner::take_shot)
+}
+
+/// CLI-1998: the console lines the steps queued since the last call (the session sends them as `C2S_CONSOLE`).
+pub fn take_console() -> Vec<String> {
+    if !active() {
+        return Vec::new();
+    }
+    runner()
+        .as_mut()
+        .map(|r| r.console.drain(..).collect())
+        .unwrap_or_default()
+}
+
+/// CLI-1998: a `place` step asks again after this long while the body is not at the point.
+pub const PLACE_RETRY: Duration = Duration::from_millis(1500);
+
+/// CLI-1998: the server's keyed placement request (DSV-146 `place <KEY> x y z yaw`).
+pub fn place_line(key: &str, at: [f32; 3], yaw: f32) -> String {
+    format!("place {key} {} {} {} {}", at[0], at[1], at[2], yaw)
+}
+
+/// CLI-1998: the body stands at the asked point (flat 24 units, 80 up or down: the server puts the body's place
+/// there and the body then settles on the floor).
+pub fn place_reached(pos: [f32; 3], at: [f32; 3]) -> bool {
+    (pos[0] - at[0]).hypot(pos[2] - at[2]) <= 24.0 && (pos[1] - at[1]).abs() <= 80.0
 }
 
 /// A step asked to end the run.
@@ -2216,6 +2496,10 @@ pub fn save_shot(name: &str, img: &dc_render::FrameImage) {
         );
         return;
     };
+    if let Some(why) = unread_frame(img) {
+        shot_failed(name, why);
+        return;
+    }
     let path = dir.join(format!("{}.png", safe_name(name)));
     let r = std::fs::create_dir_all(&dir)
         .map_err(|e| e.to_string())
@@ -2228,6 +2512,13 @@ pub fn save_shot(name: &str, img: &dc_render::FrameImage) {
         ),
         Err(e) => events::emit("shot", json!({ "name": name, "path": null, "why": e })),
     };
+}
+
+/// Why a frame cannot be a shot: an image with no pixels (a frame the renderer did not read back) is refused, not
+/// written as an empty PNG.
+fn unread_frame(img: &dc_render::FrameImage) -> Option<&'static str> {
+    (img.width == 0 || img.height == 0 || img.rgba.is_empty())
+        .then_some("the frame was not read back (no pixels); no PNG written")
 }
 
 /// A shot that could not be read (the event says why).
@@ -2374,6 +2665,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_without_pixels_is_refused_as_a_shot() {
+        let empty = dc_render::FrameImage {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        assert!(unread_frame(&empty).is_some());
+        let read = dc_render::FrameImage {
+            width: 2,
+            height: 1,
+            rgba: vec![0; 8],
+        };
+        assert_eq!(unread_frame(&read), None);
+    }
+
+    #[test]
     fn a_step_file_parses_with_its_schedule_and_defaults() {
         let src = r#"
 # login idle
@@ -2477,8 +2784,12 @@ mod tests {
     }
 
     /// CLI-1976: the test pilot's aim: the nearest AI of another team in range, an AI left after `per_target`, a point.
+    /// The pilot aim is one state for the process: the tests that drive it take turns.
+    static AIM_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_pilot_aims_at_the_nearest_ai_and_at_a_point() {
+        let _turn = AIM_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let s = parse(
             r#"{"do":"clear_ai","range":800,"quiet":2}
 {"do":"shoot_at","x":1,"y":2,"z":3,"ms":500}"#,
@@ -2555,7 +2866,8 @@ mod tests {
             Verb::ShootPlayers {
                 range: 900.0,
                 ms: 4000,
-                gap_ms: 700
+                gap_ms: 700,
+                chase_team: None
             }
         );
         assert_eq!(
@@ -2572,6 +2884,101 @@ mod tests {
         assert_eq!(go_toward([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 40.0, Instant::now()), Ok(None));
     }
 
+    /// CLI-1998: `place` parses (yaw 0 when left out, x y z needed), runs in the match, and its request is the
+    /// server's keyed placement line (DSV-146 `place <KEY> x y z yaw`, read by `dc_dserver::game::place`).
+    /// CLI-2001: `shoot_players` with `chase_team` chases only while the own team is that team (a pilot made the
+    /// infected at the outbreak runs at the nearest human; the same step on a human pilot only shoots).
+    #[test]
+    fn shoot_players_chases_only_while_the_own_team_is_the_chase_team() {
+        let _turn = AIM_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let s = parse(r#"{"do":"shoot_players","range":3000,"ms":60000,"chase_team":2}"#).unwrap();
+        assert_eq!(
+            s[0].verb,
+            Verb::ShootPlayers {
+                range: 3000.0,
+                ms: 60000,
+                gap_ms: 0,
+                chase_team: Some(2)
+            }
+        );
+        let human = crate::world::RemoteBody {
+            obj: 7,
+            pid: 3,
+            name: String::new(),
+            team: 1,
+            pos: [0.0, 0.0, 400.0],
+            half: [15.0, 50.0, 15.0],
+            yaw: None,
+            look: None,
+        };
+        let mut view = ViewAngles::default();
+        let t0 = Instant::now();
+        set_aim_order(Some(AimOrder::Players {
+            range: 3000.0,
+            gap_ms: 0,
+            chase_team: Some(2),
+        }));
+        // own team 2 (infected): the human is the chase target
+        pilot_aim([0.0, 0.0, 0.0], std::slice::from_ref(&human), Some(2), &mut view, t0);
+        assert!(aim_state().fire);
+        assert_eq!(aim_state().chase.map(|c| c[2]), Some(400.0));
+        // the step runs at it until within reach
+        assert!(walk_toward([0.0, 0.0, 0.0], [0.0, 400.0], CHASE_WITHIN).is_some());
+        assert!(walk_toward([0.0, 0.0, 370.0], [0.0, 400.0], CHASE_WITHIN).is_none());
+        assert_eq!(players_wait_line(&aim_state(), Some(2)), "chasing the nearest enemy player");
+        // own team 3 (not the chase team): it shoots without a chase
+        let mut other = human.clone();
+        other.team = 1;
+        pilot_aim([0.0, 0.0, 0.0], std::slice::from_ref(&other), Some(3), &mut view, t0);
+        assert!(aim_state().fire);
+        assert_eq!(aim_state().chase, None);
+        // CLI-2006: the wait line says why no chase runs (a step file with the humans' team as the chase team)
+        assert_eq!(
+            players_wait_line(&aim_state(), Some(1)),
+            "aiming at the nearest enemy player; no chase: own team 3, chase team 1"
+        );
+        pilot_aim([0.0, 0.0, 0.0], &[], Some(2), &mut view, t0);
+        assert_eq!(players_wait_line(&aim_state(), Some(2)), "no enemy player in range (own team 2)");
+        set_aim_order(None);
+    }
+
+    #[test]
+    fn place_parses_and_writes_the_servers_request_line() {
+        let s = parse(
+            r#"{"do":"place","x":-1150,"y":482,"z":1575.5,"yaw":90}
+{"do":"place","x":1,"y":2,"z":3}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s[0].verb,
+            Verb::PlaceAt {
+                at: [-1150.0, 482.0, 1575.5],
+                yaw: 90.0
+            }
+        );
+        assert_eq!(
+            s[1].verb,
+            Verb::PlaceAt {
+                at: [1.0, 2.0, 3.0],
+                yaw: 0.0
+            }
+        );
+        assert_eq!(s[0].verb.name(), "place");
+        assert!(matches!(s[0].verb.place(), Place::Game));
+        assert!(parse("{\"do\":\"place\",\"x\":1,\"z\":2}").is_err());
+        let line = place_line("k3y", [-1150.0, 482.0, 1575.5], 90.0);
+        assert_eq!(line, "place k3y -1150 482 1575.5 90");
+        let t: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(t.len(), 6, "the server reads exactly six words");
+        assert_eq!(
+            dc_dserver::game::place::parse_request(&line),
+            Some(("k3y".to_string(), [-1150.0, 482.0, 1575.5], 90.0))
+        );
+        assert!(place_reached([-1140.0, 432.0, 1570.0], [-1150.0, 482.0, 1575.5]));
+        assert!(!place_reached([-1100.0, 482.0, 1575.0], [-1150.0, 482.0, 1575.5]));
+        assert!(!place_reached([-1150.0, 127.0, 1575.0], [-1150.0, 482.0, 1575.5]));
+    }
+
     #[test]
     fn the_use_step_presses_and_lets_go_and_walk_to_parses() {
         let steps = parse(
@@ -2586,7 +2993,8 @@ mod tests {
                 z: -20.5,
                 within: 64.0,
                 sprint: true,
-                jump: false
+                jump: false,
+                jump_within: None
             }
         );
         assert_eq!(steps[1].timeout, 90.0);
@@ -2597,13 +3005,20 @@ mod tests {
                 z: 2.0,
                 within: 40.0,
                 sprint: false,
-                jump: false
+                jump: false,
+                jump_within: None
             }
         );
         assert!(parse("{\"do\":\"walk_to\",\"x\":1}").is_err());
         // CLI-1979: `jump: true` presses the jump key while walking
         let j = parse("{\"do\":\"walk_to\",\"x\":1,\"z\":2,\"jump\":true}").unwrap();
         assert!(matches!(j[0].verb, Verb::WalkTo { jump: true, .. }));
+        // CLI-1997: `jump_within` holds the key once, in the band before the point
+        let j = parse("{\"do\":\"walk_to\",\"x\":1,\"z\":2,\"jump_within\":200}").unwrap();
+        assert!(matches!(j[0].verb, Verb::WalkTo { jump: false, jump_within: Some(w), .. } if w == 200.0));
+        assert!(!run_jump_held(260.0, 200.0));
+        assert!(run_jump_held(200.0, 200.0) && run_jump_held(150.0, 200.0));
+        assert!(!run_jump_held(140.0, 200.0) && !run_jump_held(10.0, 200.0));
         // the use step alone: the key goes down, then up
         let mut r = StepRunner::new(steps[..1].to_vec(), true);
         let mut view = ViewAngles::default();
@@ -2625,6 +3040,43 @@ mod tests {
         let y = walk_toward([0.0, 5.0, 0.0], [0.0, -100.0], 40.0).unwrap();
         assert!((y.abs() - 180f32.to_radians()).abs() < 1e-5);
         assert_eq!(walk_toward([0.0, 5.0, 0.0], [30.0, 0.0], 40.0), None);
+    }
+
+    #[test]
+    fn collect_walks_to_the_nearest_pickup_and_leaves_one_it_cannot_reach() {
+        // CLI-1980
+        let c = parse("{\"do\":\"collect\",\"range\":300,\"per_target\":1}").unwrap();
+        assert_eq!(
+            c[0].verb,
+            Verb::Collect {
+                range: 300.0,
+                per_target: 1.0
+            }
+        );
+        assert!(matches!(
+            parse("{\"do\":\"collect\"}").unwrap()[0].verb,
+            Verb::Collect { range: 600.0, .. }
+        ));
+        let t0 = Instant::now();
+        // far, near, too high, out of range
+        set_pickups(vec![
+            (1, [200.0, 0.0, 0.0]),
+            (2, [0.0, 0.0, 100.0]),
+            (3, [0.0, 400.0, 50.0]),
+            (4, [900.0, 0.0, 0.0]),
+        ]);
+        let (yaw, at) = collect_toward([0.0, 0.0, 0.0], 300.0, 1.0, t0).unwrap();
+        assert_eq!(at, [0.0, 0.0, 100.0]);
+        assert!(yaw.abs() < 1e-5, "forward is +z");
+        // still there after `per_target`: left for the next one
+        let later = t0 + Duration::from_millis(1500);
+        let at = |t| collect_toward([0.0, 0.0, 0.0], 300.0, 1.0, t).map(|c| c.1);
+        assert_eq!(at(later), Some([0.0, 0.0, 100.0]));
+        assert_eq!(at(later), Some([200.0, 0.0, 0.0]));
+        // taken: none left in range, the verb ends and forgets
+        set_pickups(vec![(4, [900.0, 0.0, 0.0])]);
+        assert_eq!(at(later), None);
+        set_pickups(Vec::new());
     }
 
     /// ROM-gated (CA_ROM): the lobby's clan button changes nothing, the create button opens the room creation.

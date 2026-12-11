@@ -476,6 +476,8 @@ mod tests {
                 mover: true,
             }],
             solid: Some(vec![true]),
+            shot: None,
+            shot_stops: None,
             kill_volumes: Vec::new(),
             hazard_volumes: Vec::new(),
             hazard_named: Vec::new(),
@@ -483,6 +485,7 @@ mod tests {
             hazard_off: Vec::new(),
             infected: false,
             scripts: Default::default(),
+            gates: Default::default(),
         }
     }
 
@@ -520,7 +523,7 @@ mod tests {
             Some(w.collision.clone()),
         );
         let mut key = nav_key(&w, &mind.boxes, &mind.given_up(), true);
-        let mut nav = NavGrid::new(nav_collision(&w, &key), BOT_STAND_DIMS);
+        let mut nav = NavGrid::new(nav_collision(&w, &key), BOT_STAND_DIMS).with_gap_jumps();
         let mut route = Follower::default();
         let mut notes = Vec::new();
         let mut pressed_at = None;
@@ -567,7 +570,7 @@ mod tests {
                 let k = nav_key(&w, &mind.boxes, &mind.given_up(), true);
                 if k != key {
                     key = k;
-                    nav = NavGrid::new(nav_collision(&w, &key), BOT_STAND_DIMS);
+                    nav = NavGrid::new(nav_collision(&w, &key), BOT_STAND_DIMS).with_gap_jumps();
                     route.clear();
                 }
             }
@@ -643,7 +646,7 @@ mod tests {
             [0.0, BOT_STAND_DIMS[1], 300.0],
         );
         for (from, to) in [(near, far), (far, near)] {
-            let mut nav = NavGrid::new(nav_collision(&w, &[false]), BOT_STAND_DIMS);
+            let mut nav = NavGrid::new(nav_collision(&w, &[false]), BOT_STAND_DIMS).with_gap_jumps();
             nav.seed(from);
             for _ in 0..400 {
                 nav.expand(BUDGET, Some(to));
@@ -661,7 +664,7 @@ mod tests {
             );
         }
         // doors as walls (doors off, or given up): no way to the other room
-        let mut nav = NavGrid::new(nav_collision(&w, &[true]), BOT_STAND_DIMS);
+        let mut nav = NavGrid::new(nav_collision(&w, &[true]), BOT_STAND_DIMS).with_gap_jumps();
         nav.seed(near);
         for _ in 0..400 {
             nav.expand(BUDGET, Some(far));

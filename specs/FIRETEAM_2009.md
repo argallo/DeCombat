@@ -749,6 +749,20 @@ stack has no co-op; no co-op capture exists). What the specs do settle:
   the score key showed the ordinary two-team board (Alpha and Bravo halves) in a Fire Team match (OBSERVED on DeCombat's
   own headless client 2026-12-08).
 
+### 3.8 What stops the co-op AI's sight (DeCombat's default DSV-761, round 6)
+
+The 2009 server's AI code is not available; how its AI decided that it saw a player is not known. The only evidence
+is the 2009 client's segment query: it tests a world object only when the
+object's flag word holds the ray-hit bit 0x1000 or the solid bit 0x2000 (DISASM engine+0x40920, `test ch, 0x30`;
+query flags engine+0x40970). DeCombat's server takes the same two bits for its AI (our default, DSV-761): the AI's
+sight line, which its shots, its rush and its steering probes need, is traced against the level model and every plain
+world model whose object is solid, or ray-hit and visible, as the world file gives the `Solid`, `RayHit` and `Visible`
+properties (unset: on) and as the world's statements switch them (a round reset restores the file's flags). A plain
+model with neither bit (a grille, a decoration) stays open: 30 of Desert Thunder's 50 plain models, 3 of Cabin Fever's
+9 (OBSERVED: ROM). Doors, switches, breakables and sky models are left out; a player's shot (DSV-34) and the AI's
+navigation (FT-S11) are unchanged. Before: DeCombat's server let its AI see and shoot through crates and shut door
+models that a client's own shots stop at.
+
 ## 4. Validation items V-FT-n and grade summary
 
 ### 4.1 Capture items (none exists; the reference stack has no AI)

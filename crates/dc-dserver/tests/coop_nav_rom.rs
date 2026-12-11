@@ -467,3 +467,211 @@ fn rom_coop_ai_find_their_way_and_never_stand_stuck() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// DSV-771: in the wave world, the AI that met one human on the lower floor far from the start (the far place of a
+/// two-player run) come on to the other human at his start once the first is gone, dead there or left: within 30 s
+/// every AI then alive is in sight within the hold range of him. Before, the AI walked up the flight to the landing,
+/// took the landing as reached one step below it (or took the next leg, to a node 64 units above, down the flight
+/// they had climbed) and slid back, for minutes: the wave stood still (a live run: 10 min, no spawn and no kill).
+/// Seeds 1-4 with a death, seed 2 with a leave (seed 0 drew AI kinds that found the other side of the flight).
+#[test]
+fn rom_wave_ai_come_on_to_the_last_human_after_the_other_leaves() {
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let vfs = RezVfs::new(&rom);
+    let (tables, _) = RomTables::load(&rom);
+    // the world whose GMS has spawn tables (its waves run; the other runs its statements alone)
+    let Some((key, arg)) = coop_worlds(&vfs).into_iter().find(|(k, a)| {
+        let Ok(w) = load_from_rom(&rom, a, NameForm::Listed, None) else {
+            return false;
+        };
+        let mut s: Server<u32> = Server::with_tables(ServerTuning::default(), w, tables.clone(), 0);
+        s.handle_line(0, &format!("room key={k} type=5 goal=0 ff=0 time=1800"));
+        s.game().coop().is_some_and(|c| !c.mission)
+    }) else {
+        panic!("the ROM has a wave co-op world");
+    };
+    let w = load_from_rom(&rom, &arg, NameForm::Listed, None).expect("wave world");
+    let mut failures = Vec::new();
+    for (seed, dies) in [(1u64, true), (2, true), (3, true), (4, true), (2, false)] {
+        match stall_case(&rom, &key, &w, &tables, seed, dies) {
+            Ok(worst) => println!(
+                "seed {seed} ({}): every AI came within {worst} ms",
+                if dies { "dies" } else { "leaves" }
+            ),
+            Err(e) => failures.push(format!(
+                "seed {seed} ({}): {e}",
+                if dies { "dies" } else { "leaves" }
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// One case: Erin plays alone and draws the wave to the far place; Dave comes in at his start (12 s); Erin dies there
+/// (the AI hit, one life each) or leaves at 60 s. Returns the longest time from her going to an AI's contact with Dave.
+fn stall_case(
+    rom: &std::path::Path,
+    key: &str,
+    w: &WorldInfo,
+    tables: &RomTables,
+    seed: u64,
+    dies: bool,
+) -> Result<u32, String> {
+    let mut cfg = ServerTuning::default();
+    cfg.game.move_check = false;
+    cfg.game.fall.enabled = false;
+    cfg.game.coop.hit_chance = [0.0; 3];
+    cfg.game.coop.melee_hit = 0.0;
+    cfg.game.coop.full_accuracy = false;
+    cfg.game.coop.max_alive = 4;
+    cfg.game.rng_seed = seed;
+    if dies {
+        cfg.game.coop.hit_chance = [1.0; 3];
+        cfg.game.coop.melee_hit = 1.0;
+        cfg.game.coop.lives = Some(1);
+    }
+    if std::env::var("NAV_LOG").is_ok() {
+        cfg.game.coop.trace_ms = 5000;
+    }
+    let hold = cfg.game.coop.hold_range;
+    let mut server = Server::with_tables(cfg, w.clone(), tables.clone(), 0);
+    // the room line as the lobby builds it (its start trigger disables the closed areas' AI volumes)
+    let trig = trig_field(rom, key, &w.announce, 0);
+    assert!(server.handle_line(
+        0,
+        &format!("room key={key} type=5 goal=0 ff=0 time=1800{trig}")
+    ));
+    for (i, n) in ["Dave", "Erin"].iter().enumerate() {
+        assert!(server.handle_line(0, &format!("user {} {} 99 0 120 {n}", 7 + i, 3 + i)));
+    }
+    let mut waiting: Vec<Peer> = ["Dave", "Erin"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let mut c = SynthConfig::named(n);
+            c.box_bounds = Some((w.extent_min, w.extent_max));
+            c.walk_step = 0.0;
+            c.mode_class_hint = Some(5);
+            Peer {
+                addr: 1 + i as u32,
+                client: SynthClient::new(c),
+                up: SimChannel::new(3 + 2 * i as u64, Faults::clean(2)),
+                down: SimChannel::new(4 + 2 * i as u64, Faults::clean(2)),
+            }
+        })
+        .collect();
+    let mut peers: Vec<Peer> = vec![waiting.pop().expect("Erin")];
+    let trace = w.trace.clone().expect("level model");
+    // the far place: the lower floor where the run's AI stood
+    let far = {
+        let top = [775.0, -1900.0, 718.0];
+        let h = trace
+            .ray(
+                V3::from_array(top),
+                V3::from_array([top[0], top[1] - 2000.0, top[2]]),
+            )
+            .ok_or("no floor below the far place")?;
+        [top[0], top[1] - 2000.0 * h.t + 54.0, top[2]]
+    };
+    const DAVE_AT: u32 = 12_000;
+    const LEAVE_AT: u32 = 60_000;
+    let mut now = 0u32;
+    let mut gone: Option<(u32, Vec<usize>)> = None;
+    let mut contact: std::collections::BTreeMap<usize, u32> = Default::default();
+    while now < LEAVE_AT + 120_000 {
+        if now == 8_000 {
+            peers[0].client.set_height(far[1]);
+            peers[0].client.walk_to(Some(far), 100_000.0);
+        }
+        if now == DAVE_AT {
+            peers.push(waiting.pop().expect("Dave"));
+        }
+        if !dies && now == LEAVE_AT {
+            peers[0].client.leave_match();
+        }
+        step(&mut server, &mut peers, now);
+        now += 10;
+        if !now.is_multiple_of(250) {
+            continue;
+        }
+        let g = server.game();
+        let alive = |n: &[u8]| {
+            g.players()
+                .values()
+                .find(|p| p.name8 == n && p.life == dc_dserver::game::Life::Alive)
+                .map(|p| p.pos)
+        };
+        let (dave, erin) = (alive(b"Dave"), alive(b"Erin"));
+        let Some(c) = g.coop() else {
+            continue;
+        };
+        if std::env::var("NAV_TRACE").is_ok() && now.is_multiple_of(5000) {
+            println!("t {now}: dave {dave:?} erin {erin:?}");
+            for a in c.ais.iter().filter(|a| a.state == AiState::Alive) {
+                println!(
+                    "   ai {} at {:?} motion {:?} target {:?}",
+                    a.slot,
+                    a.pos.map(f32::round),
+                    a.motion,
+                    a.target
+                );
+            }
+        }
+        if gone.is_none() && now > DAVE_AT + 1000 && erin.is_none() {
+            let slots = c
+                .ais
+                .iter()
+                .filter(|a| a.state == AiState::Alive)
+                .map(|a| a.slot)
+                .collect();
+            gone = Some((now, slots));
+        }
+        let (Some((at, _)), Some(d)) = (&gone, dave) else {
+            continue;
+        };
+        for a in c.ais.iter().filter(|a| a.state == AiState::Alive) {
+            let dims = a.dims([24.0, 53.0, 24.0]);
+            let eye = [a.pos[0], a.pos[1] + dims[1] * 0.8, a.pos[2]];
+            let los = trace
+                .ray(
+                    V3::from_array(eye),
+                    V3::from_array([d[0], d[1] + 42.0, d[2]]),
+                )
+                .is_none();
+            if los && dist(a.pos, d) <= hold + 1.0 {
+                contact.entry(a.slot).or_insert(now - at);
+            }
+        }
+    }
+    let (_, slots) = gone.ok_or("Erin was never gone")?;
+    let late: Vec<String> = slots
+        .iter()
+        .filter(|s| contact.get(s).is_none_or(|ms| *ms > 30_000))
+        .map(|s| {
+            let g = server.game();
+            let at = g
+                .coop()
+                .and_then(|c| c.ais.get(*s))
+                .map(|a| (a.state == AiState::Alive, a.pos.map(f32::round)));
+            let dave = g
+                .players()
+                .values()
+                .find(|p| p.name8 == b"Dave")
+                .map(|p| p.pos);
+            let far_from = match (at, dave) {
+                (Some((_, p)), Some(d)) => dist(p, d).round(),
+                _ => -1.0,
+            };
+            format!(
+                "slot {s}: contact {:?}, now {at:?}, {far_from} u from Dave",
+                contact.get(s)
+            )
+        })
+        .collect();
+    if !late.is_empty() {
+        return Err(format!(
+            "AI that did not come to Dave within 30 s: {late:?}"
+        ));
+    }
+    Ok(contact.values().copied().max().unwrap_or(0))
+}

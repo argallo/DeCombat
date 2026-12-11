@@ -12,9 +12,12 @@ use dc_client::menu::tuning::{TuningScreen, CMD_FIT, CMD_PICK_GUN, CMD_TABS};
 const HEADER_FRONT: [f32; 2] = [113.0, 132.0];
 use dc_client::menu::{Go, Menu, MenuInput, MenuOptions};
 
+/// The menu with a detached link: no connection thread, so no "connection ended" box arriving at a time the load of
+/// the machine decides (on a loaded machine it landed between a purchase reply and its box); the requests still
+/// show in the link's last-sent hook.
 fn menu() -> Option<Menu> {
     let rom = dc_rom::resolve_rom().ok()?;
-    Some(Menu::new(MenuOptions {
+    let mut m = Menu::new(MenuOptions {
         auth: "127.0.0.1:9".parse().unwrap(),
         user: "t".into(),
         link: LinkOptions::new("t"),
@@ -22,7 +25,9 @@ fn menu() -> Option<Menu> {
         font: None,
         width: 1024,
         height: 768,
-    }))
+    });
+    m.detach_link();
+    Some(m)
 }
 
 fn tap(m: &mut Menu, p: [f32; 2]) {
@@ -542,7 +547,7 @@ fn rom_modification_purchase_refusals_use_the_pages_own_boxes() {
         return;
     };
     m.open(Go::Tuning);
-    // without a lobby the link ends at once: its box is dismissed and the screen opened again
+    // any box left over is dismissed and the screen opened again
     m.update();
     while m.popup_count() > 0 {
         m.input(MenuInput::Key(dc_client::menu::MenuKey::Enter));

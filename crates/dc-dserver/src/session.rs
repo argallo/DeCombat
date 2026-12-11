@@ -494,6 +494,8 @@ pub struct Server<A: Ord + Clone + Display> {
     /// The world's triggers the doors' and switches' statements fire, and the touched ones of a co-op room (DSV-562,
     /// DSV-563).
     door_triggers: crate::doors::Triggers,
+    /// The doors' and switches' places the game's shot trace has (DSV-756).
+    mover_poses: Vec<Option<crate::game::MoverPose>>,
     /// The triggers the start scripts fired (DSV-562 seed, again at each round, DSV-564).
     door_start_fired: Vec<Vec<u8>>,
     /// Command texts the game asked to run with the world's statements (a mission AI's death command, DSV-571).
@@ -501,6 +503,13 @@ pub struct Server<A: Ord + Clone + Display> {
     /// The start texts of a mission world's statements (start-up commands, start triggers, controller), run again at a
     /// new round (DSV-571).
     mission_start: Vec<Vec<u8>>,
+    /// DSV-783: the global light as the world's statements left it, and the light last sent to every client.
+    sun: Option<crate::worldlight::SunParts>,
+    sun_sent: Option<crate::worldlight::GlobalLight>,
+    /// DSV-784: the world-settings variables as the world's statements left them (sent at each client's world entry).
+    world_vars_now: Vec<crate::evars::WorldVar>,
+    /// DSV-785: a malformed lightmap factor was logged.
+    lightmap_factor_refused: bool,
     /// The round the doors' script state belongs to, and the planned models the statements changed (their state as
     /// planned; `None`: created by a statement) (DSV-564).
     door_round: u32,
@@ -576,6 +585,8 @@ impl<A: Ord + Clone + Display> Server<A> {
             &spawn_points,
         );
         let first_tick = now.wrapping_add((1000 / cfg.tick_hz.max(1)).max(1));
+        let (sun_parts, sun_sent0) = (world.sun_parts.clone(), world.global_light);
+        let world_vars0 = world.world_vars.clone();
         Server {
             cfg,
             host,
@@ -630,9 +641,14 @@ impl<A: Ord + Clone + Display> Server<A> {
             turns: Vec::new(),
             door_delays: Vec::new(),
             door_triggers: crate::doors::Triggers::default(),
+            mover_poses: Vec::new(),
             door_start_fired: Vec::new(),
             script_texts: Vec::new(),
             mission_start: Vec::new(),
+            sun: sun_parts,
+            world_vars_now: world_vars0,
+            lightmap_factor_refused: false,
+            sun_sent: sun_sent0,
             door_round: 0,
             model_start: BTreeMap::new(),
             door_marks: BTreeMap::new(),
@@ -649,7 +665,7 @@ impl<A: Ord + Clone + Display> Server<A> {
 
     /// Plans the world-file objects once: ids from the lowest free, their files announced.
     // DC-DEFAULT: DSV-37 (proposed); CD-66 (approved) lowest free id
-    fn plan_world_objects(&mut self) {
+    fn plan_world_objects(&mut self, now: Millis) {
         if self.world_objs.is_some() {
             return;
         }
@@ -857,7 +873,17 @@ impl<A: Ord + Clone + Display> Server<A> {
             // DSV-680: a statement trace asked for before the world loaded goes on
             let trace = self.door_triggers.net.trace.take();
             self.door_triggers = crate::doors::Triggers::new(self.world.triggers.clone());
+            // DSV-756: the shot trace gets every door's place anew
+            self.mover_poses.clear();
             self.door_triggers.net.trace = trace.clone();
+            // DC-DEFAULT: DSV-755 (proposed; amends DSV-683 / DSV-742) every room knows the world's light groups, not
+            // only the rooms that run the whole trigger network (co-op, Quarantine): a switch's statements switch its
+            // room's group in every mode, and the clients get the states (before, an Overdose room switch in a team
+            // match turned and swapped its lamp models while the room's light never changed)
+            if !self.world.mission.lights.is_empty() {
+                self.door_triggers.net.objects.lights = self.world.mission.lights.clone();
+                self.door_triggers.net.reset();
+            }
             // DSV-562: the triggers the start scripts fired count as fired
             self.door_triggers.seed(&start_fired);
             self.door_start_fired = start_fired;
@@ -868,7 +894,9 @@ impl<A: Ord + Clone + Display> Server<A> {
             // DC-DEFAULT: DSV-576 (proposed) also on a round world, whose round counter starts its rounds
             // DC-DEFAULT: DSV-740 (proposed) and a Quarantine room (its elevator doors, their lock and the bars)
             if self.game.coop().is_some_and(|c| c.network) || self.game.is_infect() {
-                let seed = self.cfg.game.rng_seed ^ 0x9e37_79b9_7f4a_7c15;
+                // DSV-763: a room without `-seed` mixes its salt in (0 with a seed: the draws of today)
+                let seed =
+                    crate::script::script_seed(self.cfg.game.rng_seed, self.cfg.game.script_salt);
                 self.door_triggers.net =
                     crate::script::Network::new(self.world.mission.clone(), seed);
                 self.door_triggers.net.trace = trace;
@@ -930,6 +958,15 @@ impl<A: Ord + Clone + Display> Server<A> {
                     }
                 }
                 self.mission_start = texts.clone();
+                // DC-DEFAULT: DSV-748 (proposed) the commands the doors and switches hold (a start-on switch's on
+                // command, DSV-561) stay out of this run, whose model switches the plan already has from the start
+                // scripts: they run once the plan is made, with their models, as after the round reset (DSV-564)
+                let held: Vec<Vec<Vec<u8>>> = self
+                    .doors
+                    .iter_mut()
+                    .map(|d| std::mem::take(&mut d.fired))
+                    .chain(self.turns.iter_mut().map(|t| std::mem::take(&mut t.fired)))
+                    .collect();
                 let _models = crate::doors::run_world(
                     &mut self.doors,
                     &mut self.turns,
@@ -938,6 +975,15 @@ impl<A: Ord + Clone + Display> Server<A> {
                     texts,
                     0,
                 );
+                let slots = self
+                    .doors
+                    .iter_mut()
+                    .map(|d| &mut d.fired)
+                    .chain(self.turns.iter_mut().map(|t| &mut t.fired));
+                for (slot, mut cmds) in slots.zip(held) {
+                    cmds.append(slot);
+                    *slot = cmds;
+                }
                 self.log(format!(
                     "mission: the world's trigger network runs ({} triggers, {} counters, {} timers, {} activation boxes, {} start texts)",
                     self.door_triggers.list.len(),
@@ -1062,7 +1108,29 @@ impl<A: Ord + Clone + Display> Server<A> {
             })
             .collect();
         self.game.bind_flags(&flags);
+        // DC-DEFAULT: DSV-757 (proposed) the plain models stop shots and the AI's sight as the plan creates them
+        if matches!(
+            self.cfg.world_objects,
+            crate::worldobj::WorldObjects::World | crate::worldobj::WorldObjects::All
+        ) {
+            let planned: Vec<(Vec<u8>, bool, bool)> = objs
+                .iter()
+                .filter_map(|o| match o {
+                    crate::worldobj::WorldObject::Brush { brush, .. } => {
+                        Some((brush.name.clone(), brush.visible, brush.solid))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.game.set_sight_start(&planned);
+        }
         self.world_objs = Some(objs);
+        // DSV-748: the commands held out of the start run, before the sky table and the first creates
+        if self.doors.iter().any(|d| !d.fired.is_empty())
+            || self.turns.iter().any(|t| !t.fired.is_empty())
+        {
+            self.run_door_statements(Vec::new(), now);
+        }
         // DC-DEFAULT: DSV-112 (proposed) the world's camera objects, off at their file places
         if self.cfg.cam_shot {
             let used = &mut self.objects_used;
@@ -1125,15 +1193,17 @@ impl<A: Ord + Clone + Display> Server<A> {
             .map(|o| match o {
                 crate::worldobj::WorldObject::Brush { obj, brush } if entries.contains_key(obj) => {
                     let (off, state) = entries[obj];
+                    // DC-DEFAULT: DSV-759 (proposed) a switch whose file names no activate type has no row
+                    let row = self
+                        .turns
+                        .iter()
+                        .find(|t| t.obj == *obj)
+                        .map_or(crate::doors::DOOR_ACTIVATE_ROW, |t| t.info.activate_row);
                     crate::worldobj::brush_record_with(
                         *obj,
                         brush,
                         &pbox,
-                        Some(crate::doors::door_blob_of(
-                            crate::doors::DOOR_ACTIVATE_ROW,
-                            off,
-                            state,
-                        )),
+                        Some(crate::doors::door_blob_of(row, off, state)),
                     )
                 }
                 _ => o.record(&pbox, &|p| self.file_id_of(p)),
@@ -2231,6 +2301,18 @@ impl<A: Ord + Clone + Display> Server<A> {
         if c.phase != Phase::Linked || c.hello.is_none() || !c.files_pending.is_empty() {
             return;
         }
+        // DC-DEFAULT: DSV-784 (proposed) the world's start statements run before the first client gets the world (the
+        // room's map start trigger fires at the level start, before anyone enters): its world-settings variables
+        // already hold what they set; a file the plan announces is answered before the world is sent. A co-op room
+        // keeps its start at the first client's first load state (its mission timing, DSV-564)
+        if self.world_objs.is_none() && !self.game.is_coop() {
+            self.plan_world_objects(now);
+            self.apply_world_words();
+            return self.try_send_world(now, peer);
+        }
+        let Some(c) = self.clients.get_mut(peer) else {
+            return;
+        };
         c.phase = Phase::WorldSent;
         c.mark(Step::LoadWorld, now);
         let id = c.client_id;
@@ -2240,7 +2322,8 @@ impl<A: Ord + Clone + Display> Server<A> {
         // DC-DEFAULT: DSV-47 (proposed), DSV-53 (proposed) the step height, DSV-60 (proposed) world north and the
         // reference stack's order
         let (world_vars, north): (&[crate::evars::WorldVar], Option<f32>) = match self.cfg.evars {
-            crate::evars::EvarMode::World => (&self.world.world_vars, self.cfg.world_north),
+            // DSV-784: as the world's statements left them
+            crate::evars::EvarMode::World => (&self.world_vars_now, self.cfg.world_north),
             crate::evars::EvarMode::Off => (&[], None),
         };
         let consts = crate::clientvars::vars(&self.world.client_vars, self.cfg.step_height, north);
@@ -2274,7 +2357,7 @@ impl<A: Ord + Clone + Display> Server<A> {
                 c.mark(Step::Preload, now);
                 let id = c.client_id;
                 // the world objects are planned now: the sky table names their ids
-                self.plan_world_objects();
+                self.plan_world_objects(now);
                 let sky = self
                     .cfg
                     .send_sky_table
@@ -2310,7 +2393,8 @@ impl<A: Ord + Clone + Display> Server<A> {
                 // SPEC: RENDER_2009_addendum_styles.md §S2.1 item 2 (with the other world-bound tables)
                 // DC-DEFAULT: DSV-40 (proposed) the world's global light once per client after its world load
                 if self.cfg.global_light == crate::worldlight::LightMode::World {
-                    if let Some(l) = self.world.global_light {
+                    // DSV-783: the light as the world's statements left it (a late joiner's too)
+                    if let Some(l) = self.current_sun() {
                         self.send(peer, msg::s2c_dir_light(l.dir, l.colour, l.extra));
                         self.log(format!("client {id}: global light sent"));
                     }
@@ -2345,6 +2429,113 @@ impl<A: Ord + Clone + Display> Server<A> {
         }
     }
 
+    /// The global light's and the world-settings object's words of the statements run so far.
+    // DC-DEFAULT: DSV-783 (proposed) the global light's words set that property of the world's global light of that
+    // name; a changed light goes to every client again
+    // DC-DEFAULT: DSV-784 (proposed) the world-settings object's fog words set those world-settings variables: a client
+    // gets them with the others at its world entry (the 2009 client copies them into its fog there, cshell+0x1a6900);
+    // a client already in the world keeps the fog it entered with (no message changes it in a running world)
+    fn apply_world_words(&mut self) {
+        let sun = std::mem::take(&mut self.door_triggers.net.sun);
+        for (target, word, nums) in sun {
+            match self.sun.as_mut() {
+                Some(p) if p.name.eq_ignore_ascii_case(&target) => {
+                    p.set(word, &nums);
+                }
+                _ => self.log(format!(
+                    "world statement: a global light word to {}, not the world's global light",
+                    String::from_utf8_lossy(&target)
+                )),
+            }
+        }
+        self.send_sun_if_changed();
+        let fog = std::mem::take(&mut self.door_triggers.net.fog);
+        for (target, word, nums) in fog {
+            let ours = self
+                .world
+                .settings_name
+                .as_ref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&target));
+            if !ours {
+                self.log(format!(
+                    "world statement: a fog word to {}, not the world's world settings",
+                    String::from_utf8_lossy(&target)
+                ));
+                continue;
+            }
+            // DC-DEFAULT: DSV-785 (proposed) the lightmap factor: the three components as the statement gives them,
+            // only when each is within 0..255 (else not applied, logged once)
+            if word == crate::script::FogWord::LightmapFactor {
+                let name = self.world.lightmap_factor_name.clone();
+                if crate::evars::set_lightmap_factor(
+                    &mut self.world_vars_now,
+                    name.as_deref(),
+                    &nums,
+                ) {
+                    self.log(
+                        "world statement: the lightmap factor set for the clients that enter"
+                            .into(),
+                    );
+                } else if !self.lightmap_factor_refused {
+                    self.lightmap_factor_refused = true;
+                    self.log(format!(
+                        "world statement: a lightmap factor with a component outside 0..255 or missing ({} number(s)), not applied",
+                        nums.len()
+                    ));
+                }
+                continue;
+            }
+            let changed = crate::evars::set_values(&mut self.world_vars_now, word.labels(), &nums);
+            if changed > 0 {
+                self.log(format!(
+                    "world statement: {changed} world-settings variable(s) changed ({word:?}) for the clients that enter"
+                ));
+            }
+        }
+    }
+
+    /// DSV-783: the global light to send now (`None`: the world has none, or `-globallight off`).
+    fn current_sun(&self) -> Option<crate::worldlight::GlobalLight> {
+        if self.cfg.global_light != crate::worldlight::LightMode::World {
+            return None;
+        }
+        match &self.sun {
+            Some(p) => p.light(),
+            None => self.world.global_light,
+        }
+    }
+
+    /// DSV-783: sends the global light again to every client that has the world when it changed since the last send.
+    // SPEC: UDP_SESSION_2009_B.md §8.4 (`S2C_DIR_LIGHT`, reliable; the client's reader hands the light to its world
+    // interface whenever it comes)
+    fn send_sun_if_changed(&mut self) {
+        let l = self.current_sun();
+        if l == self.sun_sent {
+            return;
+        }
+        self.sun_sent = l;
+        let Some(l) = l else {
+            return;
+        };
+        let peers: Vec<A> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| matches!(c.phase, Phase::Preloading | Phase::InWorld))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in &peers {
+            self.send(p, msg::s2c_dir_light(l.dir, l.colour, l.extra));
+        }
+        self.log(format!(
+            "world statement: global light changed (colour {:.0} {:.0} {:.0}, to ambient {:.2}), sent to {} client(s)",
+            l.colour[0],
+            l.colour[1],
+            l.colour[2],
+            l.extra,
+            peers.len()
+        ));
+    }
+
     /// In-world clients other than `peer`: `(peer, pid, object id)`.
     fn others_in_world(&self, peer: &A) -> Vec<(A, u8, u16)> {
         self.clients
@@ -2361,7 +2552,7 @@ impl<A: Ord + Clone + Display> Server<A> {
     // any record or game message that names the object); GAME_MESSAGES_2009_S2C.md §10 step 3
     // DC-DEFAULT: DC-C2S-12 (proposed) team spawn point (replaces the round-robin of DSV-1)
     fn place_in_world(&mut self, now: Millis, peer: &A) {
-        self.plan_world_objects();
+        self.plan_world_objects(now);
         let obj = (FIRST_OBJECT_ID..=u16::MAX - 1)
             .find(|i| !self.objects_used.contains(i))
             .unwrap_or(FIRST_OBJECT_ID);
@@ -4617,6 +4808,7 @@ impl<A: Ord + Clone + Display> Server<A> {
                 recs.push(r);
             }
         }
+        self.sync_mover_poses();
         // DSV-270: the commands of the doors that changed state and the delayed statements due now
         // DC-DEFAULT: DSV-563 (proposed) a co-op room runs the triggers its living players walk into (their door,
         // trigger and model statements: the mission's door unlocks); other rooms do not
@@ -4807,6 +4999,7 @@ impl<A: Ord + Clone + Display> Server<A> {
                 self.apply_game(now);
             }
         }
+        self.apply_world_words();
         // DC-DEFAULT: DSV-571 / DSV-572 / DSV-574 (proposed) what the statements ask of the co-op rules
         let effects = std::mem::take(&mut self.door_triggers.net.effects);
         if !effects.is_empty() {
@@ -4874,6 +5067,47 @@ impl<A: Ord + Clone + Display> Server<A> {
         }
     }
 
+    /// The doors' and switches' places to the game's shot trace when one changed (DSV-756).
+    // DC-DEFAULT: DSV-756 (proposed)
+    fn sync_mover_poses(&mut self) {
+        let poses: Vec<Option<crate::game::MoverPose>> = self
+            .doors
+            .iter()
+            .map(|d| {
+                let pos = d.pos();
+                let shift = [0, 1, 2].map(|k| pos[k] - d.info.closed[k]);
+                (shift != [0.0; 3]).then_some(crate::game::MoverPose {
+                    shift,
+                    pivot: [0.0; 3],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                })
+            })
+            .chain(self.turns.iter().map(|t| {
+                let rot = t.rot();
+                (rot != [0.0, 0.0, 0.0, 1.0]).then_some(crate::game::MoverPose {
+                    shift: [0.0; 3],
+                    pivot: t.info.pivot,
+                    rot,
+                })
+            }))
+            .collect();
+        if poses == self.mover_poses {
+            return;
+        }
+        let names: Vec<Vec<u8>> = self
+            .doors
+            .iter()
+            .map(|d| d.info.name.clone())
+            .chain(self.turns.iter().map(|t| t.info.name.clone()))
+            .collect();
+        for (k, (name, pose)) in names.iter().zip(&poses).enumerate() {
+            if self.mover_poses.get(k) != Some(pose) {
+                self.game.set_mover_pose(name, *pose);
+            }
+        }
+        self.mover_poses = poses;
+    }
+
     /// A new round (round modes reuse the server, GMD-24): the triggers as at the start (no fires but the start
     /// scripts', the file's locks), every door's and switch's lock as in the file, nothing delayed, the models the
     /// statements changed back as planned (the ones they created removed); then each switch that is on runs its on
@@ -4881,6 +5115,10 @@ impl<A: Ord + Clone + Display> Server<A> {
     // DC-DEFAULT: DSV-564 (proposed)
     fn door_script_reset(&mut self, now: Millis) {
         self.door_triggers.reset();
+        // DSV-783 / DSV-784: the global light and the world settings as the file has them; the start texts below set
+        // them again
+        self.sun = self.world.sun_parts.clone();
+        self.world_vars_now = self.world.world_vars.clone();
         self.door_triggers.seed(&self.door_start_fired);
         self.door_delays.clear();
         self.script_texts.clear();

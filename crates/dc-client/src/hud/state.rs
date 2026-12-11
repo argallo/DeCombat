@@ -831,6 +831,8 @@ impl HudState {
         if r.complete {
             let v = self.coop_rows.entry(r.pid).or_default();
             v.total = r.mode_m2;
+            // CLI-1981: the record also writes the board row's play points (cshell+0x7ea90)
+            v.play_points = r.mode_m2;
             v.lifetime_ms = r.mode_m3;
             v.kill_score = u32::from(r.mode_m4);
         }

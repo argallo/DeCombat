@@ -42,6 +42,7 @@ by player-minute, times and angles pooled over events; shares pooled, their dist
 
 import argparse
 import bisect
+import collections
 import json
 import math
 import os
@@ -345,6 +346,13 @@ MOVE_PATH_MS = 5000           # the path's straightness is taken over windows th
 MOVE_PATH_MIN = 100.0         # ... that made at least this much way
 MOVE_GAP_MS = 250             # a gap between samples longer than this breaks a run
 OVERLAP_CELL = 256.0          # the heat maps' cell for the overlap figure (units)
+MOVE_PRESS_MS = 300           # pressed at a wall: over this long ...
+MOVE_PRESS_MADE = 20.0        # ... the place made less than this (flat) ...
+MOVE_PRESS_SPEED = 100.0      # ... while the velocity at both ends said moving faster than this the same way, on foot
+MOVE_KNIFE = 0                # the weapon id of the knife (the melee weapon every loadout carries)
+AIM_ON_DEG = 8.0              # the crosshair is on a seen foe within this (flat) ...
+AIM_ON_RANGE = 1500.0         # ... and this distance
+AIM_SWAP_MS = 1500            # a swap: a stretch on a foe with no shot, the next on another foe within this
 
 
 def _wrap_deg(a):
@@ -362,7 +370,13 @@ def movement_stats(r, num, shots, hits):
 
     m = {"alive_ms": 0, "fight_ms": 0, "travel_ms": 0, "jumps_fight": 0, "jumps_travel": 0, "air": 0, "crouch": 0,
          "ladder": 0, "samples": 0, "speed": [], "stops": [], "turn": [], "held": 0, "turn_n": 0,
-         "shots": 0, "shots_crouch": 0, "shots_air": 0, "straight": []}
+         "shots": 0, "shots_crouch": 0, "shots_air": 0, "straight": [], "pressed_ms": 0, "knife_travel": 0,
+         "travel_n": 0, "hits_by": 0, "heads_by": 0}
+    for _, e in hits:
+        if e["by"] == num and e["victim"] != num:
+            m["hits_by"] += 1
+            m["heads_by"] += e.get("zone") == 1
+    back = collections.deque()  # (t, sample) of the last MOVE_PRESS_MS
     prev = None
     stop_from = None
     win = []  # (t, pos) of the current path window
@@ -373,6 +387,7 @@ def movement_stats(r, num, shots, hits):
             if stop_from is not None and prev is not None and prev[0] - stop_from >= MOVE_STOP_MS:
                 m["stops"].append(prev[0] - stop_from)
             prev, stop_from, win = None, None, []
+            back.clear()
             continue
         stance_at.append((t, p["stance"]))
         fight = in_fight(t)
@@ -388,6 +403,19 @@ def movement_stats(r, num, shots, hits):
             q = prev[1]
             if q["stance"] in ("stand", "crouch") and p["stance"] == "air" and p["vel"][1] > MOVE_JUMP_VY:
                 m["jumps_fight" if fight else "jumps_travel"] += 1
+            if not fight:
+                m["travel_n"] += 1
+                m["knife_travel"] += p.get("weapon") == MOVE_KNIFE
+            # pressed at a wall: moving the same way at both ends of MOVE_PRESS_MS and next to no way made
+            while back and back[0][0] < t - MOVE_PRESS_MS:
+                back.popleft()
+            if back and t - back[0][0] >= MOVE_PRESS_MS - 50 and p["stance"] in ("stand", "crouch"):
+                o = back[0][1]
+                so = math.hypot(o["vel"][0], o["vel"][2])
+                made = math.hypot(p["pos"][0] - o["pos"][0], p["pos"][2] - o["pos"][2])
+                same = sp > MOVE_PRESS_SPEED and so > MOVE_PRESS_SPEED and                     (p["vel"][0] * o["vel"][0] + p["vel"][2] * o["vel"][2]) / (sp * so) > 0.8
+                if same and made < MOVE_PRESS_MADE:
+                    m["pressed_ms"] += dt
             if not fight and dt > 0:
                 rate = abs(_wrap_deg(math.degrees(p["yaw"] - q["yaw"]))) * 1000.0 / dt
                 m["turn"].append(rate)
@@ -396,6 +424,8 @@ def movement_stats(r, num, shots, hits):
         else:
             win = []
             stop_from = None
+            back.clear()
+        back.append((t, p))
         if sp > MOVE_MOVING:
             m["speed"].append(sp)
             if stop_from is not None and prev is not None and prev[0] - stop_from >= MOVE_STOP_MS:
@@ -433,7 +463,8 @@ def trigger_stats(r, num, at, sights, shots):
     between each shot and the nearest-to-the-line foe the server says he sees (`fire_err_*`); the flat angle between
     his view and the nearest-to-it seen foe at each sample 150..1000 ms after a shot of his and not within 150 ms
     before his next (`hold_err_deg`); the shots a burst and the gaps inside a burst (shots TRIGGER_BURST_MS apart)."""
-    out = {"fire_err_deg": [], "fire_err_u": [], "hold_err_deg": [], "burst_len": [], "shot_gap_ms": []}
+    out = {"fire_err_deg": [], "fire_err_u": [], "hold_err_deg": [], "burst_len": [], "shot_gap_ms": [],
+           "in_sight_ms": 0, "stretches": 0, "stretch_fired": 0, "swaps": 0}
     shot_ev = [(t, e) for k, t, e in r.events if k == "shot" and e["num"] == num]
     for t, e in shot_ev:
         now = at(t)
@@ -473,6 +504,45 @@ def trigger_stats(r, num, at, sights, shots):
         if best is not None:
             out["hold_err_deg"].append(best)
     del times
+    # the crosshair on a seen foe (AIM_ON_*): stretches on one foe, the share with a shot, swaps to another foe
+    # without a shot (AIM_SWAP_MS)
+    stretch = []
+    prev_t = None
+    for t, rows in r.samples:
+        dt = 0 if prev_t is None else min(t - prev_t, 100)
+        prev_t = t
+        me = next((p for p in rows if p["num"] == num), None)
+        if not me or not me["alive"] or not finite(me["pos"]):
+            continue
+        seen = sights.seen_by(num, t)
+        on = []
+        near = False
+        for p in rows:
+            if p["num"] in seen and p["alive"] and finite(p["pos"]):
+                to = (p["pos"][0] - me["pos"][0], p["pos"][2] - me["pos"][2])
+                if math.hypot(*to) >= AIM_ON_RANGE:
+                    continue
+                near = True
+                a = abs(_wrap_deg(math.degrees(math.atan2(to[0], to[1]) - me["yaw"])))
+                if a <= AIM_ON_DEG:
+                    on.append((a, p["num"]))
+        if not near:
+            continue
+        out["in_sight_ms"] += dt
+        if not on:
+            continue
+        foe = min(on)[1]
+        if stretch and stretch[-1][0] == foe and t - stretch[-1][2] <= 100:
+            stretch[-1][2] = t
+        else:
+            stretch.append([foe, t, t])
+    for i, (foe, a, b) in enumerate(stretch):
+        j = bisect.bisect_left(st, a)
+        fired = j < len(st) and st[j] <= b + 50
+        out["stretches"] += 1
+        out["stretch_fired"] += fired
+        if not fired and i + 1 < len(stretch) and stretch[i + 1][0] != foe and stretch[i + 1][1] - b <= AIM_SWAP_MS:
+            out["swaps"] += 1
     n = 1
     for a, b in zip(st, st[1:]):
         if b - a <= TRIGGER_BURST_MS:
@@ -1097,12 +1167,17 @@ COMPARE_MEASURES = (
     ("shots_crouched", "shots fired crouched %", "share", None),
     ("shots_in_air", "shots fired in the air %", "share", None),
     ("straight", "path length / way made", "events", "{:.2f}"),
+    ("pressed", "time pressed at a wall %", "share", None),
+    ("knife_travel", "knife out travelling %", "share", None),
     # the trigger (trigger_stats): accurate when he fires, loose between shots
     ("fire_err_deg", "aim at the shot deg (seen foe)", "events", "{:.1f}"),
     ("fire_err_u", "  the same in units", "events", "{:.0f}"),
     ("hold_err_deg", "view off the foe between shots", "events", "{:.1f}"),
     ("burst_len", "shots a burst", "events", "{:.0f}"),
     ("shot_gap_ms", "shot gap in a burst ms", "events", "{:.0f}"),
+    ("aim_fired", "crosshair on a foe, fired %", "share", None),
+    ("aim_swaps_per_min", "  swapped foes, no shot /min", "per_min", "{:.1f}"),
+    ("head_share", "his hits on the head %", "share", None),
 )
 # the measures shown with their 90th percentile too
 P90_MEASURES = ("speed", "turn")
@@ -1153,6 +1228,9 @@ def compare(recs, rules, contact_range=CONTACT_RANGE):
         if tr:
             for k in ("fire_err_deg", "fire_err_u", "hold_err_deg", "burst_len", "shot_gap_ms"):
                 add(k, tr[k])
+            if "stretches" in tr:
+                tally("aim_fired", tr["stretch_fired"], tr["stretches"])
+                tally("aim_swaps_per_min", tr["swaps"], tr["in_sight_ms"])
         mv = o["raw"].get("move")
         if mv:
             tally("jumps_per_min", mv["jumps_travel"] + mv["jumps_fight"], mv["alive_ms"])
@@ -1168,6 +1246,10 @@ def compare(recs, rules, contact_range=CONTACT_RANGE):
             add("stop_ms", mv["stops"])
             add("turn", mv["turn"])
             add("straight", mv["straight"])
+            if "pressed_ms" in mv:
+                tally("pressed", mv["pressed_ms"], mv["alive_ms"])
+                tally("knife_travel", mv["knife_travel"], mv["travel_n"])
+                tally("head_share", mv["heads_by"], mv["hits_by"])
     order = ([PEOPLE] if PEOPLE in groups else []) + sorted(g for g in groups if g not in (PEOPLE, UNKNOWN_STYLE)) + \
         ([UNKNOWN_STYLE] if UNKNOWN_STYLE in groups else [])
     measures = []

@@ -1332,6 +1332,7 @@ impl ModelScene {
                     Fetch::Ready(Some(l)) => {
                         let inst = self.instance(ctx, renderer, &l);
                         self.fx_models.insert(m, inst);
+                        self.fx_models.insert_files(m.id, l.files.clone());
                     }
                     Fetch::Ready(None) => self.fx_models.fail(m.id),
                     Fetch::Pending => {}

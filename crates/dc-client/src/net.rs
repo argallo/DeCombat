@@ -1377,6 +1377,8 @@ struct Shared {
     zero_health_logged: bool,
     /// The server's step height (`S2C_EVAR`) and how many of the session's variables were already looked at.
     step_height: Option<f32>,
+    /// CLI-2009: the server's fog variables so far.
+    fog_vars: FogVars,
     evars_scanned: usize,
     /// Sound cues since the last frame.
     sound_cues: Vec<SoundCue>,
@@ -2856,6 +2858,10 @@ fn net_main(shared: Arc<Mutex<Shared>>, opts: NetOptions) {
                     let ok = s.send_game_message(now, true, shell, &body);
                     sent += (ok && shell == UP_MOVE_EVENT) as u64;
                 }
+                // CLI-1998: the test pilot's console lines (the keyed placement requests)
+                for line in crate::steps::take_console() {
+                    s.send_console(now, &line);
+                }
             }
             g.notices_sent += sent;
             let out = g.session.as_mut().map(|s| s.poll(now)).unwrap_or_default();
@@ -3098,6 +3104,97 @@ pub fn step_height_of(name: &str, value: &str) -> Option<f32> {
     value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
+/// CLI-2009: the world-settings fog variables a server sent (fog enable, near, far, red, green, blue, sky near, sky
+/// far), by the hash of the client's variable name (the names stay in the user's ROM; the server sends them).
+// SPEC: UDP_SESSION_2009_B.md §8.6 (the world-settings set sent before `S2C_LOAD_WORLD`; a variable the server did not
+// send reads 0); CAPTURE_rust3_RUSTSTACK_VALIDATION.md §3.3 (the client names)
+// EVIDENCE: cshell+0x1a6900 / cshell+0x1a6840 (at world entry the client copies the server's fog enable, near, far,
+// red, green, blue and sky-fog values into its fog console values)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FogVars {
+    pub values: [Option<f32>; 8],
+    /// CLI-2010: the lightmap factor's three components (each 0..=255), when the server sent the variable.
+    pub lightmap: Option<[u8; 3]>,
+}
+
+/// CLI-2010: the lightmap factor's components from the variable's text: exactly three numbers, each 0..=255
+/// (truncated to integers), else `None`.
+pub fn lightmap_factor_of(text: &str) -> Option<[u8; 3]> {
+    let c: Vec<f32> = text
+        .split_whitespace()
+        .map(|t| t.parse::<f32>().ok().filter(|v| (0.0..=255.0).contains(v)))
+        .collect::<Option<_>>()?;
+    (c.len() == 3).then(|| [c[0] as u8, c[1] as u8, c[2] as u8])
+}
+
+/// CLI-2010: the name key of the lightmap-factor variable (h:4bfc9635c6295c1c/15).
+// SPEC: CAPTURE_rust3_RUSTSTACK_VALIDATION.md §3.3; RENDER_2009.md §13
+// EVIDENCE: cshell+0x1a6900 (at world entry the client reads this server variable as text, full white when it is
+// missing, and hands "<name> <text>" to the engine console)
+pub const LIGHTMAP_FACTOR_KEY: ([u8; 8], usize) =
+    ([0x4b, 0xfc, 0x96, 0x35, 0xc6, 0x29, 0x5c, 0x1c], 15);
+
+/// Name keys of [`FogVars`] in its order (first 8 bytes of SHA-256 of the client's name, and its length).
+pub const FOG_VAR_KEYS: [([u8; 8], usize); 8] = [
+    ([0xb4, 0x2e, 0x42, 0x32, 0xc6, 0x6d, 0x28, 0xc4], 9),
+    ([0x63, 0xcb, 0x48, 0x90, 0x1b, 0x40, 0xa0, 0x7e], 8),
+    ([0x06, 0x8c, 0x8f, 0x33, 0x71, 0x6e, 0xac, 0x9c], 7),
+    ([0x6a, 0x3a, 0xa1, 0x36, 0xd4, 0xa2, 0xc3, 0x41], 4),
+    ([0xcb, 0x7c, 0xae, 0x2a, 0x3c, 0x30, 0x69, 0xb3], 4),
+    ([0xcc, 0xd5, 0x5f, 0xe4, 0xa2, 0x19, 0x14, 0x54], 4),
+    ([0x10, 0xeb, 0x82, 0x75, 0xf0, 0x99, 0x17, 0xef], 11),
+    ([0x38, 0x85, 0x26, 0x3f, 0x3d, 0x41, 0x06, 0x45], 10),
+];
+
+impl FogVars {
+    /// Takes one `S2C_EVAR` pair when its name is a fog variable and its value a finite number (the last one wins).
+    pub fn take(&mut self, name: &str, value: &str) {
+        let n = name.as_bytes();
+        // DC-DEFAULT: CLI-2010 (proposed) the lightmap factor: three numbers, each 0..255 (anything else is ignored)
+        if n.len() == LIGHTMAP_FACTOR_KEY.1 && dc_world::hash16(n) == LIGHTMAP_FACTOR_KEY.0 {
+            if let Some(c) = lightmap_factor_of(value) {
+                self.lightmap = Some(c);
+            }
+            return;
+        }
+        let Some(i) = FOG_VAR_KEYS
+            .iter()
+            .position(|k| k.1 == n.len() && dc_world::hash16(n) == k.0)
+        else {
+            return;
+        };
+        if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+            self.values[i] = Some(v);
+        }
+    }
+
+    /// The server sent at least one fog variable.
+    pub fn any(&self) -> bool {
+        self.values.iter().any(Option::is_some) || self.lightmap.is_some()
+    }
+
+    /// CLI-2010: the renderer's lightmap texture factor (packed ARGB, alpha 255) from the server's lightmap factor;
+    /// 0 (white, the renderer's default) when the server sent none.
+    pub fn lightmap_tfactor(&self) -> u32 {
+        self.lightmap.map_or(0, |[r, g, b]| {
+            0xff00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+        })
+    }
+
+    /// The world and sky fog as the 2009 client sets them from these values: a missing one reads 0, the colour
+    /// truncated to 0..255, no fog when the enable is 0 or near equals far; the sky keeps the world's enable and colour
+    /// with its own range (the same rules `dc_render::world_fog` applies to the world file's values).
+    pub fn fogs(&self) -> (Option<dc_render::Fog>, Option<dc_render::Fog>) {
+        let v = |i: usize| self.values[i].unwrap_or(0.0);
+        let colour = [v(3), v(4), v(5)].map(|c| c.trunc().clamp(0.0, 255.0));
+        let on = v(0) != 0.0;
+        let make = |near: f32, far: f32| {
+            (on && (far - near).abs() > 1e-6).then_some(dc_render::Fog { near, far, colour })
+        };
+        (make(v(1), v(2)), make(v(6), v(7)))
+    }
+}
+
 /// Handle to a running network session (cheap to clone; the window takes the [`NetWorld`] itself).
 #[derive(Clone)]
 pub struct NetHandle {
@@ -3280,6 +3377,7 @@ impl NetWorld {
             hud_own: (None, None),
             zero_health_logged: false,
             step_height: None,
+            fog_vars: FogVars::default(),
             evars_scanned: 0,
             sound_cues: Vec::new(),
             fx_events: Vec::new(),
@@ -3766,16 +3864,19 @@ impl WorldSource for NetWorld {
         // SPEC: MOVEMENT_2009.md §7 step 2; GAME_MESSAGES_2009_S2C.md §3.2; DC-DEFAULT: CLI-58 (proposed)
         let (mut step_height, scanned) = (g.step_height, g.evars_scanned);
         let mut sprint_allowed = false;
+        let mut fog_vars = std::mem::take(&mut g.fog_vars);
         if let Some(s) = g.session.as_ref() {
             for (name, value) in s.obs.evars.iter().skip(scanned) {
                 if let Some(v) = step_height_of(name, value) {
                     step_height = Some(v);
                 }
+                fog_vars.take(name, value);
             }
             sprint_allowed = s.obs.sprint_allowed.unwrap_or(false);
         }
         g.evars_scanned = g.session.as_ref().map_or(scanned, |s| s.obs.evars.len());
         g.step_height = step_height;
+        g.fog_vars = fog_vars;
         // client-hudgaps: every local weapon change (a 0x7f sent) shows the HUD's weapon panel
         // EVIDENCE: cshell+0x479d0 / 0x483e0 / 0x488d0 (the weapon-change paths call the panel's show and select)
         if g.arsenal.stats.selects != g.panel_selects {
@@ -3861,6 +3962,13 @@ impl WorldSource for NetWorld {
                 o
             }),
             cam_shot,
+            // CLI-2009: the server's fog variables
+            server_fog: g.fog_vars.any().then(|| g.fog_vars.clone()),
+            // CLI-2007: the server's global light
+            sun: g
+                .session
+                .as_ref()
+                .and_then(|s| s.obs.dir_light.map(|l| (l, s.obs.dir_lights))),
             // client-hudgaps: the sky table with its objects resolved now
             sky: g.session.as_ref().and_then(|s| {
                 crate::objects::sky_table(s.obs.sky_block.as_ref(), &s.obs.sky_ids, &s.table)
@@ -4643,6 +4751,45 @@ pub mod meter;
 
 #[cfg(test)]
 mod tests {
+
+    /// CLI-2009: the server's fog variables give the fog by their name hashes: a missing one reads 0, enable 0 or
+    /// near = far is no fog, the sky keeps the world's enable and colour with its own range.
+    #[test]
+    fn the_fog_follows_the_server_variables() {
+        use super::{FogVars, FOG_VAR_KEYS};
+        let mut f = FogVars::default();
+        assert!(!f.any());
+        f.take("not a fog name", "1");
+        assert!(!f.any());
+        // the names are hashed; build the vars directly by index
+        f.values = [Some(1.0), Some(100.0), Some(900.0), Some(30.7), Some(300.0), None, Some(0.0), Some(0.0)];
+        let (world, sky) = f.fogs();
+        let world = world.unwrap();
+        assert_eq!((world.near, world.far, world.colour), (100.0, 900.0, [30.0, 255.0, 0.0]));
+        assert!(sky.is_none(), "sky near = far: no sky fog");
+        f.values[0] = Some(0.0);
+        assert_eq!(f.fogs(), (None, None));
+        assert_eq!(FOG_VAR_KEYS.len(), 8);
+    }
+
+    /// CLI-2010: the lightmap factor's text gives the renderer's factor only with three numbers in 0..255.
+    #[test]
+    fn the_lightmap_factor_takes_three_components_in_range() {
+        use super::{lightmap_factor_of, FogVars};
+        let parse = |text: &str| FogVars {
+            lightmap: lightmap_factor_of(text),
+            ..FogVars::default()
+        };
+        assert_eq!(lightmap_factor_of("1 2"), None);
+        assert_eq!(lightmap_factor_of("1 2 x"), None);
+        assert_eq!(lightmap_factor_of("-1 2 3"), None);
+        assert_eq!(FogVars::default().lightmap_tfactor(), 0, "no variable: white");
+        assert_eq!(parse("180 140 130").lightmap_tfactor(), 0xffb4_8c82);
+        assert_eq!(parse("193 170 1168").lightmap_tfactor(), 0);
+        let mut f = FogVars::default();
+        f.take("not the name", "1 2 3");
+        assert!(!f.any());
+    }
 
     /// LOC-3: `--ticket` / `DC_SEAT_TICKET` on a direct join: the flag wins, a blank variable is unset, both need a
     /// direct address (the variable is ignored without one), a bad value is an error that does not quote it, and the

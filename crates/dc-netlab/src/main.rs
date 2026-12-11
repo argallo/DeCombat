@@ -3,7 +3,7 @@
 //! ```text
 //! dc-netlab quick|soak|ci|campus [--rom <dir> | --direct] [--minutes <m>] [--players <n>] [--parallel <n>]
 //!           [--only <name,...>] [--out <dir>] [--bin-dir <dir>] [--seed <n>] [--dserver-args <text>]
-//!           [--xfail <profile,...>] [--strict] [--bot-kit <slot:item,...>]
+//!           [--xfail <profile,...>] [--strict] [--bot-kit <slot:item,...|wear>]
 //! dc-netlab run --mix good:6,wifi:2,... [--mode <key>] [--map <n>] [--skills <a,b,...>] [--styles <a,b,...>] [same options]
 //! dc-netlab list [--rom <dir>]
 //! dc-netlab judge --out <run folder>       (judges an earlier run again from its files)
@@ -19,7 +19,7 @@ use dc_netlab::RunConfig;
 
 const USAGE: &str = "usage: dc-netlab quick|soak|ci|campus [--rom <dir> | --direct] [--minutes <m>] [--players <n>]
                  [--parallel <n>] [--only <name,...>] [--out <dir>] [--bin-dir <dir>] [--seed <n>]
-                 [--dserver-args <text>] [--xfail <profile,...>] [--strict] [--bot-kit <slot:item,...>]
+                 [--dserver-args <text>] [--xfail <profile,...>] [--strict] [--bot-kit <slot:item,...|wear>]
        dc-netlab run --mix good:6,wifi:2,... [--mode <key>] [--map <n>] [--skills <a,b,...>] [--styles <a,b,...>] [same options]
        dc-netlab list [--rom <dir>]
        dc-netlab judge --out <run folder> [--xfail <profile,...>]   (judge an earlier run again from its files)

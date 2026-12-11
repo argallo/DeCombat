@@ -466,6 +466,12 @@ pub fn door_blob_of(row: u8, disabled: bool, state: u8) -> BitWriter {
 // uses (the switches name no activate type, so the 2009 target text would be none; row 0's texts are the ones the
 // prompt element draws its use image for, cshell+0x82b34)
 pub const DOOR_ACTIVATE_ROW: u8 = 0;
+/// The row of an entry whose object names no activate type: no row of the table, so the client's target text is none
+/// and no use prompt shows (the 2009 target code: row by id, none for an unknown row).
+// DISASM: cshell+0x2e5850 (row by id), cshell+0x2b3176..0x2b3193 (target text = row field [state], -1 = none)
+// DC-DEFAULT: DSV-759 (proposed; amends DSV-561's row 0 for the switches) the byte 0xff: the 2009 server's value for
+// "none" is not traced, any id outside the table's rows gives the same client result
+pub const NO_ACTIVATE_ROW: u8 = 0xff;
 /// Activate states: open (the "close the door" text) and closed (the "open the door" text).
 // DISASM: cshell+0x2e5a00 (field 0 = on, field 1 = off)
 pub const ACTIVATE_ON: u8 = 0;
@@ -716,6 +722,9 @@ pub struct TurnInfo {
     pub link: Vec<u8>,
     /// The file marks it locked: it starts locked until a script unlocks it (DSV-560).
     pub locked: bool,
+    /// The activate-type row of its entry: [`DOOR_ACTIVATE_ROW`], or [`NO_ACTIVATE_ROW`] when the file names no
+    /// activate type (DSV-759).
+    pub activate_row: u8,
 }
 
 fn prop_bool(o: &dc_world::Object<'_>, k: PropHash) -> Option<bool> {
@@ -856,9 +865,26 @@ pub fn turn_infos(w: &dc_world::World<'_>) -> Vec<TurnInfo> {
             .unwrap_or(false),
             sounds,
             link: text(o, PROP_DOOR_LINK),
+            activate_row: if no_activate_type(o) {
+                NO_ACTIVATE_ROW
+            } else {
+                DOOR_ACTIVATE_ROW
+            },
         });
     }
     out
+}
+
+/// The activate-type property and the editor's "none" value of it (hash of the text and length).
+// OBSERVED: the ROM world files (hashes only; 2026-12-09 scratch survey over dc-world: the 23 sliding and 42 rotating
+// doors name an activate type, all but one the same; both rotating switches, Overdose's light switches, name none)
+pub const PROP_ACTIVATE_TYPE: PropHash = ([0xd4, 0xbe, 0x27, 0xd4, 0x25, 0x73, 0x31, 0x54], 12);
+pub const ACTIVATE_TYPE_NONE: PropHash = ([0x6e, 0x9c, 0x96, 0x0f, 0xd0, 0x25, 0xb2, 0xe5], 6);
+
+/// Whether the object's activate type is the editor's "none".
+fn no_activate_type(o: &dc_world::Object<'_>) -> bool {
+    let t = text(o, PROP_ACTIVATE_TYPE);
+    (dc_world::hash16(&t), t.len()) == ACTIVATE_TYPE_NONE
 }
 
 /// Change record of a turning door: `cf` = position and rotation, the full-precision position, velocity 0 (the
@@ -1786,6 +1812,53 @@ impl Run<'_> {
             });
             return Taken::ModelOff;
         }
+        // DC-DEFAULT: DSV-783 (proposed; the 2009 server's handling of these words is not in the tree) the global
+        // light's words go to the session, which sets that property of the light of that name and sends the light again
+        if let Some(word) = sc::SunWord::of(w) {
+            let nums: Vec<f32> = words[1..]
+                .iter()
+                .filter_map(|v| std::str::from_utf8(v).ok()?.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .collect();
+            if nums.is_empty() || net.sun.len() >= sc::EFFECTS_MAX {
+                net.skipped = net.skipped.saturating_add(1);
+                return Taken::Unread;
+            }
+            net.sun.push((target.to_vec(), word, nums));
+            return Taken::Sun;
+        }
+        // DC-DEFAULT: DSV-784 (proposed; the 2009 server's handling of these words is not in the tree) the world-settings
+        // object's fog words go to the session, which sets those world-settings variables for the clients that enter
+        if let Some(word) = sc::FogWord::of(w) {
+            let nums: Vec<f32> = words[1..]
+                .iter()
+                .filter_map(|v| std::str::from_utf8(v).ok()?.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .collect();
+            if nums.is_empty() || net.fog.len() >= sc::EFFECTS_MAX {
+                net.skipped = net.skipped.saturating_add(1);
+                return Taken::Unread;
+            }
+            net.fog.push((target.to_vec(), word, nums));
+            return Taken::Fog;
+        }
+        // DSV-750: the words the objects below take; any other word is counted as not handled (it was filed with
+        // them and did nothing)
+        // DC-DEFAULT: DSV-750 (proposed)
+        if ![
+            WORD_ON,
+            WORD_OFF,
+            WORD_LOCK,
+            WORD_UNLOCK,
+            WORD_TRIGGER,
+            WORD_VISIBLE,
+            WORD_SOLID,
+        ]
+        .contains(&w)
+        {
+            net.not_handled = net.not_handled.saturating_add(1);
+            return Taken::NotHandled;
+        }
         if w == WORD_LOCK || w == WORD_UNLOCK {
             net.set_activate_lock(target, w == WORD_LOCK);
         }
@@ -2045,6 +2118,7 @@ mod use_tests {
         };
         let lever = |name: &str, other: &str, z: f32| TurnInfo {
             link: Vec::new(),
+            activate_row: DOOR_ACTIVATE_ROW,
             locked: false,
             name: name.as_bytes().to_vec(),
             kind: TurnKind::Door,
@@ -2278,6 +2352,7 @@ mod turn_tests {
     fn info(away: bool) -> TurnInfo {
         TurnInfo {
             link: Vec::new(),
+            activate_row: DOOR_ACTIVATE_ROW,
             locked: false,
             name: b"Turn".to_vec(),
             kind: TurnKind::Door,
@@ -2536,6 +2611,7 @@ mod script_tests {
                 ..DoorSounds::default()
             },
             link: Vec::new(),
+            activate_row: DOOR_ACTIVATE_ROW,
             locked,
         }
     }
@@ -3309,6 +3385,7 @@ mod script_bound_tests {
             cmds: DoorCmds::default(),
             sounds: DoorSounds::default(),
             link: Vec::new(),
+            activate_row: DOOR_ACTIVATE_ROW,
             locked: false,
         };
         let mut doors: Vec<Door> = Vec::new();

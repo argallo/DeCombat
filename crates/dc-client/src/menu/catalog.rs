@@ -149,6 +149,22 @@ pub mod pins {
     // the prefix)
     pub const RESULT_PAGE: Pin = pin("result page name", 0x3e2eb0, "4d02631f90178714", 11);
     pub const RESULT_BACK: Pin = pin("result background tiles", 0x3e2e7c, "b59d2d49b0d87ef4", 48);
+    /// CLI-2003: the result screen's mark pictures, in [`super::result::ResultMark`] order: the team win, lose and
+    /// draw pictures, the single-list win and draw pictures, and the infection class's game-over picture.
+    // EVIDENCE: cshell+0x1326b0 (team classes: the winner value 0 -> VA 0x374e2f9c, the own team -> VA 0x374e2f4c,
+    // else VA 0x374e2f74), cshell+0x137720 (classes 6 / 9: the first row the own name -> the FFA win picture, else
+    // the FFA draw picture; class 0xb: the game-over picture whoever leads)
+    pub const RESULT_MARKS: [Pin; 6] = [
+        pin("result mark win", 0x3e2f4c, "bcd15c85b0165fab", 38),
+        pin("result mark lose", 0x3e2f74, "70bfb1eea6032f33", 38),
+        pin("result mark draw", 0x3e2f9c, "79e604a8db3e9422", 37),
+        pin("result mark single-list win", 0x3e2f0c, "bb2afe29438fc070", 42),
+        pin("result mark single-list draw", 0x3e2ee0, "3ec72e269c79c149", 41),
+        pin("result mark infection game over", 0x3e3384, "f0275d8fe5e60582", 54),
+    ];
+    /// CLI-2004: the summary window's picture of the Quarantine result page (class 0xb).
+    // EVIDENCE: cshell+0x132b80 (class 0xb: window 2 takes this picture in place of the plain summary picture)
+    pub const RESULT_SUMMARY_QRT: Pin = pin("result summary picture, Quarantine", 0x3e3184, "2a3c995abd5c7cf1", 55);
     /// The room list screen's own textures for the chat page's Enter button, in the order its build hands them to
     /// the button's texture setter (state letters A, B, D, C of one prefix).
     // EVIDENCE: cshell+0x1211b0 (room list screen build: chat window 2 control 0 -> vtable +0x164 with these four
@@ -430,6 +446,10 @@ pub struct CodePaths {
     pub ok_icon: Option<String>,
     pub result_page: Option<String>,
     pub result_back: Option<String>,
+    /// [`pins::RESULT_MARKS`] (not counted by [`CodePaths::resolved`]).
+    pub result_marks: [Option<String>; 6],
+    /// [`pins::RESULT_SUMMARY_QRT`] (not counted by [`CodePaths::resolved`]).
+    pub result_summary_qrt: Option<String>,
     pub lobby_enter: [Option<String>; 4],
     /// w3-options: the options / report / help literals (not counted by [`CodePaths::resolved`]).
     pub overlay: OverlayPaths,
@@ -459,6 +479,8 @@ impl CodePaths {
             ok_icon: r(&pins::OK_ICON),
             result_page: r(&pins::RESULT_PAGE),
             result_back: r(&pins::RESULT_BACK),
+            result_marks: pins::RESULT_MARKS.map(|p| r(&p)),
+            result_summary_qrt: r(&pins::RESULT_SUMMARY_QRT),
             lobby_enter: pins::LOBBY_ENTER.map(|p| r(&p)),
             overlay: OverlayPaths::from_cshell(pe),
             goal_points: read_pinned_wide(pe, &pins::GOAL_POINTS_FORM),

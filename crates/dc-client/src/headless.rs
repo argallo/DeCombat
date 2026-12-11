@@ -106,6 +106,107 @@ pub const STALLS_KEPT: usize = 256;
 /// PNG files waiting for the writer thread before a save blocks the frame loop.
 pub const PNG_QUEUE: usize = 8;
 
+/// A wall-clock-paced run is behind its frame step when its frames take this many times the step (the mean over a
+/// [`PACE_WINDOW_MS`] window).
+pub const PACE_BEHIND: f64 = 1.5;
+/// The window over which a wall-clock-paced run's frame time is measured (ms).
+pub const PACE_WINDOW_MS: f64 = 1000.0;
+/// After its first warning a run that stays behind warns again at most this often (ms).
+pub const PACE_WARN_EVERY_MS: f64 = 60_000.0;
+
+/// Watches a wall-clock-paced run ([`HeadlessOptions::realtime`]) against its frame step. The simulation advances
+/// one fixed step a frame whatever the frame took (that keeps runs repeatable), so a run whose frames take longer
+/// than the step runs its own body slower than the wall clock: the server's clock and the other players go on in
+/// real time. The watch says so: one line when a measuring window's mean frame time is over [`PACE_BEHIND`] times
+/// the step, then at most one a [`PACE_WARN_EVERY_MS`]; and the achieved rate of the whole run.
+#[derive(Debug, Clone)]
+pub struct PaceWatch {
+    step_ms: f64,
+    window_start: Option<f64>,
+    window_frames: u32,
+    last_warn: Option<f64>,
+    /// The longest mean frame time of a measuring window (ms).
+    slowest: f64,
+    first: Option<f64>,
+    last: f64,
+    frames: u64,
+}
+
+impl PaceWatch {
+    pub fn new(step_ms: f64) -> PaceWatch {
+        PaceWatch {
+            step_ms,
+            window_start: None,
+            window_frames: 0,
+            last_warn: None,
+            slowest: 0.0,
+            first: None,
+            last: 0.0,
+            frames: 0,
+        }
+    }
+
+    /// A frame that started at `now_ms` (wall clock, any origin); the warning line when one is due.
+    pub fn frame(&mut self, now_ms: f64) -> Option<String> {
+        self.first.get_or_insert(now_ms);
+        self.last = now_ms;
+        self.frames += 1;
+        let start = *self.window_start.get_or_insert(now_ms);
+        let span = now_ms - start;
+        if span < PACE_WINDOW_MS || self.window_frames == 0 {
+            self.window_frames += 1;
+            return None;
+        }
+        let mean = span / f64::from(self.window_frames);
+        self.slowest = self.slowest.max(mean);
+        self.window_start = Some(now_ms);
+        self.window_frames = 1;
+        let due = self
+            .last_warn
+            .is_none_or(|t| now_ms - t >= PACE_WARN_EVERY_MS);
+        if mean <= PACE_BEHIND * self.step_ms || !due {
+            return None;
+        }
+        self.last_warn = Some(now_ms);
+        Some(format!(
+            "dc-client: headless run behind its frame step: step {:.3} ms ({:.0} fps), achieved {:.2} ms ({:.0} fps) over the last {:.1} s: the own body moves at {:.0}% of real time (the fixed step is kept)",
+            self.step_ms,
+            1000.0 / self.step_ms,
+            mean,
+            1000.0 / mean,
+            span / 1000.0,
+            100.0 * self.step_ms / mean
+        ))
+    }
+
+    /// The achieved rate of the whole run (frames per second; `None` before two frames).
+    pub fn achieved_fps(&self) -> Option<f64> {
+        let span = self.last - self.first?;
+        (self.frames > 1 && span > 0.0).then(|| (self.frames - 1) as f64 * 1000.0 / span)
+    }
+
+    /// The run's pace for its summary.
+    pub fn note(&self) -> Option<String> {
+        let fps = self.achieved_fps()?;
+        let slow = if self.slowest > 0.0 {
+            format!(
+                "; slowest second {:.0} fps (the own body at {:.0}%)",
+                1000.0 / self.slowest,
+                (100.0 * self.step_ms / self.slowest).min(100.0)
+            )
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "pace: step {:.3} ms ({:.0} fps), achieved {:.1} fps over the run (the own body at {:.0}% of real time){slow}",
+            self.step_ms,
+            1000.0 / self.step_ms,
+            fps,
+            (100.0 * fps * self.step_ms / 1000.0).min(100.0)
+        ))
+    }
+}
+
 /// A late frame of a wall-clock-paced run (see [`STALL_MS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameStall {
@@ -436,6 +537,8 @@ pub struct HeadlessReport {
     pub stalls: Vec<FrameStall>,
     /// The longest wall time between two frame starts of a wall-clock-paced run (ms).
     pub longest_frame_ms: u32,
+    /// A wall-clock-paced run's step and achieved rate ([`PaceWatch::note`]).
+    pub pace_note: Option<String>,
     /// One mark per frame against a source with a session clock ([`ClockMark`]).
     pub clock_marks: Vec<ClockMark>,
     /// The weapon the frame source held up for the first-person view, each time it changed: (frame, session clock,
@@ -489,7 +592,7 @@ impl HeadlessReport {
 
     pub fn summary(&self) -> String {
         format!(
-            "{}\n  adapter {} | font {}\n  frames {} ticks {} spawn {:?}\n  start {:?} end {:?} y [{:.1}, {:.1}] path_xz {:.1} jumps {} landings {} supported {}\n  \
+            "{}\n  adapter {} | font {}\n  frames {} ticks {} spawn {:?}{}\n  start {:?} end {:?} y [{:.1}, {:.1}] path_xz {:.1} jumps {} landings {} supported {}\n  \
              nan ticks {} nan frames {} tunnel ticks {} fell out {} | images {} render {:.2} ms/frame | digest {:#018x}\n  \
              server: corrections {} remote frames {} boxes drawn {} nan remotes {} state {:?} session over at frame {:?}
                models: instances drawn {} characters drawn {} own weapon frames {} fire frames {} {}",
@@ -499,6 +602,10 @@ impl HeadlessReport {
             self.frames,
             self.ticks,
             self.spawn.map(|s| (s.pos.to_array(), s.yaw)),
+            self.pace_note
+                .as_deref()
+                .map(|p| format!(" | {p}"))
+                .unwrap_or_default(),
             self.start.to_array(),
             self.end.to_array(),
             self.min_y,
@@ -794,6 +901,7 @@ pub fn run_headless(
     crate::watchdog::phase(crate::watchdog::Phase::Headless);
     // the steps' `go_to` plans over the match world
     crate::steps::set_nav_world(|| Some(std::sync::Arc::new(world.collision.clone())));
+    let mut pace = PaceWatch::new(opts.frame_us as f64 / 1000.0);
     for f in 0..opts.frames {
         let frame_began = Instant::now();
         crate::watchdog::frame();
@@ -812,7 +920,12 @@ pub fn run_headless(
             crate::prof::note(crate::prof::Note::Corrections, 1);
         }
         let mut fs = source.frame_state();
+        // the steps' `collect` walks over the pickups
+        crate::steps::set_pickups(fs.drops.iter().map(|d| (d.obj, d.pos)).collect());
         if opts.realtime {
+            if let Some(line) = pace.frame(started.elapsed().as_secs_f64() * 1000.0) {
+                eprintln!("{line}");
+            }
             if let Some(p) = prev_start {
                 let wall_ms = frame_began
                     .duration_since(p)
@@ -842,6 +955,18 @@ pub fn run_headless(
         // client-hudgaps: the server's sky table (view box, sky objects)
         if let Some(sky) = &fs.sky {
             world.apply_sky(sky);
+        }
+        // CLI-2007: the sun follows the server's light
+        if let Some((l, n)) = fs.sun {
+            world.apply_sun(l, n);
+        }
+        // CLI-2009: the fog of the server's world-settings variables
+        if let Some(f) = &fs.server_fog {
+            world.apply_server_fog(f);
+            // CLI-2010: the server's lightmap factor (0 = white when it sent none)
+            if let Some(g) = gpu.as_mut() {
+                g.renderer.set_lightmap_tfactor(f.lightmap_tfactor());
+            }
         }
         let cw = &world.collision;
         for (kind, a) in &fs.view_sets {
@@ -1197,6 +1322,7 @@ pub fn run_headless(
                     if let Some(x) = fx.as_mut() {
                         let list = x.runner.models_at(fx_ms);
                         m.update_fx_models(&g.ctx, &g.renderer, &list, lights);
+                        x.runner.set_model_points(m.fx_models.points());
                         report.fx_models_drawn += u64::from(m.fx_models.drawn);
                     }
                     laps.lap(PS::Drops);
@@ -1289,6 +1415,10 @@ pub fn run_headless(
                         .collect(),
                     _ => Vec::new(),
                 };
+                // a shot asked for this frame is read back also with the profiler on (its frames are not read)
+                if shot.is_some() || step_shot.is_some() {
+                    g.target.read_next();
+                }
                 let img = g.target.render_with_xray(
                     &g.ctx,
                     &g.renderer,
@@ -1359,6 +1489,9 @@ pub fn run_headless(
         }
     }
     crate::events::screen("match_end");
+    if opts.realtime {
+        report.pace_note = pace.note();
+    }
     if prof_on {
         prof_rec.finish_with(gpu.as_ref().map(|g| &g.ctx.device));
     }
@@ -1388,6 +1521,7 @@ pub fn run_headless(
         .collect();
     report.end = player.state.pos;
     crate::steps::set_own_position(None);
+    crate::steps::set_pickups(Vec::new());
     report.final_digest = player.state.digest();
     report.nan_ticks = nan;
     report.tunnel_ticks = tunnel;
@@ -1431,4 +1565,60 @@ pub fn ensure_dir(dir: &Path) -> Result<(), ClientError> {
 /// docs/RENDER_DETERMINISM_CONTRACT.md section 2.1), since its HUD frames differ.
 pub fn hud_every_frame() -> bool {
     !crate::prof::on() || crate::prof::config().hud_force
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    /// Feeds frames every `frame_ms` from `t` for `secs` seconds; the warning lines.
+    fn feed(w: &mut PaceWatch, t: &mut f64, frame_ms: f64, secs: f64) -> Vec<String> {
+        let mut out = Vec::new();
+        let end = *t + secs * 1000.0;
+        while *t < end {
+            out.extend(w.frame(*t));
+            *t += frame_ms;
+        }
+        out
+    }
+
+    #[test]
+    fn a_run_on_its_step_never_warns_and_reports_its_rate() {
+        let mut w = PaceWatch::new(16.667);
+        let mut t = 0.0;
+        assert!(feed(&mut w, &mut t, 16.667, 30.0).is_empty());
+        let fps = w.achieved_fps().unwrap();
+        assert!((fps - 60.0).abs() < 0.5, "{fps}");
+        assert!(w
+            .note()
+            .unwrap()
+            .contains("(the own body at 100% of real time)"));
+    }
+
+    #[test]
+    fn a_run_behind_its_step_warns_once_then_once_a_minute() {
+        // a 1 ms step whose frames take 14 ms (about 72 fps): the body moves at 7% of real time
+        let mut w = PaceWatch::new(1.0);
+        let mut t = 0.0;
+        let first = feed(&mut w, &mut t, 14.0, 59.0);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            first[0].contains("step 1.000 ms") && first[0].contains("7% of real time"),
+            "{}",
+            first[0]
+        );
+        assert_eq!(feed(&mut w, &mut t, 14.0, 62.0).len(), 1);
+        let fps = w.achieved_fps().unwrap();
+        assert!((fps - 1000.0 / 14.0).abs() < 0.5, "{fps}");
+    }
+
+    #[test]
+    fn a_short_hitch_under_a_second_does_not_warn() {
+        let mut w = PaceWatch::new(16.667);
+        let mut t = 0.0;
+        assert!(feed(&mut w, &mut t, 16.667, 5.0).is_empty());
+        // one 300 ms stall, then on time again: the window's mean stays under 1.5 x the step
+        t += 300.0;
+        assert!(feed(&mut w, &mut t, 16.667, 5.0).is_empty());
+    }
 }

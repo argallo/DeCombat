@@ -78,6 +78,12 @@ pub struct CoopRowValues {
     pub kill_score: u32,
     /// +0x208: the total combo column.
     pub combo: u32,
+    /// The co-op board row's play points (+0x808 of the board row, not the result record): written by the full 0x6b
+    /// record and by 0xd7 sub 1 and sub 3, so a hit's points (sub 3) move the board as they move the HUD score.
+    // EVIDENCE: cshell+0x2c430 (its 0xd7 case calls cshell+0x7ef20 in sub 1 and in sub 3), cshell+0x7ef20 (writes the
+    // board row's +0x808 and sorts the rows)
+    // DC-DEFAULT: CLI-1981 (proposed) the call's values are the message's player id and total, as the sub 1 record write
+    pub play_points: u32,
 }
 
 impl CoopRowValues {

@@ -107,12 +107,13 @@ fn fs_flat(i: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(fogged(c.rgb, i.depth, frame.fog_colour.rgb), c.a);
 }
 
-// Bucket 1: T0 * D (x2); alpha T0.a * D.a.
+// Bucket 1: T0 * D (x2), then * F on stage 1 when `lightmap_tfactor` is set (F_lm is white otherwise, and a
+// product with 1.0 is exact); alpha T0.a * D.a.
 fn vertex_lit(i: VertexOut) -> vec4<f32> {
     let t = sample0(i.uv0);
     let a = t.a * i.colour.a;
     alpha_test(a);
-    let c = clamp(t.rgb * i.colour.rgb * frame.params.x, vec3<f32>(0.0), vec3<f32>(1.0));
+    let c = clamp(t.rgb * i.colour.rgb * frame.params.x, vec3<f32>(0.0), vec3<f32>(1.0)) * frame.lm_factor.rgb;
     return vec4<f32>(c, a);
 }
 
@@ -158,6 +159,15 @@ fn fs_lightmapped_texture(i: VertexOut) -> @location(0) vec4<f32> {
     alpha_test(t.a);
     let c = clamp(t.rgb * frame.lm_factor.rgb * frame.params.y, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(fogged(c, i.depth, neutral_fog()), t.a);
+}
+
+// A world model's self-lit mask (DC_DEFAULTS.md CLI-1999): the unlit texture over its lit section, blended by the
+// texture's alpha (RENDER_2009 5.2, the reading of the `hi` buckets: the extra stage restores the unlit texture where
+// its alpha is high).
+@fragment
+fn fs_self_lit_overlay(i: VertexOut) -> @location(0) vec4<f32> {
+    let t = sample0(i.uv0);
+    return vec4<f32>(fogged(t.rgb, i.depth, frame.fog_colour.rgb), t.a);
 }
 
 // Bucket 20: bucket 10 without the vertex colour stage, multiplied into the frame like bucket 15.

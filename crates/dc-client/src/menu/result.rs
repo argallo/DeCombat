@@ -193,6 +193,177 @@ pub fn coop_mark_of(value: Option<u8>) -> usize {
     }
 }
 
+/// CLI-2004 / CLI-2005: the single-list pages' keys of the result screen's style section: window 0's back picture
+/// (classes 6, 9, 0xb), and per class the operation picture, the goal picture's name form (one integer) and the goal
+/// picture's place (6 and 0xb; class 9 has the operation picture only).
+// EVIDENCE: cshell+0x132b80 (classes 6 / 9 / 0xb: window 0's back picture from `BACK`; class 6: control 7 from
+// `FFA_OPERATION`, control 8 from `FFA_GOAL_FORM` with the session's goal, moved to `FFA_GOAL_AT` and shown; class 9:
+// control 8 hidden, control 7 from `BOUNTY_OPERATION`; class 0xb: as class 6 with the `QRT_` keys)
+mod single_keys {
+    use crate::menu::catalog::{key, KeyPin};
+    pub const BACK: KeyPin = key("61005d3f88ace198", 13);
+    pub const FFA_OPERATION: KeyPin = key("b3a2012ee374de84", 12);
+    pub const FFA_GOAL_FORM: KeyPin = key("bfc44da8c0f57f55", 11);
+    pub const FFA_GOAL_AT: KeyPin = key("25cc6969e6613c83", 11);
+    pub const BOUNTY_OPERATION: KeyPin = key("90012fa9ed7f9499", 15);
+    pub const QRT_OPERATION: KeyPin = key("7519d7f505a1f69f", 12);
+    pub const QRT_GOAL_FORM: KeyPin = key("3f26e7d38be0b326", 11);
+    pub const QRT_GOAL_AT: KeyPin = key("ed4134cb48e984c9", 11);
+}
+
+/// The free-for-all (One Man Army) and Bounty mode classes.
+pub const FFA_CLASS: u8 = 6;
+pub const BOUNTY_CLASS: u8 = 9;
+
+/// The Quarantine mode class.
+pub const QRT_CLASS: u8 = 11;
+/// Window 0's column texts that take the Quarantine caption (left and right list's fourth column).
+pub const QRT_COLUMN_TEXTS: [i32; 2] = [0x10, 0x17];
+/// Their CRes string in class 0xb (the other classes: 0x4fb, the page's own).
+// EVIDENCE: cshell+0x132b80 (controls 0x10 and 0x17 of window 0: string 0x18af in class 0xb, 0x4fb otherwise)
+pub const QRT_COLUMN_TEXT_ID: i32 = 0x18af;
+/// Window 0's mode pictures: operation, goal, the page's own, the intro caption.
+pub const MODE_OPERATION: i32 = 7;
+pub const MODE_GOAL: i32 = 8;
+pub const MODE_CAPTION: i32 = 10;
+
+/// C `sprintf` of one integer into a name form: the first `%d` / `%i` conversion (with flags and a width) takes
+/// `v`, `%%` is one percent sign; a form without a conversion is returned as it is.
+pub fn format_one_int(form: &str, v: i32) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    let mut it = form.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if it.peek() == Some(&'%') {
+            it.next();
+            out.push('%');
+            continue;
+        }
+        let mut flags = String::new();
+        while let Some(&d) = it.peek().filter(|d| "-+ 0#".contains(**d)) {
+            flags.push(d);
+            it.next();
+        }
+        let mut digits = String::new();
+        while let Some(&d) = it.peek().filter(|d| d.is_ascii_digit()) {
+            digits.push(d);
+            it.next();
+        }
+        let spec = format!("{flags}{digits}");
+        match it.next() {
+            Some('d' | 'i') if !done => {
+                done = true;
+                let left = flags.contains('-');
+                let zero = flags.contains('0') && !left;
+                let width: usize = digits.parse().unwrap_or(0);
+                let mut n = v.to_string();
+                if flags.contains('+') && v >= 0 {
+                    n.insert(0, '+');
+                }
+                let pad = width.saturating_sub(n.len());
+                if left {
+                    out.push_str(&n);
+                    out.extend(std::iter::repeat_n(' ', pad));
+                } else if zero {
+                    let (sign, digits) = if n.starts_with(['-', '+']) { n.split_at(1) } else { ("", n.as_str()) };
+                    out.push_str(sign);
+                    out.extend(std::iter::repeat_n('0', pad));
+                    out.push_str(digits);
+                } else {
+                    out.extend(std::iter::repeat_n(' ', pad));
+                    out.push_str(&n);
+                }
+            }
+            Some(o) => {
+                out.push('%');
+                out.push_str(&spec);
+                out.push(o);
+            }
+            None => {
+                out.push('%');
+                out.push_str(&spec);
+            }
+        }
+    }
+    out
+}
+
+/// CLI-2004 / CLI-2005: the single-list result pages as the 2009 screen draws them (classes 6, 9 and 0xb): window 0
+/// takes the free-for-all back picture and its mode pictures are shown: the class's operation picture, the goal
+/// picture of the room's goal at its own place (6 and 0xb; hidden in 9), the page's own picture and the intro's
+/// caption. In class 0xb the two lists' fourth column header takes the Quarantine caption and the summary window the
+/// Quarantine summary picture.
+// EVIDENCE: cshell+0x132b80 (every window-0 control 0..0x1a shown, then for 6 / 9 / 0xb controls 1..6 hidden and
+// window 0's back picture from the style key; control 10 the intro caption picture (shell +0x16e61); classes 6 / 0xb:
+// control 7 the operation picture, control 8 `sprintf(form, session +0x118)` placed at the style pair and shown;
+// class 9: control 8 hidden, control 7 its operation picture; class 0xb: window 2 the Quarantine summary picture and
+// controls 0x10 / 0x17 string 0x18af), cshell+0x1684c0 (0x389: session +0x118 := the room's goal, +0x74),
+// cshell+0x168680 (0x3035 type 8: the room's goal, and session +0x118 := it)
+// DC-DEFAULT: CLI-2004 (proposed) an empty intro caption hides control 10 (2009: an empty picture name)
+fn single_list_page(sheet: &mut Sheet, cat: &Catalog, result: &MatchResult, goal: i32) {
+    let class = result.mode_class.unwrap_or(0);
+    let (operation, goal_keys) = match class {
+        FFA_CLASS => (&single_keys::FFA_OPERATION, Some((&single_keys::FFA_GOAL_FORM, &single_keys::FFA_GOAL_AT))),
+        BOUNTY_CLASS => (&single_keys::BOUNTY_OPERATION, None),
+        QRT_CLASS => (&single_keys::QRT_OPERATION, Some((&single_keys::QRT_GOAL_FORM, &single_keys::QRT_GOAL_AT))),
+        _ => return,
+    };
+    let style = |k| {
+        cat.style(UiScreen::Screen7, k)
+            .map(|t| t.trim().trim_matches('"').trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    if let (Some(t), Some(i)) = (style(&single_keys::BACK), sheet.window_index(WINDOW_TEAMS)) {
+        if let Look::Panel { tex, .. } = &mut sheet.parts[i].look {
+            *tex = t;
+        }
+    }
+    if class == QRT_CLASS {
+        if let (Some(t), Some(i)) = (cat.paths.result_summary_qrt.clone(), sheet.window_index(WINDOW_SUMMARY)) {
+            if let Look::Panel { tex, .. } = &mut sheet.parts[i].look {
+                *tex = t;
+            }
+        }
+        let caption = cat.text(QRT_COLUMN_TEXT_ID);
+        for id in QRT_COLUMN_TEXTS {
+            sheet.set_text(WINDOW_TEAMS, id, &caption);
+        }
+    }
+    let set = |sheet: &mut Sheet, id: i32, t: Option<String>| {
+        let shown = t.is_some();
+        if let (Some(t), Some(p)) = (t, sheet.part_mut(WINDOW_TEAMS, id, WidgetKind::Image)) {
+            if let Look::Panel { tex, .. } = &mut p.look {
+                *tex = t;
+            }
+        }
+        sheet.show(WINDOW_TEAMS, id, WidgetKind::Image, shown);
+    };
+    set(sheet, MODE_OPERATION, style(operation));
+    set(
+        sheet,
+        MODE_GOAL,
+        goal_keys.and_then(|(form, _)| style(form)).map(|f| format_one_int(&f, goal)),
+    );
+    set(
+        sheet,
+        MODE_CAPTION,
+        result.operation.clone().filter(|t| !t.trim().is_empty()),
+    );
+    sheet.show(WINDOW_TEAMS, 9, WidgetKind::Image, true);
+    if let (Some(at), Some(p)) = (
+        goal_keys.and_then(|(_, at)| super::catalog::pair(cat.style(UiScreen::Screen7, at))),
+        sheet.part_mut(WINDOW_TEAMS, MODE_GOAL, WidgetKind::Image),
+    ) {
+        // the 2009 position setter's place is the screen's (as cshell+0x1211b0's, CLI-467)
+        p.pos = at;
+        p.placed = true;
+    }
+}
+
 /// The class-5 entry sound of the result screen by the co-op result code (CLI-1975): 2 the win sound, 3 / 4 / 5 the
 /// lose sound, anything else none.
 // EVIDENCE: cshell+0x1326b0
@@ -618,7 +789,7 @@ impl ResultScreen {
         sheet.show_window(WINDOW_SUMMARY, true);
         sheet.show_window(WINDOW_CLAN_SUMMARY, false);
         // DC-DEFAULT: CLI-272 (amended, proposed) no abused-game notice, no mode / goal / map images (picked per
-        // mode class in cshell+0x132b80 from the game client's map and mode state, not yet traced to its sources),
+        // mode class in cshell+0x132b80; classes 6 / 9 / 0xb draw them, CLI-2004 / CLI-2005),
         // no bonus marks in the summary (no item or internet-cafe bonus); the level-up window opens below when the
         // own level changed
         sheet.show_window(WINDOW_LEVEL_UP, false);
@@ -713,23 +884,26 @@ impl ResultScreen {
             .map(|k| super::catalog::pair(cat.style(UiScreen::Screen7, k)))
             .collect::<Option<Vec<_>>>()
             .and_then(|v| <[[i32; 2]; 5]>::try_from(v).ok());
-        // the mark over the lists: the scoreboard's header of the own result (the page's own image stays without
-        // a ROM header)
-        // DC-DEFAULT: CLI-272 (proposed) the result page's mark image shows the HUD's win / lose / draw header by the
-        // own team (the 2009 pick of that image in cshell+0x132b80 is not traced)
-        if let Some([win, lose, draw]) = header_textures(cat) {
-            let pick = match result.own_won() {
+        // the mark over the lists: the 2009 picture of the result (CLI-2003, EVIDENCE cshell+0x1326b0 /
+        // cshell+0x137720 in `MatchResult::mark`); without that literal the scoreboard's header of the own result
+        // (CLI-272), else the page's own image
+        let pinned = result
+            .mark()
+            .and_then(|m| cat.paths.result_marks[m as usize].clone());
+        let header = || {
+            let [win, lose, draw] = header_textures(cat)?;
+            match result.own_won() {
                 Some(true) => win,
                 Some(false) => lose,
                 None => draw,
-            };
-            if let (Some(t), Some(p)) = (
-                pick,
-                sheet.part_mut(WINDOW_TEAMS, MARK_IMAGE, WidgetKind::Image),
-            ) {
-                if let Look::Panel { tex, .. } = &mut p.look {
-                    *tex = t;
-                }
+            }
+        };
+        if let (Some(t), Some(p)) = (
+            pinned.or_else(header),
+            sheet.part_mut(WINDOW_TEAMS, MARK_IMAGE, WidgetKind::Image),
+        ) {
+            if let Look::Panel { tex, .. } = &mut p.look {
+                *tex = t;
             }
         }
         // the team score digits (window 0 controls 1..6) are hidden in the single-list classes (One Man Army and the
@@ -739,6 +913,9 @@ impl ResultScreen {
         let single = result.one_ranking();
         for id in SCORE_LEFT.iter().chain(SCORE_RIGHT.iter()) {
             sheet.show(WINDOW_TEAMS, *id, WidgetKind::Image, !single);
+        }
+        if single {
+            single_list_page(&mut sheet, cat, &result, data.room.goal);
         }
         let (left, right) = result.sides();
         for (ids, team) in [(SCORE_LEFT, left), (SCORE_RIGHT, right)] {
@@ -1165,6 +1342,11 @@ impl ResultScreen {
         if self.result.mode_class == Some(5) {
             return coop_entry_sound(self.result.coop_stage);
         }
+        // CLI-2003: class 0xb plays the win sound whoever leads (its game-over mark)
+        // EVIDENCE: cshell+0x137720 (class 0xb: sound 0xf when none is set)
+        if self.result.mode_class == Some(11) {
+            return Some(SOUND_RESULT_WIN);
+        }
         Some(if self.result.own_won() == Some(true) {
             SOUND_RESULT_WIN
         } else {
@@ -1509,6 +1691,53 @@ mod tests {
         assert_eq!(out.len(), 4, "one line per player");
     }
 
+    /// CLI-2003: a Quarantine result shows the game-over mark and plays the win sound whatever the kill scores and
+    /// the own place (part 8: a won match drawn as a draw); a team result keeps the win / lose / draw pick. The six
+    /// pinned pictures resolve in the user's ROM. Skipped without CA_ROM.
+    #[test]
+    fn rom_quarantine_result_shows_the_game_over_mark_and_the_win_sound() {
+        use super::super::frontfx::{SOUND_RESULT_LOSE, SOUND_RESULT_WIN};
+        let Some(rom) = dc_rom::test_rom() else {
+            println!("skipped: CA_ROM unset");
+            return;
+        };
+        let mut cat = Catalog::from_rom(&rom, 1024, 768).expect("catalog");
+        assert!(
+            cat.paths.result_marks.iter().all(Option::is_some),
+            "every mark literal resolves"
+        );
+        // stand-in names: which of the six the screen picks
+        cat.paths.result_marks = [0, 1, 2, 3, 4, 5].map(|i| Some(format!("mark{i}.dtx")));
+        let mark = |r: MatchResult| {
+            let data = MenuData {
+                result: Some(r),
+                ..MenuData::default()
+            };
+            let s = ResultScreen::new(&cat, &data);
+            let tex = match &s.sheet.part(WINDOW_TEAMS, MARK_IMAGE, WidgetKind::Image).map(|p| &p.look) {
+                Some(Look::Panel { tex, .. }) => Some(tex.clone()),
+                _ => None,
+            };
+            (tex, s.entry_sound())
+        };
+        let mut r = MatchResult::sample();
+        r.mode_class = Some(11);
+        r.winner = 1;
+        r.score = [0, 0];
+        for row in &mut r.rows {
+            row.kills = 0;
+        }
+        r.rows[2].kills = 1;
+        assert_eq!(mark(r.clone()), (Some("mark5.dtx".into()), Some(SOUND_RESULT_WIN)));
+        r.mode_class = Some(2);
+        r.winner = 2;
+        assert_eq!(mark(r.clone()), (Some("mark1.dtx".into()), Some(SOUND_RESULT_LOSE)));
+        r.winner = 1;
+        assert_eq!(mark(r.clone()), (Some("mark0.dtx".into()), Some(SOUND_RESULT_WIN)));
+        r.winner = 0;
+        assert_eq!(mark(r), (Some("mark2.dtx".into()), Some(SOUND_RESULT_LOSE)));
+    }
+
     #[test]
     fn coop_mark_follows_the_result_code() {
         // the entry sound: none for a value outside the switch
@@ -1539,6 +1768,7 @@ mod tests {
                 lifetime_ms: 125_000,
                 kill_score: 40,
                 combo: 3,
+                play_points: 0,
             };
         }
         r
@@ -1622,6 +1852,92 @@ mod tests {
         assert_eq!(seen[1], seen[2], "3 and 4: the failed picture");
         assert_eq!(seen[3], seen[4], "5 and no value: the timed-out picture");
         assert!(seen[0] != seen[1] && seen[1] != seen[3] && seen[0] != seen[3]);
+    }
+
+    /// CLI-2004: the goal picture's name form takes one integer as C `sprintf` does.
+    #[test]
+    fn the_goal_form_takes_one_integer() {
+        assert_eq!(format_one_int("a_%d_b.dtx", 7), "a_7_b.dtx");
+        assert_eq!(format_one_int("a%02d.dtx", 3), "a03.dtx");
+        assert_eq!(format_one_int("a%3d|%-3d|", 5), "a  5|%-3d|");
+        assert_eq!(format_one_int("%-3d|", 5), "5  |");
+        assert_eq!(format_one_int("%+d %i", 4), "+4 %i");
+        assert_eq!(format_one_int("100%% %d", -2), "100% -2");
+        assert_eq!(format_one_int("plain.dtx", 9), "plain.dtx");
+        assert_eq!(format_one_int("%s%", 9), "%s%");
+    }
+
+    /// CLI-2004 / CLI-2005 with the user's ROM: the single-list results (classes 6, 9, 0xb) draw window 0 with the
+    /// free-for-all back picture and their class's operation picture; 6 and 0xb the goal picture of the room's goal at
+    /// the style's place (9 hides it); 0xb alone the Quarantine column caption and summary picture; a team result
+    /// keeps the page's own pictures. Skipped without CA_ROM.
+    #[test]
+    fn rom_single_list_results_draw_their_own_pictures() {
+        let Some(rom) = dc_rom::test_rom() else {
+            println!("skipped: CA_ROM unset");
+            return;
+        };
+        let cat = Catalog::from_rom(&rom, 1024, 768).expect("catalog");
+        let tex = |s: &ResultScreen, layer: i32, id: i32, kind: WidgetKind| -> String {
+            let p = if kind == WidgetKind::Window {
+                s.sheet.window_index(layer).map(|i| &s.sheet.parts[i])
+            } else {
+                s.sheet.part(layer, id, kind)
+            };
+            match &p.expect("part").look {
+                Look::Panel { tex, .. } => tex.clone(),
+                o => panic!("{o:?}"),
+            }
+        };
+        let screen = |class: u8, goal: i32, caption: Option<&str>| {
+            let mut r = MatchResult::sample();
+            r.mode_class = Some(class);
+            r.operation = caption.map(str::to_string);
+            let mut data = MenuData {
+                result: Some(r),
+                ..MenuData::default()
+            };
+            data.room.goal = goal;
+            ResultScreen::new(&cat, &data)
+        };
+        let team = screen(1, 5, None);
+        let ffa = screen(FFA_CLASS, 15, Some("caption.dtx"));
+        let bounty = screen(BOUNTY_CLASS, 15, Some("caption.dtx"));
+        let q5 = screen(QRT_CLASS, 5, Some("caption.dtx"));
+        let q7 = screen(QRT_CLASS, 7, None);
+        let (w, img) = (WidgetKind::Window, WidgetKind::Image);
+        let back = tex(&q5, WINDOW_TEAMS, 0, w);
+        assert!(back.to_ascii_lowercase().ends_with(".dtx"), "{back}");
+        assert_ne!(back, tex(&team, WINDOW_TEAMS, 0, w), "back picture");
+        assert_eq!(back, tex(&ffa, WINDOW_TEAMS, 0, w));
+        assert_eq!(back, tex(&bounty, WINDOW_TEAMS, 0, w));
+        let summary = tex(&q5, WINDOW_SUMMARY, 0, w);
+        assert!(summary.to_ascii_lowercase().ends_with(".dtx"), "{summary}");
+        assert_ne!(summary, tex(&ffa, WINDOW_SUMMARY, 0, w), "summary picture");
+        assert_eq!(tex(&ffa, WINDOW_SUMMARY, 0, w), tex(&team, WINDOW_SUMMARY, 0, w));
+        for id in [MODE_OPERATION, MODE_GOAL, 9, MODE_CAPTION] {
+            assert_eq!(q5.image_shown(WINDOW_TEAMS, id), Some(true), "control {id}");
+            assert_eq!(ffa.image_shown(WINDOW_TEAMS, id), Some(true), "free-for-all control {id}");
+            assert_eq!(team.image_shown(WINDOW_TEAMS, id), Some(false), "team control {id}");
+            assert_eq!(bounty.image_shown(WINDOW_TEAMS, id), Some(id != MODE_GOAL), "bounty control {id}");
+        }
+        let ops: Vec<String> = [&ffa, &bounty, &q5].iter().map(|s| tex(s, WINDOW_TEAMS, MODE_OPERATION, img)).collect();
+        assert!(ops[0] != ops[1] && ops[1] != ops[2] && ops[0] != ops[2], "{ops:?}");
+        assert_eq!(q7.image_shown(WINDOW_TEAMS, MODE_CAPTION), Some(false), "no caption");
+        assert_eq!(tex(&q5, WINDOW_TEAMS, MODE_CAPTION, img), "caption.dtx");
+        let (g5, g7) = (tex(&q5, WINDOW_TEAMS, MODE_GOAL, img), tex(&q7, WINDOW_TEAMS, MODE_GOAL, img));
+        assert!(g5.contains('5') && g7.contains('7') && g5 != g7, "{g5} {g7}");
+        assert!(tex(&ffa, WINDOW_TEAMS, MODE_GOAL, img).contains("15"));
+        let goal = q5.sheet.part(WINDOW_TEAMS, MODE_GOAL, img).unwrap();
+        let ffa_goal = ffa.sheet.part(WINDOW_TEAMS, MODE_GOAL, img).unwrap();
+        assert!(goal.placed && ffa_goal.placed);
+        assert_ne!(goal.pos, team.sheet.part(WINDOW_TEAMS, MODE_GOAL, img).unwrap().pos);
+        let caption = cat.text(QRT_COLUMN_TEXT_ID);
+        assert!(!caption.is_empty());
+        for id in QRT_COLUMN_TEXTS {
+            assert_eq!(q5.text_of(WINDOW_TEAMS, id), Some(caption.as_str()));
+            assert_ne!(ffa.text_of(WINDOW_TEAMS, id), Some(caption.as_str()));
+        }
     }
 
     #[test]

@@ -219,7 +219,7 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Game, GameOut, GameTuning};
+    use super::super::{Game, GameOut, GameTuning, RoundPhase};
     use crate::coop_rom::WeaponSpawnRow;
     use crate::gs;
     use crate::pipe::RoomSettings;
@@ -373,6 +373,115 @@ mod tests {
         assert_eq!(sent[0], gs::coop_mission_list(&[], &[], 3, goal));
     }
 
+    /// DSV-764: Desert Thunder's order (the BTR's `check 4` before the laptop's `add 4`): the early check is dropped,
+    /// goal 4 shows open from its add and ticked at its own check; a check or fail of a shown goal still counts.
+    #[test]
+    fn a_check_before_the_add_is_dropped() {
+        use crate::script::{Effect, GoalOp};
+        let mut g = coop_game(RomTables::default());
+        {
+            let c = g.coop.as_mut().unwrap();
+            c.mission = true;
+            c.plan.mission_list = (0..5).map(|n| (n, format!("goal {n}"))).collect();
+        }
+        let state = |g: &Game| g.coop.as_ref().unwrap().goals.clone();
+        let done = super::super::coop::GOAL_DONE;
+        let open = super::super::coop::GOAL_OPEN;
+        g.coop_effects(vec![Effect::Goal(GoalOp::Add, 2)], 1_000);
+        let cleared = g.coop.as_ref().unwrap().waves_cleared;
+        g.coop_effects(vec![Effect::Goal(GoalOp::Check, 4)], 2_000);
+        g.coop_effects(vec![Effect::Goal(GoalOp::Fail, 5)], 2_000);
+        assert_eq!(
+            state(&g),
+            vec![(2, open)],
+            "the early check and fail change nothing"
+        );
+        assert_eq!(g.coop.as_ref().unwrap().waves_cleared, cleared);
+        g.coop_effects(
+            vec![Effect::Goal(GoalOp::Check, 2), Effect::Goal(GoalOp::Add, 3)],
+            3_000,
+        );
+        g.coop_effects(
+            vec![Effect::Goal(GoalOp::Check, 3), Effect::Goal(GoalOp::Add, 4)],
+            4_000,
+        );
+        assert_eq!(
+            state(&g),
+            vec![(2, done), (3, done), (4, open)],
+            "goal 4 is open from its add"
+        );
+        g.coop_effects(vec![Effect::Goal(GoalOp::Check, 4)], 5_000);
+        assert_eq!(state(&g), vec![(2, done), (3, done), (4, done)]);
+    }
+
+    /// DSV-767: `cooptimer off` stops the mission's timer (the clock frozen with the seconds left, the time limit held)
+    /// and `on` resumes both from where they stood: off for 12 s, the same seconds left before and after, the time-out
+    /// 12 s later; off and never on (the ending) holds the clock until the mission ends; after the round's end nothing
+    /// is sent.
+    #[test]
+    fn the_mission_timer_statement_stops_and_resumes_the_clock_and_the_limit() {
+        use crate::script::Effect;
+        let mut g = coop_game(RomTables::default());
+        g.rules.round_secs = 1_800;
+        g.phase = RoundPhase::Running { start: 0 };
+        g.coop_effects(vec![Effect::MissionTimer(false)], 100_000);
+        assert_eq!(
+            sent_to(&g.take_out(), 1),
+            vec![gs::coop_round_clock(false, 1_700)]
+        );
+        assert_eq!(g.round_secs_left(111_000), 1_700, "held while off");
+        g.coop_effects(vec![Effect::MissionTimer(false)], 105_000);
+        assert!(
+            sent_to(&g.take_out(), 1).is_empty(),
+            "a second off: nothing"
+        );
+        g.coop_effects(vec![Effect::MissionTimer(true)], 112_000);
+        assert_eq!(
+            sent_to(&g.take_out(), 1),
+            vec![gs::coop_round_clock(true, 1_700)],
+            "the same seconds left: no jump"
+        );
+        assert_eq!(g.round_secs_left(113_000), 1_699);
+        // the limit moved out by the 12 s: no time-out at 1800 s, at 1812 s
+        g.tick_round(1_811_000);
+        assert!(matches!(g.phase, RoundPhase::Running { .. }));
+        g.tick_round(1_812_000);
+        assert!(matches!(g.phase, RoundPhase::Over { .. }));
+        // inside a second the frozen value is the one the client's clock shows (rounded down), not one above it
+        let mut g = coop_game(RomTables::default());
+        g.rules.round_secs = 1_800;
+        g.phase = RoundPhase::Running { start: 0 };
+        g.coop_effects(vec![Effect::MissionTimer(false)], 100_400);
+        assert_eq!(
+            sent_to(&g.take_out(), 1),
+            vec![gs::coop_round_clock(false, 1_699)]
+        );
+        g.coop_effects(vec![Effect::MissionTimer(true)], 112_400);
+        assert_eq!(
+            sent_to(&g.take_out(), 1),
+            vec![gs::coop_round_clock(true, 1_699)]
+        );
+        // the ending: off and never on; the clock stays held, `on` after the end sends nothing
+        let mut g = coop_game(RomTables::default());
+        g.rules.round_secs = 1_800;
+        g.phase = RoundPhase::Running { start: 0 };
+        g.coop_effects(vec![Effect::MissionTimer(false)], 400_000);
+        g.take_out();
+        g.tick_round(2_000_000);
+        assert!(
+            matches!(g.phase, RoundPhase::Running { .. }),
+            "a stopped timer does not run out"
+        );
+        g.phase = RoundPhase::Over {
+            at: 405_000,
+            win: 1,
+            stage: 0,
+            last: true,
+        };
+        g.coop_effects(vec![Effect::MissionTimer(true)], 406_000);
+        assert!(sent_to(&g.take_out(), 1).is_empty());
+    }
+
     /// DSV-583: a round's weapon row lies at its item spawn point as a drop with the row's lifetime; a row of another
     /// round and a row whose place the world lacks give nothing.
     #[test]
@@ -455,7 +564,8 @@ mod tests {
         assert_eq!(g.coop_summary(1, 30_000), [0, 0, 0, 0]);
     }
 
-    /// DSV-685: in class 5 the intro's mode caption is the room line's `map` picture; other classes send none.
+    /// DSV-685: in class 5 the intro's mode caption is the room line's `map` picture; DSV-781: classes 6, 9 and 11 too;
+    /// the team classes send none.
     #[test]
     fn coop_intro_names_the_operation() {
         let mut g = coop_game(RomTables::default());
@@ -467,5 +577,15 @@ mod tests {
         room.pairs.insert("type".into(), "1".into());
         g.set_room(&room);
         assert!(g.match_intro().mode_caption.is_empty());
+        // DSV-781: the single-list classes 6, 9 and 11 carry the same picture
+        for class in ["6", "9", "11"] {
+            room.pairs.insert("type".into(), class.into());
+            g.set_room(&room);
+            assert_eq!(
+                g.match_intro().mode_caption,
+                b"op_score.dtx".to_vec(),
+                "class {class}"
+            );
+        }
     }
 }

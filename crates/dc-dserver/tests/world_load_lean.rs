@@ -58,6 +58,7 @@ fn a_composed_map_loads_without_its_render_section_to_the_same_world() {
             .expect("server parse of the full world");
         dc_dserver::evars::resolve_names(&mut old.world_vars, &rom);
         old.client_vars = dc_dserver::clientvars::resolve(&rom);
+        old.lightmap_factor_name = dc_dserver::evars::lightmap_factor_name(&rom);
         assert_eq!(
             old.size as usize,
             full.len(),

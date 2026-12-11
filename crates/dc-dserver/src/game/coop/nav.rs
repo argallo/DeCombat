@@ -40,6 +40,17 @@ pub const REACHED: f32 = 24.0;
 /// The end of a way counts as the target's place within this flat distance.
 // DC-DEFAULT: FT-S11 (proposed) 72 units (one and a half lattice steps)
 pub const AT_TARGET: f32 = 72.0;
+/// A node above the AI counts as reached only once the AI is within this height of it (a node below: within 90).
+// DC-DEFAULT: DSV-771 (proposed) 8 units: a landing one stair step (16 units) above an AI that stands 20 units from
+// it on the flat is not reached; dropping it sent the AI along the next leg back down the flight it was climbing
+pub const REACHED_RISE: f32 = 8.0;
+
+/// Whether the way's node `w` counts as reached from `pos` (FT-S11's flat distance, DSV-771's height).
+fn reached(w: [f32; 3], pos: [f32; 3]) -> bool {
+    let up = w[1] - pos[1];
+    flat(w, pos) <= REACHED && (-90.0..=REACHED_RISE).contains(&up)
+}
+
 /// Stuck: the AI wants to move and its way left gets no `STUCK_MOVE` units shorter: after `JUMP_MS` it jumps (for
 /// `JUMP_FOR_MS` its step may rise `JUMP_RISE` more), after `STUCK_REPLAN_MS` it plans again without the link it was
 /// on. Every direction blocked for `BLOCKED_STRIDES` strides in a row on a way: the link is given up at once.
@@ -57,6 +68,11 @@ pub const TRANSIT_MS: u32 = 500;
 /// How far an AI inside geometry looks for a standing place.
 // DC-DEFAULT: FT-S11 (proposed) 96 units
 pub const FREE_REACH: f32 = 96.0;
+/// A given-up link: its node lies within `LEG_REACH` (flat) of the AI and its end within `LEG_MATCH` of the way's
+/// point the AI failed to reach (DSV-766).
+// DC-DEFAULT: DSV-766 (proposed) 72 units (one and a half lattice steps), 48 units (one lattice step)
+pub const LEG_REACH: f32 = 72.0;
+pub const LEG_MATCH: f32 = 48.0;
 
 /// Counters of the AI navigation of a room (tests, logs).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -164,6 +180,8 @@ struct CoopNav {
     turn: usize,
     stats: NavStats,
     step_us: u64,
+    /// The links given up since the trace last looked (`coop.trace_ms`, DSV-765).
+    bans: Vec<String>,
 }
 
 /// The navigation world of a room and, once the first AI walks, its grid.
@@ -234,6 +252,33 @@ fn kill_region(v: &VolumeShape) -> Option<ConvexVolume> {
         V3::from_array(v.lo),
         V3::from_array(v.hi),
     ))
+}
+
+/// The link an AI at `pos` was on toward its way's point `w` is given up: of the nodes within [`LEG_REACH`] of the
+/// AI, the link whose end lies nearest `w` (within [`LEG_MATCH`]), from the node nearest the AI among equals. Before,
+/// the node nearest the AI gave up its link most toward `w` even when `w` was no end of its links, so an AI that
+/// failed at a leg beyond its node took that node's good links one after another, last its way back, and stood on
+/// an island for good (Cabin Fever: a wall the grid's sweep passes from its back draws the AI of one spawner).
+/// `false` when no link near the AI leads there (nothing is given up; the AI plans again).
+// DC-DEFAULT: DSV-766 (proposed) 72 units round the AI, an end within 48 units of the point
+fn ban_leg(grid: &mut NavGrid, pos: [f32; 3], w: [f32; 3]) -> bool {
+    let d3 = |a: [f32; 3], b: [f32; 3]| {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    };
+    let best = grid
+        .links_near(pos, LEG_REACH)
+        .into_iter()
+        .flat_map(|(n, ls)| ls.into_iter().map(move |l| (n, l)))
+        .filter(|(_, l)| d3(*l, w) <= LEG_MATCH)
+        .min_by(|a, b| {
+            let ka = d3(a.1, w) + flat(a.0, pos);
+            let kb = d3(b.1, w) + flat(b.0, pos);
+            ka.total_cmp(&kb)
+        });
+    match best {
+        Some((n, l)) => grid.ban_step(n, l),
+        None => false,
+    }
 }
 
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -418,6 +463,7 @@ impl Game {
                         turn: 0,
                         stats: std::mem::take(&mut self.coop_nav.carry),
                         step_us: 0,
+                        bans: Vec::new(),
                     });
                 }
                 None => self.coop_nav.none = true,
@@ -487,6 +533,30 @@ impl Game {
         }
     }
 
+    /// Whether a body fits at `p` on the room's grid (`None` before the grid is made; the trace, DSV-765).
+    pub(super) fn coop_nav_fits(&self, p: [f32; 3]) -> Option<bool> {
+        self.coop_nav.nav.as_ref().map(|n| n.grid.fits(p))
+    }
+
+    /// The links given up and not yet logged (tests: none are kept while the trace is off, DSV-765).
+    pub fn coop_nav_bans_kept(&self) -> usize {
+        self.coop_nav.nav.as_ref().map_or(0, |n| n.bans.len())
+    }
+
+    /// The links given up since the last call (the trace, DSV-765).
+    pub(super) fn coop_nav_bans(&mut self) -> Vec<String> {
+        self.coop_nav
+            .nav
+            .as_mut()
+            .map_or(Vec::new(), |n| std::mem::take(&mut n.bans))
+    }
+
+    /// The points left on AI slot `slot`'s way and whether it reaches the target (the trace, DSV-765).
+    pub(super) fn coop_nav_way(&self, slot: usize) -> Option<(usize, bool)> {
+        let r = self.coop_nav.nav.as_ref()?.routes.get(slot)?;
+        Some((r.pts.len(), r.whole))
+    }
+
     /// Whether AI slot `slot` holds its place because no way leads from it to its target (tests, logs).
     pub fn coop_nav_island(&self, slot: usize) -> bool {
         self.coop_nav
@@ -513,11 +583,7 @@ impl Game {
         let pos = a.pos;
         // the nodes reached are dropped, then the way ahead is pulled straight from here
         let before = r.pts.len();
-        while r
-            .pts
-            .first()
-            .is_some_and(|w| flat(*w, pos) <= REACHED && (w[1] - pos[1]).abs() <= 90.0)
-        {
+        while r.pts.first().is_some_and(|w| reached(*w, pos)) {
             r.pts.remove(0);
         }
         if r.pts.len() < before && r.pts.len() > 1 {
@@ -553,7 +619,7 @@ impl Game {
                     }
                     let k = nav.grid.shortcut(pos, &pts, AHEAD);
                     pts.drain(..k);
-                    pts.retain(|w| flat(*w, pos) > REACHED || (w[1] - pos[1]).abs() > 90.0);
+                    pts.retain(|w| !reached(*w, pos));
                     r.pts = pts;
                     // a way that ends where the AI stands short of the target: the next plan waits
                     r.retry_at = (r.island || (r.pts.is_empty() && !r.whole)).then(|| {
@@ -613,6 +679,8 @@ impl Game {
         stride: f32,
         now: Millis,
     ) -> NavMove {
+        // DSV-765: the given-up links are kept for the trace only while it is on
+        let tracing = self.cfg.coop.trace_ms > 0;
         let Some(nav) = self.coop_nav.nav.as_mut() else {
             return NavMove::Off;
         };
@@ -666,7 +734,13 @@ impl Game {
         }
         if stuck >= STUCK_REPLAN_MS {
             if let Some(w) = r.pts.first().copied() {
-                nav.grid.ban_step(pos, w);
+                let done = ban_leg(&mut nav.grid, pos, w);
+                if tracing {
+                    nav.bans.push(format!(
+                        "slot {} stuck at {pos:.0?} gives up the link toward {w:.0?} ({done})",
+                        a.slot
+                    ));
+                }
             }
             r.pts.clear();
             r.whole = false;
@@ -687,6 +761,11 @@ impl Game {
             let d = rotate_y(dir, turn);
             let toward = [pos[0] + d[0] * reach, pos[1], pos[2] + d[2] * reach];
             if let Some(p) = nav.grid.walk(pos, toward, stride, rise) {
+                // DC-DEFAULT: DSV-771 (proposed) toward a node more than a step above, a stride that goes down is no
+                // way (beside a flight the floor below the line is the flight below)
+                if goal[1] - pos[1] > dc_nav::STEP_UP && p[1] < pos[1] - 4.0 {
+                    continue;
+                }
                 nav.routes[a.slot].blocked = 0;
                 return NavMove::Moved(p, d);
             }
@@ -714,7 +793,13 @@ impl Game {
         r.blocked += 1;
         if r.blocked >= BLOCKED_STRIDES {
             if let Some(w) = r.pts.first().copied() {
-                nav.grid.ban_step(pos, w);
+                let done = ban_leg(&mut nav.grid, pos, w);
+                if tracing {
+                    nav.bans.push(format!(
+                        "slot {} blocked at {pos:.0?} gives up the link toward {w:.0?} ({done})",
+                        a.slot
+                    ));
+                }
                 r.pts.clear();
                 r.whole = false;
                 r.replan = true;

@@ -191,7 +191,15 @@ impl Game {
         // SPEC: GAME_MESSAGES_2009_S2C.md §2.1.1 row a (class 5: `hud_coop_score` cshell+0x7b370, copied to the
         // client shell's +0x16e61 by cshell+0x47120); FIRETEAM_2009.md §2.6 (cshell+0x132b80: the title picture)
         // DC-DEFAULT: DSV-685 (proposed) which ROM value is the caption is ours (no 2009 server evidence)
-        if self.rules.mode_class == gs::MODE_COOP {
+        // DSV-781: the single-list classes 6, 9 and 11 read the same caption (the result page's control 10 and the
+        // team score's operation map picture); their rows' `MapName` is the map's result-page operation picture
+        // EVIDENCE: cshell+0x132b80 (classes 6 / 9 / 0xb: window 0 control 10 takes the picture of +0x16e61),
+        // cshell+0xbfc90 (its argument, the caption, is the picture at `GameModeFFAOperationMapPos`)
+        // DC-DEFAULT: DSV-781 (proposed) the same room value as class 5's
+        if matches!(
+            self.rules.mode_class,
+            gs::MODE_COOP | gs::MODE_CLASS_6 | gs::MODE_CLASS_9 | gs::MODE_CLASS_11
+        ) {
             if let Some(s) = self
                 .room
                 .get("map")

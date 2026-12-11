@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dc_botclient::motion::{Body, MotionKind, BOT_STAND_DIMS};
 use dc_botclient::nav::NavGrid;
 use dc_botclient::objects::{kind, ClientObject, ObjectTable};
-use dc_botclient::romworld::{world_from_bytes, BRUSH_FLAG_SOLID, KILL_VOLUME_CODE};
+use dc_botclient::romworld::{world_from_bytes, BRUSH_FLAG_RAYHIT, BRUSH_FLAG_SOLID, KILL_VOLUME_CODE};
 use dc_sim::from_world::FILE_FIRST_CHILD_IS_NEGATIVE;
 use dc_sim::{build_bsp, ConvexPoly, SURF_SOLID, V3};
 use dc_world::synth::{SynthModel, SynthObject, SynthWorld};
@@ -179,6 +179,30 @@ fn the_collision_set_follows_the_servers_named_brushes() {
     assert!(ground(&c, 300.0, 0.0).unwrap().abs() < 0.5);
 }
 
+/// BOT-289: a model the server created ray-hit but not solid (Gray Hammer's flat `WorldModel1` stopped 6 claims of
+/// the bots in a 10-minute TDM room) is out of the body's set and in the shot set: a shot down through it meets it,
+/// a body falls through it; with the ray-hit flag gone (made invisible) the shot passes too.
+#[test]
+fn a_ray_hit_model_stops_a_shot_and_not_a_body() {
+    let mut w = world_from_bytes("synth", &world_bytes()).expect("world");
+    assert!(w.shot.is_none(), "the file's own set: one set");
+    let (c, _) = w
+        .follow_server(&table(vec![brush(b"Deck", 0x0001 | BRUSH_FLAG_RAYHIT)]))
+        .expect("changed");
+    assert!(ground(&c, 300.0, 0.0).unwrap().abs() < 0.5, "the body falls through");
+    let shot = w.shot_world();
+    assert!((ground(&shot, 300.0, 0.0).unwrap() - 100.0).abs() < 0.5, "the shot meets it");
+    assert!(!dc_botclient::hunt::shot_clear(&*shot, [300.0, 300.0, 0.0], [300.0, 50.0, 0.0]));
+    // the flag gone: the body's set unchanged, the shot passes
+    assert!(w.follow_server(&table(vec![brush(b"Deck", 0x0001)])).is_none());
+    assert!(w.shot.is_none());
+    assert!(dc_botclient::hunt::shot_clear(&*w.shot_world(), [300.0, 300.0, 0.0], [300.0, 50.0, 0.0]));
+    // solid and ray-hit: one set again
+    w.follow_server(&table(vec![brush(b"Deck", 0x0001 | BRUSH_FLAG_SOLID | BRUSH_FLAG_RAYHIT)]))
+        .expect("changed");
+    assert!(w.shot.is_none());
+}
+
 #[test]
 fn a_bot_on_a_model_the_server_made_non_solid_falls_to_the_floor() {
     let mut w = world_from_bytes("synth", &world_bytes()).expect("world");
@@ -221,7 +245,7 @@ fn the_grid_keeps_out_of_the_kill_volumes_the_server_created() {
     );
     let kill = w.active_kill_volumes(&table(vec![pit]));
     assert_eq!(kill.len(), 1);
-    let mut nav = NavGrid::new(Arc::clone(&w.full), BOT_STAND_DIMS).with_kill_volumes(kill);
+    let mut nav = NavGrid::new(Arc::clone(&w.full), BOT_STAND_DIMS).with_gap_jumps().with_kill_volumes(kill);
     nav.seed([0.0, BOT_STAND_DIMS[1], 0.0]);
     let mut probes = 0;
     while nav.growing() && probes < 200 {

@@ -98,26 +98,104 @@ pub fn rotated_z(q: [f32; 4]) -> [f32; 3] {
 /// The first global light object of the world: none -> `None` (no message is sent).
 // SPEC: RENDER_2009_addendum_styles.md §S2.1 items 1, 2; UDP_SESSION_2009_B.md §8.4
 pub fn global_light(w: &World<'_>) -> Option<GlobalLight> {
+    sun_parts(w).and_then(|p| p.light())
+}
+
+/// DSV-783: the global light object's parts (its name, direction and the four properties the world's statements may
+/// set), from which [`SunParts::light`] makes what `S2C_DIR_LIGHT` carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SunParts {
+    pub name: Vec<u8>,
+    pub dir: [f32; 3],
+    /// The inner colour (else the colour), 0..255 per channel.
+    pub colour: [f32; 3],
+    pub bright: f32,
+    pub object_bright: f32,
+    pub to_ambient: f32,
+}
+
+impl SunParts {
+    /// Colour x bright scale x object bright scale, the convert-to-ambient; `None` when a value is not finite.
+    pub fn light(&self) -> Option<GlobalLight> {
+        let scale = self.object_bright * self.bright;
+        let c = self.colour;
+        let l = GlobalLight {
+            dir: self.dir,
+            colour: [c[0] * scale, c[1] * scale, c[2] * scale],
+            extra: self.to_ambient,
+        };
+        let finite = l.dir.iter().chain(&l.colour).all(|v| v.is_finite()) && l.extra.is_finite();
+        finite.then_some(l)
+    }
+
+    /// DSV-783: a statement's numbers for one property (the inner colour takes three, a missing channel keeps its
+    /// value; the scales and the fraction take the first); whether anything changed.
+    pub fn set(&mut self, word: crate::script::SunWord, nums: &[f32]) -> bool {
+        use crate::script::SunWord as W;
+        let before = self.clone();
+        match word {
+            W::Bright => self.bright = nums[0],
+            W::ObjectBright => self.object_bright = nums[0],
+            W::ToAmbient => self.to_ambient = nums[0],
+            W::InnerColour => {
+                for (c, v) in self.colour.iter_mut().zip(nums) {
+                    *c = *v;
+                }
+            }
+        }
+        *self != before
+    }
+}
+
+/// [`SunParts`] of the world's first global light object.
+pub fn sun_parts(w: &World<'_>) -> Option<SunParts> {
     let o = w.objects.iter().find(|o| o.is_class(CLASS_GLOBAL))?;
     let q = o.rotation().map_or([0.0, 0.0, 0.0, 1.0], euler_quat);
-    let scale = real(o, P_OBJECT_BRIGHT).unwrap_or(1.0) * real(o, P_BRIGHT).unwrap_or(1.0);
     // the alternative colour first, the colour as the fallback (the order of today's reader; `color` of a
     // community map is the second key, so it is read either way)
     let c = vec3(o, P_INNER_COLOUR)
         .or_else(|| vec3(o, P_COLOUR))
         .unwrap_or([255.0; 3]);
-    let l = GlobalLight {
+    Some(SunParts {
+        name: o.name().map(<[u8]>::to_vec).unwrap_or_default(),
         dir: rotated_z(q),
-        colour: [c[0] * scale, c[1] * scale, c[2] * scale],
-        extra: real(o, P_TO_AMBIENT).unwrap_or(0.0),
-    };
-    let finite = l.dir.iter().chain(&l.colour).all(|v| v.is_finite()) && l.extra.is_finite();
-    finite.then_some(l)
+        colour: c,
+        bright: real(o, P_BRIGHT).unwrap_or(1.0),
+        object_bright: real(o, P_OBJECT_BRIGHT).unwrap_or(1.0),
+        to_ambient: real(o, P_TO_AMBIENT).unwrap_or(0.0),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DSV-783: a statement sets one property; the light is colour x both scales with the fraction.
+    #[test]
+    fn sun_parts_take_the_statement_words() {
+        use crate::script::SunWord;
+        let mut p = SunParts {
+            name: b"Sun".to_vec(),
+            dir: [0.0, -1.0, 0.0],
+            colour: [200.0, 100.0, 50.0],
+            bright: 0.5,
+            object_bright: 2.0,
+            to_ambient: 0.4,
+        };
+        assert_eq!(p.light().unwrap().colour, [200.0, 100.0, 50.0]);
+        assert!(p.set(SunWord::Bright, &[0.1]));
+        assert!(
+            !p.set(SunWord::Bright, &[0.1]),
+            "the same value changes nothing"
+        );
+        assert!(p.set(SunWord::InnerColour, &[110.0, 110.0, 110.0]));
+        assert!(p.set(SunWord::ToAmbient, &[0.1]));
+        let l = p.light().unwrap();
+        assert_eq!(l.colour, [22.0, 22.0, 22.0]);
+        assert_eq!(l.extra, 0.1);
+        assert!(p.set(SunWord::ObjectBright, &[1.0]));
+        assert_eq!(p.light().unwrap().colour, [11.0, 11.0, 11.0]);
+    }
 
     #[test]
     fn rotations_of_the_forward_axis() {

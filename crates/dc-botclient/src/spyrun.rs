@@ -1614,7 +1614,7 @@ mod tests {
             V3::new(1000.0, -500.0, 1000.0),
         )];
         let dims = [16.0, 50.0, 16.0];
-        let mut nav = crate::nav::NavGrid::new(w.clone(), dims).with_kill_volumes(water.clone());
+        let mut nav = crate::nav::NavGrid::new(w.clone(), dims).with_gap_jumps().with_kill_volumes(water.clone());
         let floor = [-500.0, 50.0, 0.0];
         let wet = [500.0, -750.0, 0.0];
         let air = [-500.0, 900.0, 0.0];
@@ -1633,7 +1633,7 @@ mod tests {
             &[],
         ));
         let top = [-800.0, 450.0, 0.0];
-        let mut grid = crate::nav::NavGrid::new(post.clone(), dims);
+        let mut grid = crate::nav::NavGrid::new(post.clone(), dims).with_gap_jumps();
         assert!(grid.seed(floor));
         assert_eq!(
             case_reach(&mut grid, &post, &[], top),

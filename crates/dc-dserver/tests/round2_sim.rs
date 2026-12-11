@@ -712,6 +712,7 @@ fn rotating_door_turns_open_near_a_player_and_a_joiner_sees_it_open() {
     }
     let turn = TurnInfo {
         link: Vec::new(),
+        activate_row: dc_dserver::doors::DOOR_ACTIVATE_ROW,
         locked: false,
         name: b"Turn1".to_vec(),
         kind: TurnKind::Door,
@@ -853,6 +854,7 @@ fn turn_door(
         cmds: Default::default(),
         sounds: Default::default(),
         link: Vec::new(),
+        activate_row: dc_dserver::doors::DOOR_ACTIVATE_ROW,
         locked: false,
     };
     (brush, info)

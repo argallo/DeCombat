@@ -182,9 +182,28 @@ fn record_into_memory(g: &mut Game, o: RecordOptions, ms: u32, hang: bool) -> Ve
         drop(tx);
     }
     g.report_aborted();
-    g.rec = None;
+    if hang {
+        g.rec = None;
+    } else {
+        finish(g);
+    }
     let b = out.lock().unwrap().clone();
     b
+}
+
+/// DSV-751: a channel this long holds every chunk of a test's run, so none is dropped however late the writer thread
+/// runs (the drop tests pass their own short channel).
+const WHOLE_RUN_CHUNKS: usize = 1 << 16;
+
+/// DSV-751: the recorder's stop for a test: the file is closed and its writer joined without the stop's deadline
+/// ([`STOP_WAIT_MS`] is for a hung disk; a loaded test machine can need longer and then read a cut file).
+fn finish(g: &mut Game) {
+    if let Some(mut r) = g.rec.take() {
+        r.close();
+        for t in r.closing.drain(..) {
+            let _ = t.join();
+        }
+    }
 }
 
 fn of_kind(recs: &[(u8, Vec<u8>)], k: u8) -> Vec<&Vec<u8>> {
@@ -358,7 +377,7 @@ fn the_samples_hold_their_rate_and_the_file_holds_names_only() {
         let mut g = room();
         g.set_endpoint(b"198.51.100.23", 27_016);
         g.on_chat_for_test();
-        let b = record_into_memory(&mut g, opts_seeded(CHANNEL_CHUNKS, seed), 3_000, false);
+        let b = record_into_memory(&mut g, opts_seeded(WHOLE_RUN_CHUNKS, seed), 3_000, false);
         let (json, recs) = read_records(&b).expect("a header");
         assert!(
             json.contains("\"map\":\"Rec\"") && json.contains("\"mode\":\"TDM\""),
@@ -432,7 +451,7 @@ fn bots_are_told_from_people_by_the_token_else_by_the_name() {
     join_as(&mut g, 3, &entry(3, 11, "Sniper_Wolf", Some("1")), START);
     join_as(&mut g, 4, &entry(4, 12, "PcBot7", None), START);
     join_as(&mut g, 5, &entry(5, 13, "Bot9", Some("0")), START);
-    let b = record_into_memory(&mut g, opts(CHANNEL_CHUNKS), 300, false);
+    let b = record_into_memory(&mut g, opts(WHOLE_RUN_CHUNKS), 300, false);
     let (_, recs) = read_records(&b).unwrap();
     let mut bots = BTreeMap::new();
     for p in of_kind(&recs, kind::PLAYER) {
@@ -553,7 +572,7 @@ fn one_file_stops_at_its_cap_and_says_so() {
     let mut g = room();
     let o = RecordOptions {
         max_file_bytes: 4 * 1024,
-        ..opts(CHANNEL_CHUNKS)
+        ..opts(WHOLE_RUN_CHUNKS)
     };
     let b = record_into_memory(&mut g, o, 5_000, false);
     assert!(b.len() as u64 <= 4 * 1024, "{} bytes", b.len());
@@ -581,7 +600,8 @@ fn a_failing_folder_or_disk_turns_the_recorder_off_with_one_line() {
     let mut g = room();
     g.start_recorder(RecordOptions::new(file.join("recs")), 30);
     let mut lines = Vec::new();
-    for t in 0..100u32 {
+    // DSV-751: the writer thread reports the folder it could not make: up to a few seconds on a loaded machine
+    for t in 0..2_000u32 {
         g.tick_record(START + 20 + t * 10, None);
         lines.extend(g.take_out().into_iter().filter_map(|o| match o {
             crate::game::GameOut::Log(l) if l.contains("recorder OFF") => Some(l),
@@ -732,7 +752,7 @@ fn a_full_buffer_drops_samples_and_the_trailer_counts_them() {
 #[test]
 fn a_cut_file_is_read_to_its_last_whole_record() {
     let mut g = room();
-    let b = record_into_memory(&mut g, opts(CHANNEL_CHUNKS), 1_000, false);
+    let b = record_into_memory(&mut g, opts(WHOLE_RUN_CHUNKS), 1_000, false);
     let (_, all) = read_records(&b).unwrap();
     let cut = b.len() / 2 + 7;
     let (_, part) = read_records(&b[..cut]).unwrap();
@@ -817,7 +837,9 @@ fn record_play(
     mut play: impl FnMut(&mut Game, Millis),
 ) -> Vec<(u8, Vec<u8>)> {
     let out = Arc::new(Mutex::new(Vec::new()));
-    g.start_recorder(opts(CHANNEL_CHUNKS), 30);
+    // DSV-751: a channel for every chunk of the run and a writer joined to its end: the file does not depend on how
+    // fast the writer thread runs on a loaded machine
+    g.start_recorder(opts(WHOLE_RUN_CHUNKS), 30);
     g.rec.as_mut().unwrap().test_open = Some(memory_writer(&out));
     let mut now = START + 20;
     while now < START + 20 + ms {
@@ -826,7 +848,7 @@ fn record_play(
         now += 10;
     }
     g.report_aborted();
-    g.rec = None;
+    finish(g);
     let b = out.lock().unwrap().clone();
     read_records(&b).expect("a header").1
 }

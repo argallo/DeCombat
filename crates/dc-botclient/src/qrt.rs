@@ -486,6 +486,51 @@ impl Round {
     }
 }
 
+/// BOT-258: infected in a group go in from different sides. Two or three infected (this one among them) within
+/// [`GROUP_NEAR`] of the human this one goes for take sides by their player ids: the k-th of the group comes at the
+/// human on the bearing [`FLANK_DEG`] times (0, 1, -1, 2, -2, ...) off its own line, to a point [`FLANK_R`] from him,
+/// and goes straight in from [`FLANK_DIRECT`]; alone it goes straight in. A person in a pack of infected does not
+/// queue behind the first one through the door.
+// DC-DEFAULT: BOT-258 (proposed) 800 units, 60 degrees, 260 units, 320 units
+pub const GROUP_NEAR: f32 = 800.0;
+pub const FLANK_DEG: f32 = 60.0;
+pub const FLANK_R: f32 = 260.0;
+pub const FLANK_DIRECT: f32 = 320.0;
+
+/// BOT-258: the side point of infected `own` (player id, place) toward the human at `human`, with the other infected
+/// BOT-268: a post for a lock box's room lies within this height of the box (its floor, not the floor below).
+// DC-DEFAULT: BOT-268 (proposed) 80 units
+pub const LOCK_LEVEL_DY: f32 = 80.0;
+
+/// `others` (player id, place); `None` when it goes straight in (alone, near, or the first of the group).
+pub fn flank_point(own: (u8, [f32; 3]), human: [f32; 3], others: &[(u8, [f32; 3])]) -> Option<[f32; 3]> {
+    let d = flat(own.1, human);
+    if d <= FLANK_DIRECT {
+        return None;
+    }
+    let mut group: Vec<u8> = others
+        .iter()
+        .filter(|o| o.0 != own.0 && flat(o.1, human) <= GROUP_NEAR)
+        .map(|o| o.0)
+        .collect();
+    if group.is_empty() {
+        return None;
+    }
+    group.push(own.0);
+    group.sort_unstable();
+    group.truncate(3.max(group.iter().position(|p| *p == own.0).unwrap_or(0) + 1));
+    let k = group.iter().position(|p| *p == own.0)? as i32;
+    if k == 0 {
+        return None;
+    }
+    let turn = if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) };
+    let a = (FLANK_DEG * turn as f32).to_radians();
+    let (dx, dz) = ((own.1[0] - human[0]) / d, (own.1[2] - human[2]) / d);
+    let (s, c) = a.sin_cos();
+    let (rx, rz) = (dx * c - dz * s, dx * s + dz * c);
+    Some([human[0] + rx * FLANK_R, human[1], human[2] + rz * FLANK_R])
+}
+
 /// BOT-183: an infected that knows of no living human searches: first the places humans were last seen at (newest
 /// first, kept [`HUMAN_SEEN_KEEP_MS`]), then the round's stand, the places round it at [`SEARCH_RING`] (the humans'
 /// posts lie 300..700 from it) and the other ranked stands; the infected share these places out by their rank among
@@ -1104,4 +1149,20 @@ mod tests {
         post_clock_restart(&mut none, 5);
         assert!(none.is_none());
     }
+    #[test]
+    fn bot258_a_group_of_infected_takes_sides() {
+        let h = [0.0, 0.0, 0.0];
+        // alone, or near: straight in
+        assert_eq!(flank_point((5, [1000.0, 0.0, 0.0]), h, &[]), None);
+        assert_eq!(flank_point((5, [200.0, 0.0, 0.0]), h, &[(3, [300.0, 0.0, 0.0])]), None);
+        // the first of the group goes straight in, the second comes 60 degrees off its line, the third -60
+        assert_eq!(flank_point((3, [600.0, 0.0, 0.0]), h, &[(5, [600.0, 0.0, 50.0])]), None);
+        let p = flank_point((5, [600.0, 0.0, 0.0]), h, &[(3, [600.0, 0.0, 50.0])]).unwrap();
+        assert!((p[0] - FLANK_R * 0.5).abs() < 1.0 && (p[2] - FLANK_R * 0.866).abs() < 1.0, "{p:?}");
+        let q = flank_point((7, [600.0, 0.0, 0.0]), h, &[(3, [600.0, 0.0, 50.0]), (5, [500.0, 0.0, 0.0])]).unwrap();
+        assert!((q[2] + FLANK_R * 0.866).abs() < 1.0, "{q:?}");
+        // an infected far from the human is no part of the group
+        assert_eq!(flank_point((5, [600.0, 0.0, 0.0]), h, &[(3, [2000.0, 0.0, 0.0])]), None);
+    }
+
 }

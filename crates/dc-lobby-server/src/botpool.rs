@@ -192,7 +192,7 @@ fn redraw_old_kits(st: &Core, accounts: &[u32]) -> Result<String, rusqlite::Erro
         }
     }
     Ok(if n > 0 {
-        format!(", {n} old random kit(s) drawn again (LG-453)")
+        format!(", {n} old random kit(s) drawn again or dressed (LG-453, LG-454)")
     } else {
         String::new()
     })

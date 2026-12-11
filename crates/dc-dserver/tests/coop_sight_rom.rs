@@ -86,6 +86,11 @@ struct Peer {
     down: SimChannel,
 }
 
+thread_local! {
+    /// The server's log lines of the running room.
+    static LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn step(server: &mut Server<u32>, p: &mut Peer, now: u32) {
     for d in p.client.poll(now) {
         p.up.send(now, d);
@@ -94,8 +99,10 @@ fn step(server: &mut Server<u32>, p: &mut Peer, now: u32) {
         server.handle_datagram(now, 1, &d);
     }
     for o in server.poll(now) {
-        if let Output::Transmit { bytes, .. } = o {
-            p.down.send(now, bytes);
+        match o {
+            Output::Transmit { bytes, .. } => p.down.send(now, bytes),
+            Output::Log(l) => LOGS.with(|v| v.borrow_mut().push(l)),
+            _ => {}
         }
     }
     for d in p.down.deliver(now) {
@@ -335,8 +342,16 @@ fn crate_test(rom: &std::path::Path, key: &str, w: &WorldInfo, name: &str) {
             lost: h0 - server.game().players()[&pid].health,
         }
     };
+    LOGS.with(|v| v.borrow_mut().clear());
     let behind = hold(&mut server, &mut p, &mut now);
     println!("{name}: behind the crate {behind:?}");
+    // the server says which model stopped the line, once
+    let said = format!(
+        "AI {slot} holds fire: plain model {} stops",
+        String::from_utf8_lossy(&model)
+    );
+    let lines = LOGS.with(|v| v.borrow().iter().filter(|l| l.contains(&said)).count());
+    assert_eq!(lines, 1, "{name}: one log line \"{said}\"");
     assert!(
         server
             .game()

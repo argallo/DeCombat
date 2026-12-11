@@ -4,7 +4,8 @@
 //! forgets those whose key ended.
 // DC-DEFAULT: CLI-362 (proposed), see crate::fx::FxRunner::models_at
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use dc_render::{AnimSet, LightSet, ModelInstance, Tracker};
 use glam::Vec3;
@@ -16,6 +17,8 @@ use crate::world::ModelRef;
 #[derive(Default)]
 pub struct FxModelSet {
     live: BTreeMap<u64, (ModelRef, ModelInstance)>,
+    /// fireteam-client10: the model file of each live instance (its sockets and nodes, [`FxModelSet::points`]).
+    files: BTreeMap<u64, Arc<dc_render::ModelFiles>>,
     failed: BTreeSet<u64>,
     /// Effect models drawn in the last update.
     pub drawn: u32,
@@ -44,6 +47,7 @@ impl FxModelSet {
     pub fn keep(&mut self, list: &[FxModel]) {
         let has = |k: &u64| list.iter().any(|m| m.id == *k);
         self.live.retain(|k, _| has(k));
+        self.files.retain(|k, _| has(k));
         self.failed.retain(has);
         self.drawn = 0;
     }
@@ -55,6 +59,42 @@ impl FxModelSet {
 
     pub fn insert(&mut self, m: &FxModel, inst: ModelInstance) {
         self.live.insert(m.id, (m.model.clone(), inst));
+    }
+
+    /// fireteam-client10: the model file an instance was made from (its sockets and nodes).
+    pub fn insert_files(&mut self, id: u64, files: Arc<dc_render::ModelFiles>) {
+        self.files.insert(id, files);
+    }
+
+    /// fireteam-client10: the world place of every socket and node of every placed effect model, by the model key's
+    /// id ([`crate::fx::FxRunner::set_model_points`]: keys placed at a socket or node of a linked model key).
+    pub fn points(&self) -> HashMap<u64, crate::fx::ModelPoints> {
+        let mut out = HashMap::new();
+        for (id, (_, inst)) in &self.live {
+            let Some(f) = self.files.get(id) else {
+                continue;
+            };
+            let body = &f.body;
+            let world = inst.world();
+            let key = |n: &[u8]| dc_render::name_key(n.to_ascii_lowercase().as_slice());
+            let sockets = (0..body.sockets.len())
+                .filter_map(|i| {
+                    let m = inst.socket_world(body, i)?;
+                    Some((key(body.sockets[i].name.as_bytes()), m.w_axis.truncate()))
+                })
+                .collect();
+            let nodes = body
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    let at = world.transform_point3(inst.globals.get(i)?.w_axis.truncate());
+                    Some((key(n.name.as_bytes()), at))
+                })
+                .collect();
+            out.insert(*id, crate::fx::ModelPoints { sockets, nodes });
+        }
+        out
     }
 
     pub fn fail(&mut self, id: u64) {

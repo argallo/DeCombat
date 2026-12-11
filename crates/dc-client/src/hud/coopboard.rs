@@ -433,6 +433,8 @@ impl CoopBoardLayout {
                 clan_colour: base.clan_colour,
                 mission: pair(K::MissionAt),
                 clan_mark_at: pair(K::ClanMarkAt),
+                points_label: None,
+                single_window: None,
             },
             name: pair(K::NameAt),
             kills: pair(K::KillAt),
@@ -521,8 +523,8 @@ pub fn rows(s: &HudState) -> Vec<CoopBoardRow<'_>> {
         .collect();
     rows.sort_by(|a, b| {
         b.values
-            .total
-            .cmp(&a.values.total)
+            .play_points
+            .cmp(&a.values.play_points)
             .then(b.row.kills.cmp(&a.row.kills))
             .then(a.row.deaths.cmp(&b.row.deaths))
             .then(a.row.pid.cmp(&b.row.pid))
@@ -608,7 +610,8 @@ pub fn draw(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
         size: l.cols.header_font_size.or(b.font_size),
     };
     // EVIDENCE: cshell+0x7ae70 (each column's header text control is made with flags 0x14: centred on its `Pos_*`
-    // point, top)
+    // point, top); cshell+0x2ee7c0 (drawn x = x - width / 2 with flag 0x04, x - width with 0x02), cshell+0x2ee810
+    // (drawn y = y - height / 2 with 0x40, y - height with 0x20): 0x14 holds 0x04 and no vertical bit
     for (t, p) in &l.labels {
         out.push(centred(
             header,
@@ -635,7 +638,8 @@ pub fn draw(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
             });
         }
         // EVIDENCE: cshell+0x7b910 (the place control at `Player_RankPos` is made with flags 1: left-aligned on its
-        // point, like the name and the clan name; the numbers take 4, centred)
+        // point, like the name and the clan name; the numbers take 4, centred); cshell+0x2ee7c0 (flag 0x04 moves x
+        // by half the width, 0x02 by the whole; 1 holds neither: the text starts at x)
         if let Some(p) = l.cols.place {
             out.push(left(
                 style(b.alive),
@@ -677,7 +681,7 @@ pub fn draw(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
             ),
             (l.life, v.lifetime_text()),
             (l.best_kill, v.kill_score.to_string()),
-            (l.points, points_text(v.total)),
+            (l.points, points_text(v.play_points)),
         ] {
             if let Some(p) = at {
                 out.push(centred(st, [x + p[0], y + p[1]], t));
@@ -726,7 +730,7 @@ mod tests {
         for r in [row(1, 5, 1), row(2, 9, 0), row(3, 5, 0), row(4, 1, 9)] {
             s.roster.insert(r.pid, r);
         }
-        s.coop_rows.entry(4).or_default().total = 500;
+        s.coop_rows.entry(4).or_default().play_points = 500;
         let order: Vec<u8> = rows(&s).iter().map(|r| r.row.pid).collect();
         assert_eq!(order, [4, 2, 3, 1]);
         for p in 10..30 {
@@ -757,7 +761,7 @@ mod tests {
             ..HudState::default()
         };
         s.roster.insert(1, row(1, 3, 0));
-        s.coop_rows.entry(1).or_default().total = 12345;
+        s.coop_rows.entry(1).or_default().play_points = 12345;
         let texs = |s: &HudState| -> Vec<String> {
             build(&l, s, &|_, _| 0.0, &|_| None)
                 .into_iter()
@@ -787,6 +791,76 @@ mod tests {
         let t = texs(&s);
         assert!(t.contains(&"window.dtx".to_string()), "{t:?}");
         assert!(!t.contains(&"coop_back.dtx".to_string()));
+    }
+
+    /// CLI-1982: after 0x3f a class-5 room shows the co-op board (rows with play points), not the ALPHA / BRAVO team
+    /// board and not its win / lose header; other classes keep the team board (CLI-80 / CLI-682).
+    #[test]
+    fn class_5_result_screen_draws_the_coop_board() {
+        use crate::hud::items::build;
+        use crate::hud::state::ResultMark;
+        let mut l = crate::hud::layout::HudLayout::fallback();
+        l.board.window = Some(crate::hud::layout::Img {
+            tex: "window.dtx".into(),
+            pos: [10, 20],
+            size: [1000, 600],
+        });
+        l.board.rows = [0, 150];
+        l.board.row_step = 30;
+        l.coop_board.back = Some("coop_back.dtx".into());
+        l.coop_board.points = Some([800, 0]);
+        l.result_mark.win = Some("win".into());
+        let mut s = HudState {
+            own_pid: Some(1),
+            mode_class: Some(5),
+            result_mark: Some(ResultMark::Win),
+            result_mark_at: Some(1000),
+            now_ms: 7000,
+            ..HudState::default()
+        };
+        s.roster.insert(1, row(1, 88, 4));
+        s.coop_rows.entry(1).or_default().play_points = 14118;
+        s.coop_board.hide();
+        s.on_result_screen(false, 1, 7000);
+        let texs = |s: &HudState| -> Vec<String> {
+            build(&l, s, &|_, _| 0.0, &|_| None)
+                .into_iter()
+                .filter_map(|i| match i {
+                    DrawItem::Image { tex, .. } => Some(tex),
+                    DrawItem::Label { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        let t = texs(&s);
+        assert!(t.contains(&"coop_back.dtx".to_string()), "{t:?}");
+        assert!(t.contains(&"14,118".to_string()), "{t:?}");
+        assert!(
+            !t.contains(&"window.dtx".to_string()),
+            "no team board: {t:?}"
+        );
+        assert!(!t.contains(&"win".to_string()), "no win header: {t:?}");
+        s.mode_class = Some(1);
+        let t = texs(&s);
+        assert!(t.contains(&"window.dtx".to_string()), "{t:?}");
+        assert!(!t.contains(&"coop_back.dtx".to_string()));
+    }
+
+    /// CLI-1981: a hit's points (0xd7 sub 3) move the board's play points as a kill's (sub 1) do; the result row's
+    /// total score (+0x1f4) takes sub 1 only. A Cabin Fever run showed 1,515 on the board beside a HUD score of 1566.
+    #[test]
+    fn hit_points_move_the_board_and_not_the_result_total() {
+        let mut s = HudState {
+            own_pid: Some(1),
+            mode_class: Some(5),
+            ..HudState::default()
+        };
+        s.roster.insert(1, row(1, 14, 0));
+        crate::hud::npcbar::on_points(&mut s, 1, 51, 1515, true, 1_000);
+        crate::hud::npcbar::on_points(&mut s, 1, 51, 1566, false, 2_000);
+        let v = s.coop_rows[&1];
+        assert_eq!((v.play_points, v.total), (1566, 1515));
+        assert_eq!(s.coop.score, 1566, "the HUD score and the board agree");
     }
 
     #[test]

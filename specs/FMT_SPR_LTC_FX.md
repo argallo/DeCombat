@@ -16,7 +16,9 @@ Status: DRAFT (code-derived plus full ROM scans; nothing here is live-tested aga
 Conventions. Little-endian. `u8/u16/u32/i32/f32` as usual. "stream read n" means the engine's file stream object
 reads n raw bytes (stream vtable slot +8); "stream string" is the engine stream's length-prefixed string read
 (slot +0xC). Names in `code` are ours. ROM strings are never quoted: where a literal matters it is given as
-`sha256[:16]/length` of its exact bytes. File extensions are named because they are the subject of this spec.
+`sha256[:16]/length` of its exact bytes;
+property names, which the effect module matches case-insensitively (5.6), are hashed in lower case. File extensions
+are named because they are the subject of this spec.
 
 ## 1. ROM inventory (all 95 archives under the client folder)
 
@@ -491,11 +493,256 @@ in the decompiler output (calls inside loops count once); `shared` = the shared 
 | 17 | model system | `ff5af605d800f0ce` / 11 | 0x17 | clientfx+0xc920 | clientfx+0x18710 | 15 | 0x7a50 | 7 |
 | 18 | damage system | `81fcc021a4d9930c` / 14 | 0 | clientfx+0xc930 | clientfx+0xd510 | 5 | 0x7a50 | 0 |
 
-Our names are descriptive guesses from the module (UNPROVEN until each type is traced); they are not the module's names, which are identified by hash only.
+Our names are descriptive guesses from the module's behaviour (UNPROVEN until each type is traced), chosen by us;
+two of them (types 1 and 13) are generic words that happen to equal the module's names, which are identified by hash
+only.
 Each type's property object has its own parser in its vtable slot 2 (example: type 3, vtable at VA 0x43bccc,
 parser clientfx+0x17290, which first calls the shared parser clientfx+0x16f0 and then matches its own names). The
 declared property names and defaults are ROM data and are read from the module at run time when needed; a
-reimplementation needs only the key/property encoding of section 5 and the per-type behaviour.
+reimplementation needs only the key/property encoding of section 5 and the per-type behaviour. Type 11 is traced in
+6.4.
+
+### 6.4 Type 11 (trail): properties, update and draw
+
+A trail key draws a ribbon behind its place: a list of sections (points) laid down at a fixed interval while the key
+lives. Each section ages and fades by the key's colour keys, and each pair of neighbouring sections is drawn as one
+textured quad. Units: world units, seconds. Property names are given as sha256[:16] of the lower-case name / length
+(the parsers compare case-insensitively, 5.6). Our names below are our own and are not the ROM names.
+
+#### 6.4.1 Who does what
+
+| what | evidence |
+|---|---|
+| `declare_props` (12 own declarations after the shared ones) | clientfx+0x222d0 |
+| property object: allocated by `create_props` case 11 (0x108 bytes) | clientfx+0x4e40 |
+| property object constructor (shared base, then the type's defaults below); vtable VA 0x43c378 (data read) | clientfx+0x21e10 |
+| property object slot 0 (destructor) / slot 1 (duration, 5.5) / slot 2 (parser): the vtable entries (data read of VA 0x43c378) | clientfx+0x21f90, clientfx+0x10a0, clientfx+0x21fc0 |
+| instance: `create` takes one from the type's pool | clientfx+0xc8c0 -> clientfx+0xc240 |
+| instance constructor; vtable VA 0x43c400 (data read; the slot numbers below are its entries) | clientfx+0x226f0 |
+| instance slot 1: init | clientfx+0x22c90 |
+| instance slot 4: update (argument: frame time, seconds) | clientfx+0x22e90 |
+| instance slot 7: draw | clientfx+0x227e0 |
+| instance slot 8: finished (true when the section list is empty) | clientfx+0x22740 |
+| instance slots 0 / 2 / 9: destructor (clientfx+0x22750) / release the engine object and the texture / release the texture | clientfx+0x22c70, clientfx+0x21e70, clientfx+0x21ec0 |
+| width by style | clientfx+0x22190 |
+| section list: append at the tail / unlink one / clear all | clientfx+0x13040, clientfx+0x21f00, clientfx+0x11b30 |
+| the inverse matrix of an engine object (world to object frame: minus its position, then its rotation) | clientfx+0x12c60 |
+| the up / right / forward axis of a rotation quaternion `(x, y, z, w)` | clientfx+0x1b10, clientfx+0x1ac0, clientfx+0x1b60 |
+| vector length | clientfx+0x2790 |
+| colour at an age (shared with the other types) | clientfx+0x1110 |
+
+#### 6.4.2 Properties
+
+The type's own properties, in declaration order (clientfx+0x222d0), with the field the parser (clientfx+0x21fc0)
+writes in the property object. The declared default is what an authoring tool shows. The constructor default
+(clientfx+0x21e10) is what the object holds when a key omits the property. `choice` values keep the index before the
+first `,` (5.6). ROM column, OBSERVED (scratch census; a kept ROM census test comes with the parser): the values
+of the 134 trail keys of the ROM file (every key lists all 12).
+
+| # | our name | name hash / len | value type | field | declared default | constructor default | ROM values (keys) |
+|---|---|---|---|---|---|---|---|
+| 1 | `image` | `38a3c50b7c1f9635` / 7 | 7 path (texture extension) | +0x70, split at the vertical bar (clientfx+0x11d80) | none (three full stops) | empty | a texture path in 134 |
+| 2 | `half_width` | `158e5ae2c38b4c22` / 10 | 2 float | +0x68 | 20.0 | 20.0 | 2 (48), 30 (32), 5 (13), 10 (12), 100 (9), 40 (7), 15 (4), 2.5 (4), 20 (3), 200 (1), 500 (1) |
+| 3 | `taper` | `70ae93c89133c234` / 10 | 3 choice, 4 options | +0x100 | 0 | 0 | 3 (92), 0 (36), 1 (6) |
+| 4 | `point_cap` | `96f04e0ae0f278f4` / 8 | 1 int | +0x64 (unsigned) | 50 | 50 | 50 (108), 10 (16), 25 (8), 100 (2) |
+| 5 | `point_life` | `31da84f78fb0056f` / 15 | 2 float, seconds | +0x60 | 1.0 | 2.0 | 0.2 (52), 0.1 (32), 0.7 (26), 0.5 (17), 0.3 (4), 1 (2), 0.05 (1) |
+| 6 | `u_speed` | `3dd7f69008c0ad4a` / 4 | 2 float, texture units per second | +0x6C | 0.0 | 0.0 | 0 (133), 0.1 (1) |
+| 7 | `lay_period` | `afaa25366eed5cad` / 15 | 2 float, seconds | +0x5C | 0.1 | 0.1 | 0.05 (56), 0.03 (52), 0.1 (16), 0.15 (10) |
+| 8 | `mix` | `64673b24c2e49407` / 9 | 3 choice, 11 options | +0xF0 | 0 | 0 | 1 (134) |
+| 9 | `cutoff` | `856a3c18d0bc5f7e` / 9 | 3 choice, 7 options | +0xF4 | 0 | 0 | 0 (134) |
+| 10 | `tint` | `27dbf0dc70f6a3ab` / 7 | 3 choice, 4 options | +0xF8 | 0 | 0 | 1 (134) |
+| 11 | `raster` | `efe4bd3490f86014` / 8 | 3 choice, 2 options | +0xFC | 1 | 1 | 1 (134) |
+| 12 | `facing` | `32ea294ec92c94cc` / 10 | 3 choice, 4 options | +0x104 | 0 | 0 | 0 (134) |
+
+Meaning of the choices (from the code that consumes them, not from the option texts):
+
+- `taper` (clientfx+0x22190): with `n` = live sections, `L` = `point_cap`, `W` = `half_width`, all sections of
+  one instance share one width per frame:
+  - 0: `W`;
+  - 1: `(n - 2) / L * W`;
+  - 2: `(n - 2) / L * W` while `n < (L + 1) / 2`, else `(L - n + 2) / L * W`;
+  - 3: `(L - n + 2) / L * W`;
+  - any other value: 0.
+  
+  The arithmetic is unsigned, but it only runs with `n >= 2`.
+- `mix`, `cutoff`, `tint` and `raster` are handed unchanged to the draw object (6.4.5). `mix` indexes the
+  blend table of RENDER_2009.md §12.3, `cutoff` its alpha-test table, and `tint` the first four entries of
+  its colour-op table ("blend", "alpha test" and "colour op" are that section's names for the draw object's
+  fields). `raster`: 0 wireframe, 1 solid (EVIDENCE engine+0x30220 applies field +0x28: 0 -> fill mode 2, 1 -> 3;
+  DISASM engine+0x26d90; D3D9 render state 8, PUBLIC: D3D9 D3DFILLMODE).
+- `facing`, the direction a section's sideways half-width points (6.4.4):
+  - 0: across the trail as seen from the camera;
+  - 1: the up axis of the instance's rotation;
+  - 2: its right axis;
+  - 3: its forward axis.
+
+The shared properties (clientfx+0x16f0) also apply. Two of them are used here:
+- the colour keys: the shared parser stores each as `t` plus the four bytes as floats in 0..255, in a 0x14-byte
+  table at property +0x0C, with the count at +0x10;
+- the offset vec3, which sets the key's place (+0x44..+0x4C, added in clientfx+0x1d00).
+
+#### 6.4.3 Instance state
+
+| off | meaning | evidence |
+|---|---|---|
+| +0x08 | engine object created at init | clientfx+0x22c90 |
+| +0x10 | camera object (create record +0x50; see `fxkeys::shake_offset` for the PLAUSIBLE camera reading) | clientfx+0x1d00 |
+| +0x18 | shared state flags; bit 2 stops new sections (its setter is not traced: UNPROVEN that it means "the key has ended") | clientfx+0x22e90 |
+| +0x54..+0x5C | the key's place now (shared) | clientfx+0x1d00 |
+| +0x6C | property object | clientfx+0x1d00 |
+| +0x70 / +0x74 / +0x78 | section list: head (oldest) / tail (newest) / count | clientfx+0x13040, clientfx+0x21f00 |
+| +0x7C | time since the last section was added | clientfx+0x22e90 |
+| +0x80 | constant 1 (a divisor that cancels, 6.4.4) | clientfx+0x226f0 |
+| +0x84 / +0x89 | texture handle / "texture load failed" (no retry) | clientfx+0x22e90 |
+| +0x88 | player-view flag = create record +0x08 bit 6 | clientfx+0x22c90 |
+| +0x8C | texture U scroll: grows by `u_speed * dt` each update | clientfx+0x22e90 |
+
+Section node (0x3C bytes, clientfx+0x13040):
+
+| off | meaning |
+|---|---|
+| +0x00 | previous |
+| +0x04 | next |
+| +0x08 | position (vec3) |
+| +0x14 | drawing position (vec3) |
+| +0x20 | sideways half-width (vec3) |
+| +0x2C | colour bytes: +0x2C red, +0x2D blue, +0x2E green, +0x2F alpha |
+| +0x30 | not used |
+| +0x34 | texture U |
+| +0x38 | age |
+
+#### 6.4.4 Init and update
+
+Init (clientfx+0x22c90):
+1. Run the shared init (clientfx+0x1d00).
+2. Fail when `point_cap` is 0 or `half_width` is 0.0.
+3. Create the engine object with the create record's flags (+0x08) or 0x200 and its second flags word or-ed with
+   create record +0x0C, then copy create flag bit 6 to +0x88.
+4. Append the first section. Its position is the create record's position (+0x10..+0x18), or the key's place when
+   that is more than 256 units from the position the engine reports for the new object. Its U and age are 0. Its
+   drawing position, sideways and colour fields are not written (stack contents).
+
+Update (clientfx+0x22e90), with `dt` the argument:
+1. Run the shared update (clientfx+0x1f70); stop if it fails.
+2. Load the texture once through the engine's texture interface (on failure set +0x89).
+3. When fewer than 2 sections are left and bit 2 of +0x18 is set: clear the list and return. The instance is now
+   finished.
+4. Read the rotation of the engine object (+0x08) through engine interface slot +0x9C (DISASM
+   clientfx+0x22f48..0x22f85: the C does not show the arguments). Add `dt` to +0x7C.
+5. **Add a section** when bit 2 is clear, the count is below `point_cap`, and either +0x7C > `lay_period`
+   (strictly) or the count is 1:
+   - position: the key's place now;
+   - sideways: facing 1 / 2 / 3 takes the rotation's up / right / forward axis; 0 takes zero (recomputed in step 6);
+   - U: 0 for the first section of an empty list, otherwise `tail.U + |place - tail.position| / half_width`. This uses
+     the `half_width` property, not the style width. The +0x80 factor cancels.
+   - age 0.
+   
+   Append it at the tail and set +0x7C to 0. One consequence: the second section follows the first in the very next
+   update.
+6. When the count is above 1:
+   1. While bit 2 is clear, set the tail's position to the key's place, so the newest section rides with the emitter.
+   2. Drawing positions: when +0x88 is clear and the facing is 0, they are the positions in the camera's frame
+      (the matrix of clientfx+0x12c60 for object +0x10). Otherwise they are the positions unchanged.
+   3. For each section from the head:
+      1. Age += `dt`.
+      2. Facing 0 only: sideways = `(d.y, -d.x, 0)` in the drawing frame. For the head, `d` = next - this; for
+         the tail, `d` = this - previous; in between, `d` is the mean of both, which is (next - previous) / 2.
+      3. Scale a non-zero sideways vector to the style width (6.4.2). Sections of facing 1..3 keep their stored
+         direction.
+      4. Colour (clientfx+0x1110): `f = fmod(age / point_life, 1.0)` (DISASM clientfx+0x1110..0x1124: the C shows
+         the fmod call without its x87 operands; the constant 1.0 at VA 0x43b230). Find the first key `j >= 1`
+         with `f < t_j` and interpolate linearly between keys `j - 1` and `j`. The three colour components
+         are × 1/255 (VA 0x43b228). The fourth gives alpha = 1 - c4/255. The section bytes are
+         `clamp(int(x * 255), 0, 255)` (255.0 at VA 0x43bc68; mapping of 6.4.3, DISASM clientfx+0x2343b..0x23519).
+         Edge cases: when `f` is at or past the last key, nothing is written and the previous section's values stay.
+         When `t_j - t_{j-1} <= 0`, the first component is written to the alpha output and overwritten (a 2009
+         slip, in the C of clientfx+0x1110): the first output keeps its previous value, which is red by the DISASM
+         mapping above.
+   4. Remove expired sections: every section except the tail whose age is at least `point_life` (the tail is
+      never removed here).
+   5. +0x8C += `dt * u_speed`.
+7. Return 1.
+
+Life: new sections stop once bit 2 is set. After that the remaining sections expire one by one. With one section left,
+step 3 clears the list, and slot 8 then reports the instance finished.
+
+#### 6.4.5 Draw
+
+The draw runs only while the shared draw test passes (clientfx+0x10d0: a module global set and the shared flags bit 3
+clear, bit 1 set) and the list is not empty.
+
+It takes a draw object from engine interface slot +0xD0 and sets its state through its slots in this order:
+
+| slot | value | draw-object field | evidence |
+|---|---|---|---|
+| +0x10 | texture +0x84 | +0x08 | DISASM engine+0x2ef70 |
+| +0x48 | player-view flag +0x88 | byte +0x34 (picks the player-view camera, RENDER_2009.md §12.3) | DISASM engine+0x30420 |
+| +0x0C | camera object +0x10 | +0x04 | DISASM engine+0x2ef40 |
+| +0x1C | 0 when the facing is 0, else 2 | +0x10 transform mode | DISASM engine+0x303d0 |
+| +0x28 | 1 | +0x1C depth mode 1: test without write (engine+0x26bf0) | DISASM engine+0x2f030 |
+| +0x34 | `raster` (+0xFC; DISASM clientfx+0x22877..0x22886) | +0x28 (EVIDENCE engine+0x30220, DISASM engine+0x26d90) | DISASM engine+0x2f0c0 |
+| +0x38 | 0 | +0x2C cull none (engine+0x26dd0) | DISASM engine+0x2f110 |
+| +0x2C / +0x24 / +0x20 | `cutoff` / `mix` / `tint` | +0x20 / +0x18 / +0x14 | DISASM engine+0x2f060, engine+0x2f000, engine+0x2efd0 |
+
+Then begin (slot +0x04, engine+0x303a0), triangles (slot +0x8C, engine+0x27300) and end (slot +0x08, engine+0x2ef00).
+The slots and fields match the draw-primitive interface of RENDER_2009.md §12.3 (vtable VA 0x6767c0) one for one:
+PLAUSIBLE that slot +0xD0 returns that object (the engine side of slot +0xD0 is not traced).
+
+Texture addressing: the draw sets no address mode. The draw object's field +0x30 (0 WRAP, 1 MIRROR, 2 CLAMP, 3 BORDER,
+4 MIRRORONCE on U, V and W; EVIDENCE engine+0x26e20, applied with the rest of the state by engine+0x30220; PUBLIC: D3D9
+D3DTEXTUREADDRESS and the sampler states D3DSAMP_ADDRESSU / V / W) is 0 from the object's constructor (DISASM
+engine+0x2fd37, in engine+0x2fd00); the writes to that field found are the constructor's and that of vtable slot +0x3c
+(DISASM engine+0x2f140), which the trail draw does not call. So, PLAUSIBLE, a trail's image wraps along U: every pair
+of sections shows the slice `A.U .. B.U` of a repeating image. The conclusion rests on two links that are not proven:
+that slot +0xD0 returns this draw object (PLAUSIBLE, above) and that no other user of a shared draw object can leave
++0x30 set (UNPROVEN). The ends of the ribbon are straight cuts (one width per frame, 6.4.2 `taper`); under WRAP the
+image there is whatever U falls at that end.
+
+U spacing (DISASM clientfx+0x2307f..0x230f0, clientfx+0x23137..0x2314b, re-checked 2026-12-10): when a section is laid,
+the distance in step 5 is measured from the tail's position field (+0x08 of the node the list's +0x74 points at, read
+at clientfx+0x2307f..0x23090), and the append (clientfx+0x23111) comes before the rider step of 6.1
+(clientfx+0x23137..0x2314b writes the place into that same tail field, in every update with more than one section and
+bit 2 clear). So at lay time the old tail stands where the rider left it in the PREVIOUS update: a new section's U
+advances by one update's travel / `half_width`, while the quad it closes spans the travel of the whole lay period. The
+drawing position (+0x14) is not read there. With a moving emitter the 2009 trail therefore drew its image densely near
+the emitter and stretched along the older quads, and the stretch grows with the frame rate (more updates per lay
+period); our fixed 60 Hz clock (CLI-1983) gives the 60-fps picture of that rule. The streaks seen in our frames are the
+rule's own picture, not a fault of ours.
+
+The draw picks mode 0 when the facing is 0, else 2 (also with +0x88 set, when update leaves the positions in world
+space). In engine+0x2fef0 both modes take the same path with the camera of field +0x04 (the mode dispatch is inside
+engine+0x2fef0, at engine+0x30067; mode 2 only returns early without a camera): UNPROVEN how camera-frame positions
+are then placed.
+
+Geometry (clientfx+0x227e0): for each pair of neighbouring sections A (older) and B (newer), with `s` = sideways:
+
+| vertex | position | U | V | colour |
+|---|---|---|---|---|
+| 0 | `A.draw + A.s` | `A.U + scroll` | 0 | A |
+| 1 | `B.draw + B.s` | `B.U + scroll` | 0 | B |
+| 2 | `B.draw - B.s` | `B.U + scroll` | 1 | B |
+| 3 | `A.draw + A.s` | `A.U + scroll` | 0 | A |
+| 4 | `B.draw - B.s` | `B.U + scroll` | 1 | B |
+| 5 | `A.draw - A.s` | `A.U + scroll` | 1 | A |
+
+That is two triangles per pair: (0, 1, 2) and (3, 4, 5).
+
+- A vertex is 0x20 bytes: position f32 × 3, colour u32 (D3D byte order blue, green, red, alpha, PUBLIC: D3DCOLOR;
+  taken from the section bytes of 6.4.3), U, V, then 8 bytes not written.
+- The vertices go into a static array of 768 vertices (VA 0x440378). It is flushed through slot +0x8C with its
+  triangle count once more than 253 triangles are queued, and once more at the end.
+- `scroll` is +0x8C.
+- A trail of `n` sections draws `2 (n - 1)` triangles.
+
+#### 6.4.6 What a reimplementation needs
+
+- Build the ribbon in world space. For facing 0, compute the sideways vector in the camera frame from the
+  neighbours, as in step 6.3.2, and map it back. That this gives the 2009 picture is inferred (UNPROVEN: how the
+  engine places the camera-frame positions, 6.4.5).
+- Draw state for the ROM's values: blend 1 (ONE / ONE, additive), alpha test off, colour op 1 (texture × vertex
+  colour), solid, no cull, depth test without write.
+- Since the blend is additive, the colour keys' fade to black is what fades a ROM trail out (10 of the 134 keys also
+  end at c4 = 255, which is zero alpha).
 
 ## 7. `.fcf` effect editor tree
 
@@ -669,4 +916,7 @@ All scans are read-only over the 95 archives; dumpers in `staging/fmt_spr_ltc_fx
    applied class/function names and "matched" comments from byte-matching (about 209 files contain such
    annotations); this spec does not use any of them, but the ClientFx decomp should get the same default-name
    cleanup the other two modules received.
+10. Trail (6.4): the setter of shared flag bit 2 (+0x18), which stops new sections; the engine side of interface
+    slot +0xD0 (taken to be the §12.3 draw object by its matching fields); the difference between draw transform
+    modes 0 and 2; the creating engine object's kind (create flag 0x200) and who calls the draw slot.
 

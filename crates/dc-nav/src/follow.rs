@@ -305,6 +305,10 @@ pub struct FollowStats {
     pub jump_fails: u64,
     /// BOT-196: stuck counts whose jump was held after a run of jumps near one another.
     pub burst_holds: u64,
+    /// BOT-273: jumps at the rim of a gap the way leaps over.
+    pub leaps: u64,
+    /// BOT-282: partial plans after which gap jumps queued near the way's end or the target were tried and linked.
+    pub leaps_near: u64,
     /// Plans made, those that reached the target's place, those that found no way, those that found the follower on
     /// an island.
     pub plans: u64,
@@ -396,6 +400,12 @@ pub struct Follower {
     pub last_jump: Option<JumpWhy>,
 }
 
+/// BOT-273: the follower jumps at a gap's rim once the floor ends within the way it made since its last step and this
+/// much more ([`crate::LEAP_EDGE`] at least): its next step may already be past the rim. At run speed (11 units a
+/// step) that is the edge itself, so the jump comes between [`crate::LEAP_TAKEOFFS`]' two take-offs.
+// DC-DEFAULT: BOT-273 (proposed) 1 unit
+pub const LEAP_AHEAD: f32 = 1.0;
+
 /// BOT-141: why a follower said jump.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JumpWhy {
@@ -403,6 +413,8 @@ pub struct JumpWhy {
     pub rise: f32,
     pub flat: f32,
     pub top: bool,
+    /// BOT-273: a jump at the rim of a gap the way leaps over.
+    pub leap: bool,
 }
 
 impl Default for Follower {
@@ -965,6 +977,10 @@ impl Follower {
                 if self.whole {
                     self.stats.whole += 1;
                 }
+                // BOT-282: a partial way: the gap jumps queued near its end and near the target are tried now
+                if !self.whole && grid.leap_near(&[end, target]) > 0 {
+                    self.stats.leaps_near += 1;
+                }
                 let k = grid.shortcut(pos, &pts, AHEAD);
                 pts.drain(..k);
                 pts.retain(|w| flat(*w, pos) > REACHED || (w[1] - pos[1]).abs() > REACHED_RISE);
@@ -1021,6 +1037,35 @@ impl Follower {
             self.best_at = now;
             self.best_pos = Some(pos);
             self.jumped = false;
+        }
+        // BOT-273: the next point lies across a gap the way leaps over and the floor ends just ahead: the jump at the rim
+        // (once a flight)
+        // (the rim within the way made since the last step and a little more: the next step may be past it)
+        let ahead = crate::LEAP_EDGE.max(
+            self.walk_pos
+                .filter(|_| !fresh)
+                .map_or(0.0, |l| flat(l, pos) + LEAP_AHEAD),
+        );
+        let next = self.pts.first().copied();
+        if let Some(w) = next.filter(|w| {
+            on_feet
+                && self
+                    .jump_at
+                    .is_none_or(|t| now.wrapping_sub(t) >= JUMP_HOLD_MS)
+                && grid.leap_leg(pos, *w)
+                && grid.at_rim(pos, *w, ahead)
+        }) {
+            self.jump_at = Some(now);
+            self.jump_from = Some((pos[1], now));
+            self.stats.leaps += 1;
+            self.last_jump = Some(JumpWhy {
+                face: false,
+                rise: w[1] - pos[1],
+                flat: flat(w, pos),
+                top: false,
+                leap: true,
+            });
+            return Stuck::Jump;
         }
         let stuck = now.wrapping_sub(self.best_at);
         if stuck >= STUCK_REPLAN_MS {
@@ -1205,6 +1250,7 @@ impl Follower {
                 rise: next.map_or(0.0, |w| w[1] - pos[1]),
                 flat: next.map_or(0.0, |w| flat(w, pos)),
                 top: self.top.is_some_and(|t| t.1),
+                leap: false,
             });
             return Stuck::Jump;
         }

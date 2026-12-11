@@ -296,7 +296,8 @@ pub fn applied_loadout(c: &Connection, login: &str) -> rusqlite::Result<String> 
 
 /// The draw rule of a random kit's guns (LG-453). A new value makes every bot account whose loadout spec draws guns
 /// (`random`) draw again once, at its next check: what an older rule gave (a specialist's item) is replaced.
-pub const RANDOM_DRAW: &str = "gp-classes-1";
+// LG-454: `gp-classes-wear-2`, the random kit wears GP gear too
+pub const RANDOM_DRAW: &str = "gp-classes-wear-2";
 
 /// What `bot_loadouts` records for a spec: the spec itself, with ` @<RANDOM_DRAW>` after a spec that draws guns
 /// (`random`; `8:random` alone draws only a vest). A spec recorded under an older draw rule, or before it had one,
@@ -305,7 +306,7 @@ pub const RANDOM_DRAW: &str = "gp-classes-1";
 pub fn applied_key(spec: &str) -> String {
     let draws = spec
         .split(',')
-        .any(|p| p.trim().eq_ignore_ascii_case("random"));
+        .any(|p| p.trim().eq_ignore_ascii_case("random") || p.trim().eq_ignore_ascii_case("wear"));
     if draws {
         format!("{spec} @{RANDOM_DRAW}")
     } else {

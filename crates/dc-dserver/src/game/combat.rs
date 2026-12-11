@@ -189,7 +189,10 @@ impl Game {
     // classes come here (request or server timer); the round classes' next-round spawns have their own 0x45 rule
     // (DSV-243, DSV-321) and the infected respawn of class 11 sends none
     pub(super) fn respawn_match_begin(&mut self, pid: u8, now: Millis) {
+        // DSV-473 (amended): not in the co-op class; the report covers Elimination and One Man Army only, and a
+        // co-op respawn without it keeps the clock and the HUD (a Cabin Fever run)
         if !self.cfg.respawn_match_begin
+            || self.rules.mode_class == gs::MODE_COOP
             || !self
                 .players
                 .get(&pid)
@@ -520,10 +523,18 @@ impl Game {
             .get(&vpid)
             .map(|v| v.track.path(now, self.cfg.rewind_ms, vpos))
             .unwrap_or_else(|| vec![vpos]);
-        let Some(centre) = hits::match_path(&path, hit, ext) else {
+        // DC-DEFAULT: DSV-754 (proposed) a point outside the grown box is taken when the ray crosses it (the client's
+        // doubled shot box, hits::match_ray)
+        let matched = hits::match_path(&path, hit, ext)
+            .or_else(|| hits::match_ray(&path, f.origin, dir, dist, d, tol));
+        let Some(centre) = matched else {
             self.log(format!(
-                "client {pid}: hit on client {vpid} refused (point {:.0} from the box centre)",
-                len3(sub3(hit, vpos))
+                "client {pid}: hit on client {vpid} refused (point {:.0} from the box centre; point {:?}, centre \
+                 {:?}, from {:?})",
+                len3(sub3(hit, vpos)),
+                hit.map(|v| v.round() as i32),
+                vpos.map(|v| v.round() as i32),
+                f.origin.map(|v| v.round() as i32)
             ));
             return Some(HitVerdict::OutsideBox);
         };
@@ -533,8 +544,13 @@ impl Game {
         // DC-DEFAULT: DSV-34 (proposed) the shot is traced from its origin to the reported hit point, the point that
         // lies in the box at the matched position (the one the zone test below uses)
         if let Some(w) = wall {
+            // DSV-756: a world model names itself
+            let what = match self.last_block_model.as_deref() {
+                Some(n) => format!("world model {}", String::from_utf8_lossy(n)),
+                None => "a wall".to_string(),
+            };
             self.log(format!(
-                "client {pid}: hit on client {vpid} refused (a wall {w:.0} units along a {dist:.0}-unit shot)"
+                "client {pid}: hit on client {vpid} refused ({what} {w:.0} units along a {dist:.0}-unit shot)"
             ));
             return Some(HitVerdict::Wall);
         }
@@ -981,6 +997,8 @@ impl Game {
                 kill_kind = KILL_KIND_NO_ANNOUNCE;
             }
         }
+        // DC-DEFAULT: DSV-782 (proposed) the Quarantine points of a death
+        self.qrt_on_death(vpid, kinfo.filter(|_| foe_kill).map(|x| x.0));
         let k = gs::Kill {
             victim: vpid,
             killer: kinfo.map_or(gs::NO_KILLER, |x| x.0),

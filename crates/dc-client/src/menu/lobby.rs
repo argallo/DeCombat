@@ -16,7 +16,7 @@
 
 use super::catalog::{int, ints, key, pair, rgb_word, Catalog, KeyPin};
 use super::drawlist::{anchor_of, DynNotes, DynWant};
-use super::link::{CharExtras, LinkCmd, LinkEvent, ProfileView, RoomRow, Wait};
+use super::link::{CharExtras, LinkCmd, LinkEvent, RoomRow, Wait};
 use super::popup::{text_ids, BoxTag, Popup};
 use super::result::grouped;
 use super::sheet::Look;

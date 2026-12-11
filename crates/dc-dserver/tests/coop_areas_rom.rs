@@ -505,3 +505,110 @@ fn rom_cabin_fever_blackout_and_the_fuse_box() {
         now / 1000
     );
 }
+
+/// DSV-766 on the round world, the lowest difficulty: the AI of every spawner the first round's spawn table names
+/// reach the human who holds the start. Each AI is killed as soon as it is within contact of him, so the round
+/// clears and the spawners all take their turns; an AI that has not reached him 90 s after its spawn fails the test,
+/// named by the spawner it came from (its index among the world's spawners, no ROM name). Before DSV-766 the AI of
+/// one spawner walked to a wall the grid's sweep passes from its back, gave up its own node's good links one after
+/// another and stood on an island for good: the first round never ended.
+// OBSERVED: ROM CabinFever (its first spawn-table row and spawners, read at run time)
+// DC-DEFAULT: DSV-766 (proposed)
+#[test]
+fn rom_cabin_fever_every_spawner_of_round_1_reaches_the_human() {
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let Some((key, w)) = round_world(&rom) else {
+        println!("skipped: no co-op round world");
+        return;
+    };
+    let goal = 0u32;
+    let (tables, _) = RomTables::load(&rom);
+    let mut cfg = ServerTuning::default();
+    cfg.game.move_check = false;
+    cfg.game.coop.hit_chance = [0.0; 3];
+    cfg.game.coop.melee_hit = 0.0;
+    cfg.game.fall.enabled = false;
+    let trig = trig_field(&rom, &key, &w.announce, goal);
+    let mut server = Server::with_tables(cfg, w.clone(), tables, 0);
+    assert!(server.handle_line(
+        0,
+        &format!("room key={key} type=5 goal={goal} ff=0 time=36000{trig}")
+    ));
+    assert!(server.handle_line(0, "user 7 3 99 0 120 Dave"));
+    let mut c = SynthConfig::named("Dave");
+    c.box_bounds = Some((w.extent_min, w.extent_max));
+    c.walk_step = 0.0;
+    c.mode_class_hint = Some(5);
+    let mut p = Peer {
+        client: SynthClient::new(c),
+        up: SimChannel::new(3, Faults::clean(2)),
+        down: SimChannel::new(4, Faults::clean(2)),
+    };
+    let mut now = 0u32;
+    while now < 30_000 && p.client.life_state() != 1 {
+        step(&mut server, &mut p, now);
+        now += 10;
+    }
+    assert_eq!(p.client.life_state(), 1, "alive");
+    let pid = server.game().players().values().next().unwrap().pid;
+    let start = server.game().players()[&pid].pos;
+    let spawner_of = |pos: [f32; 3]| {
+        w.coop
+            .spawners
+            .iter()
+            .position(|s| flat(s.pos, pos) <= AT_SPAWNER && (s.pos[1] - pos[1]).abs() <= 160.0)
+    };
+    // per AI (its spawn time): the spawner it came from and whether it reached the human
+    let mut seen: Vec<(u32, Option<usize>, bool)> = Vec::new();
+    let mut late: Vec<(Option<usize>, [f32; 3])> = Vec::new();
+    let cap = 15 * 60 * 1000;
+    while now < cap && server.game().coop().unwrap().round < 2 {
+        p.client.set_height(start[1]);
+        p.client.walk_to(Some(start), 100_000.0);
+        step(&mut server, &mut p, now);
+        now += 10;
+        if !now.is_multiple_of(250) {
+            continue;
+        }
+        let coop = server.game().coop().unwrap().clone();
+        let human = server.game().players()[&pid].pos;
+        for a in coop.ais.iter().filter(|a| a.state == AiState::Alive) {
+            let i = match seen.iter().position(|s| s.0 == a.spawned_at()) {
+                Some(i) => i,
+                None => {
+                    seen.push((a.spawned_at(), spawner_of(a.pos), false));
+                    seen.len() - 1
+                }
+            };
+            if flat(a.pos, human) <= CONTACT.0 && (a.pos[1] - human[1]).abs() <= CONTACT.1 {
+                seen[i].2 = true;
+                server.harness_kill_ai(now, a.slot, pid);
+            } else if now.wrapping_sub(a.spawned_at()) > 90_000 {
+                late.push((seen[i].1, a.pos));
+                server.harness_kill_ai(now, a.slot, pid);
+            }
+        }
+    }
+    let mut by_spawner: std::collections::BTreeMap<Option<usize>, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    for s in &seen {
+        let e = by_spawner.entry(s.1).or_default();
+        e.0 += 1;
+        e.1 += u32::from(s.2);
+    }
+    println!(
+        "round {} after {} s; per spawner (AI, reached): {by_spawner:?}; late: {late:?}; navigation {:?}",
+        server.game().coop().unwrap().round,
+        now / 1000,
+        server.game().coop_nav_stats()
+    );
+    assert!(late.is_empty(), "AI that never reached the human: {late:?}");
+    // DSV-765: with the trace off (the default) no given-up link is kept, though links were given up
+    let stats = server.game().coop_nav_stats().unwrap();
+    assert!(stats.blocked_bans + stats.stuck_replans > 0, "{stats:?}");
+    assert_eq!(server.game().coop_nav_bans_kept(), 0);
+    assert!(
+        server.game().coop().unwrap().round >= 2,
+        "the first round cleared"
+    );
+}

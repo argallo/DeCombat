@@ -34,6 +34,52 @@ use crate::shell::{
 use crate::shooter::{self, Action, Seen, Shooter, ShooterConfig, View};
 use crate::weapon;
 
+/// BOT-296: a human-style body within this of its walk goal (flat, units) that made less than [`NEAR_GOAL_MADE`] in
+/// [`NEAR_GOAL_MS`] has arrived (FFA rooms: 36 % of the time pressed at a wall was within 48 units of a cover spot).
+// DC-DEFAULT: BOT-296 (proposed) 48 units, 300 ms, 12 units
+const NEAR_GOAL_U: f32 = 48.0;
+const NEAR_GOAL_MS: u32 = 300;
+const NEAR_GOAL_MADE: f32 = 12.0;
+
+/// BOT-296: the walk goals a body held near them has arrived at: a cover spot (its hide) and a hunt goal (where a foe
+/// was). A goal the bot must touch or reach (a flag, a bomb, a plant or defuse place, a lock box, a Spy Hunt case or
+/// place, an ammo or drop pick-up, a post, a door switch, a hazard's way out) keeps the way's stuck handling (its jump,
+/// its replan), which gets a body held short of it by a mate, a prop or a step through.
+// DC-DEFAULT: BOT-296 (proposed) cover and hunt only
+pub fn near_goal_holds(kind: &str) -> bool {
+    matches!(kind, "cover" | "hunt")
+}
+
+/// BOT-296: one tick of the near-goal watch (`near`: the goal, since when, from where): `true` when the body within
+/// [`NEAR_GOAL_U`] of `goal` made less than [`NEAR_GOAL_MADE`] in the last [`NEAR_GOAL_MS`].
+fn near_goal_tick(
+    near: &mut Option<([f32; 3], Millis, [f32; 3])>,
+    goal: Option<[f32; 3]>,
+    body: Option<[f32; 3]>,
+    now: Millis,
+) -> bool {
+    let flat = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
+    let (Some(g), Some(p)) = (goal, body) else {
+        *near = None;
+        return false;
+    };
+    if flat(p, g) > NEAR_GOAL_U {
+        *near = None;
+        return false;
+    }
+    let keep = near.filter(|n| flat(n.0, g) <= 1.0);
+    let (_, t0, p0) = *near.insert(keep.unwrap_or((g, now, p)));
+    if since(now, t0) < NEAR_GOAL_MS {
+        return false;
+    }
+    *near = Some((g, now, p));
+    flat(p, p0) < NEAR_GOAL_MADE
+}
+
+/// BOT-278: how long the ways take no knife gap jump after one was refused at its rim without the knife in hand.
+// DC-DEFAULT: BOT-278 (proposed) 5 s
+pub const KNIFE_LEAP_OFF_MS: u32 = 5000;
+
 /// Rate the 2009 client asks with in `OOB_JOIN_ASK` (the CShell sets the client-rate variable at profile load).
 // SPEC: UDP_TRANSPORT_2009_addendum_disasm.md T8 (rate_bps = 5120000)
 pub const CLIENT_JOIN_RATE_BPS: u32 = 5_120_000;
@@ -731,6 +777,11 @@ pub struct Observed {
     // the 30-entry table)
     pub sky_block: Option<[u8; 48]>,
     pub sky_ids: Vec<u16>,
+    /// The last `S2C_DIR_LIGHT` (direction, colour, convert-to-ambient) and how many came (the client's sun follows
+    /// each one, CLI-2007).
+    // SPEC: UDP_SESSION_2009_B.md §8.4 (`[dir:3 x f32][color:3 x f32][extra:f32]`, reader engine+0xa31f0)
+    pub dir_light: Option<([f32; 3], [f32; 3], f32)>,
+    pub dir_lights: u32,
 }
 
 impl Observed {
@@ -849,6 +900,10 @@ pub struct BotSession {
     nav_cache: Option<([f32; 3], crate::nav::follow::NavGoal)>,
     /// BOT-121: the goal the bot stands at because the body got no closer to it at the end of a whole way.
     nav_arrived: Option<[f32; 3]>,
+    /// BOT-296: the human style near its walk goal: the goal, since when, and where the body was then.
+    near_goal: Option<([f32; 3], Millis, [f32; 3])>,
+    /// BOT-296: a closed door on the way held the bot at the last tick (BOT-120): no near-goal hold then.
+    door_holding: bool,
     nav_said: Millis,
     /// BOT-113: where the greedy way-finder's walking body was at the last progress check, and when.
     walk_check: Option<(Millis, [f32; 3])>,
@@ -877,6 +932,8 @@ pub struct BotSession {
     /// BOT-116: when the evasive move's sides and back were last probed, and whether each is safe; BOT-134: when the
     /// body was last tested for a kill volume's edge beside it, and the way away from it.
     evade_safe: (Millis, crate::evade::Safety),
+    /// BOT-260: the human style's evasive moves that make way (probed with the safety).
+    evade_room: crate::evade::Safety,
     /// BOT-170: whether the push of the evasive move was safe at the last probe (probed only while one is due).
     push_safe: bool,
     /// BOT-145: the step inward from a deck's edge in force (until when, the walking direction).
@@ -995,6 +1052,24 @@ pub struct BotSession {
     /// it was read from.
     speed_body: (Option<u32>, Option<u16>),
     qrt_override: Option<u32>,
+    /// BOT-256: the bar point an infected claws at this tick, and the bar plan (bar, start, the standing bars then).
+    qrt_claw: Option<[f32; 3]>,
+    /// BOT-278: when the body took a knife gap jump (its flight: until it is down again), and until when the ways take
+    /// none (a knife gap jump refused at its rim without the knife in hand).
+    knife_leap_at: Option<Millis>,
+    knife_leap_off_until: Option<Millis>,
+    /// BOT-285: why a human near a lock box did not go and press it (logged when it changes).
+    lock_why: Option<&'static str>,
+    /// BOT-278: the grid's knife gap jumps were said (event `knife_leaps_known`), and a way over one ahead.
+    knife_leaps_said: bool,
+    knife_ahead_said: bool,
+    qrt_bar: Option<(usize, Millis, Vec<usize>)>,
+    qrt_bar_off: Option<Millis>,
+    /// BOT-257: a human's use of a lock box: the lock, the press time, and a give-up time.
+    qrt_lock: Option<(usize, Millis)>,
+    qrt_lock_off: Option<Millis>,
+    /// BOT-258: the side point of a flank under way.
+    qrt_flank: Option<[f32; 3]>,
     shot_slow_until: Option<Millis>,
     sprint_pair: Option<(bool, bool)>,
     sprint_rest: bool,
@@ -1075,6 +1150,8 @@ impl BotSession {
             nav_cost: NavCost::default(),
             nav_end: None,
             nav_arrived: None,
+            near_goal: None,
+            door_holding: false,
             nav_cache: None,
             nav_said: 0,
             walk_check: None,
@@ -1096,6 +1173,7 @@ impl BotSession {
                     .bytes()
                     .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)),
             evade_safe: (0, crate::evade::Safety::default()),
+            evade_room: crate::evade::Safety::default(),
             push_safe: false,
             inside_step: None,
             edge: (0, None),
@@ -1182,6 +1260,17 @@ impl BotSession {
             speed_weapon: None,
             speed_body: (Some(0), None),
             qrt_override: None,
+            qrt_claw: None,
+            knife_leap_at: None,
+            knife_leap_off_until: None,
+            lock_why: None,
+            knife_leaps_said: false,
+            knife_ahead_said: false,
+            qrt_bar: None,
+            qrt_bar_off: None,
+            qrt_lock: None,
+            qrt_lock_off: None,
+            qrt_flank: None,
             shot_slow_until: None,
             sprint_pair: None,
             sprint_rest: false,
@@ -1390,6 +1479,23 @@ impl BotSession {
             return false;
         }
         self.send_shell(reliable, shell, body, now);
+        true
+    }
+
+    /// Sends a console line (`C2S_CONSOLE`, reliable) once the client is in the world and not leaving: our server
+    /// takes only the keyed test placement `place <KEY> x y z yaw` (DSV-146) and logs the rest. Returns false when it
+    /// was not sent.
+    // SPEC: UDP_SESSION_2009_B.md §9.4; DC-DEFAULT: CLI-1998 (proposed) the test pilot's placement request
+    pub fn send_console(&mut self, now: Millis, command: &str) -> bool {
+        if !self.world_ready_sent
+            || self.quit_at.is_some()
+            || self.left_match
+            || self.is_over()
+            || !self.link.as_ref().is_some_and(Link::is_open)
+        {
+            return false;
+        }
+        self.send(true, shell::console(command), now);
         true
     }
 
@@ -1807,7 +1913,7 @@ impl BotSession {
                 self.hazards_restored = false;
                 // BOT-93: the navigation grid grows from where the bot stands, on this world
                 let coll = self.nav_collision();
-                self.nav = coll.map(|c| crate::nav::NavGrid::new(c, BOT_STAND_DIMS));
+                self.nav = coll.map(|c| crate::nav::NavGrid::new(c, BOT_STAND_DIMS).with_gap_jumps());
                 self.nav_reset();
                 self.follow.forget_refused();
                 true
@@ -1929,6 +2035,18 @@ impl BotSession {
                     self.mark(now, "S8a_preload_done_sent");
                 }
             }
+            s2c::DIR_LIGHT => {
+                if r.remaining_bits() >= 7 * 32 {
+                    let mut f = [0f32; 7];
+                    for v in f.iter_mut() {
+                        *v = r.read_f32();
+                    }
+                    if f.iter().all(|v| v.is_finite()) {
+                        self.obs.dir_light = Some(([f[0], f[1], f[2]], [f[3], f[4], f[5]], f[6]));
+                        self.obs.dir_lights = self.obs.dir_lights.saturating_add(1);
+                    }
+                }
+            }
             s2c::SKY_TABLE => {
                 // client-hudgaps: the block and the object ids are kept for the sky pass (dc-client)
                 let mut block = [0u8; 48];
@@ -2003,8 +2121,12 @@ impl BotSession {
                             .as_ref()
                             .map(|b| b.pos())
                             .map(|p| [p[0], p[1] + 0.5 * BOT_STAND_DIMS[1], p[2]]);
+                        // BOT-252: an infected hears a shot out to its fire sound's own radius (as a player does)
+                        let infected = self.obs.mode_class == Some(crate::qrt::QRT_CLASS)
+                            && self.own_team() == Some(crate::qrt::INFECTED);
                         if let (Some(ear), Some(sh)) = (ear, self.shooter.as_mut()) {
-                            sh.on_heard_shot(now, pid, s.from, ear);
+                            let range = infected.then(|| sh.fire_radius(s.weapon));
+                            sh.on_heard_shot_within(now, pid, s.from, ear, range);
                         }
                     }
                     if !matches!(e, crate::fx::Effect::Other(_)) {
@@ -2211,7 +2333,7 @@ impl BotSession {
         let nav_coll = self.nav_collision();
         let (deadly, hazard) = self.nav_volumes();
         self.nav = nav_coll.map(|c| {
-            crate::nav::NavGrid::new(c, self.nav_dims())
+            crate::nav::NavGrid::new(c, self.nav_dims()).with_gap_jumps()
                 .with_kill_volumes(deadly)
                 .with_hazard_volumes(hazard)
         });
@@ -2255,14 +2377,96 @@ impl BotSession {
         );
     }
 
+    /// Whether the bot is an infected of a Quarantine room (its override row, the 0xd3 sub 3 the server sends, or the
+    /// infection list of sub 0).
+    fn own_infected(&self) -> bool {
+        let own = self.obs.client_id.map(|c| c.0 as u8);
+        self.obs.mode_class == Some(crate::qrt::QRT_CLASS)
+            && (self.qrt_override.is_some() || own.is_some_and(|p| self.qrt_round.infected.contains(&p)))
+    }
+
+    /// BOT-278: whether a knife gap jump lies on the way within [`knife::LEAP_DRAW`] (the leg the body is on or a later
+    /// one), and whether the body is in the flight of one (taken, not yet down again; 3 s at most).
+    fn knife_leap_now(&mut self, now: Millis, pos: [f32; 3]) -> (bool, bool) {
+        use crate::shooter::knife::LEAP_DRAW;
+        let down = self.body.as_ref().is_none_or(|b| b.can_jump());
+        let flight = match self.knife_leap_at {
+            Some(t) if since(now, t) < 3000 && !(down && since(now, t) >= 300) => true,
+            Some(_) => {
+                self.knife_leap_at = None;
+                false
+            }
+            None => false,
+        };
+        if !self.knife_leaps_said && self.nav.as_ref().is_some_and(|n| n.has_knife_leaps()) {
+            self.knife_leaps_said = true;
+            self.rec.event("knife_leaps_known", json!({"ms": self.ms(now), "pos": pos}));
+        }
+        let ahead = match self.nav.as_ref() {
+            Some(n) if n.has_knife_leaps() && self.branch == "way" => {
+                let d = |a: [f32; 3], b: [f32; 3]| {
+                    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+                };
+                let (mut a, mut left, mut hit) = (pos, LEAP_DRAW, false);
+                for (i, b) in self.follow.points().iter().enumerate() {
+                    if (i == 0 && n.knife_leap_leg(pos, *b)) || (i > 0 && n.knife_link(a, *b)) {
+                        hit = true;
+                        break;
+                    }
+                    left -= d(a, *b);
+                    if left < 0.0 {
+                        break;
+                    }
+                    a = *b;
+                }
+                hit
+            }
+            _ => false,
+        };
+        if ahead != self.knife_ahead_said {
+            self.knife_ahead_said = ahead;
+            self.rec.event("knife_leap_ahead", json!({"ms": self.ms(now), "on": ahead, "pos": pos}));
+        }
+        (ahead, flight)
+    }
+
+    /// BOT-278: whether the ways may take knife gap jumps: a bot with a melee weapon to draw, not an infected (claws),
+    /// not the bomb carrier, not in a fight (a foe in sight or aimed at, a hit, within the quiet time: it takes the fight
+    /// or another way),
+    /// not just after a knife gap jump refused at its rim. A change plans the way again (on a grid with such jumps).
+    /// BOT-285: `g` is a lock box's place in a Quarantine room (the stand or the press the bot walks to).
+    fn lock_box_at(&self, g: [f32; 3]) -> bool {
+        self.obs.mode_class == Some(crate::qrt::QRT_CLASS)
+            && self.world.as_ref().is_some_and(|w| {
+                w.gates.locks.iter().any(|l| (l.pos[0] - g[0]).hypot(l.pos[2] - g[2]) < 1.0)
+            })
+    }
+
+    fn knife_leap_flag(&mut self, now: Millis, fight: bool) {
+        if self.knife_leap_at.is_some() {
+            return;
+        }
+        let off = self.knife_leap_off_until.is_some_and(|t| later(t, now));
+        // (nor the bomb carrier: it keeps the bomb, no knife run either)
+        let can = self.shooter.as_ref().is_some_and(|sh| sh.has_melee())
+            && !self.own_infected()
+            && !self.bomb.carrying(self.obs.view_object);
+        let on = can && !fight && !off;
+        if let Some(n) = self.nav.as_mut() {
+            if n.set_knife(on) && n.has_knife_leaps() {
+                self.follow.clear();
+                self.nav_cache = None;
+                self.rec.event("knife_leaps", json!({"ms": self.ms(now), "on": on}));
+            }
+        }
+    }
+
     /// BOT-177: an infected bot of a Quarantine room (its override row, the 0xd3 sub 3 the server sends, or the
     /// infection list of sub 0) takes the gas volumes the server spares the infected as no danger; human again
     /// (the next round), they act for it again. The grid starts again when the acting set changes (`follow_world`).
     // DC-DEFAULT: BOT-177 (proposed)
     fn hazard_infected(&mut self, now: Millis) {
-        let own = self.obs.client_id.map(|c| c.0 as u8);
-        let infected = self.obs.mode_class == Some(crate::qrt::QRT_CLASS)
-            && (self.qrt_override.is_some() || own.is_some_and(|p| self.qrt_round.infected.contains(&p)));
+        let infected = self.own_infected();
         let Some(w) = self.world.as_mut() else {
             return;
         };
@@ -2461,7 +2665,7 @@ impl BotSession {
             if let Some(c) = self.nav_collision() {
                 let (deadly, hazard) = self.nav_volumes();
                 self.nav = Some(
-                    crate::nav::NavGrid::new(c, dims)
+                    crate::nav::NavGrid::new(c, dims).with_gap_jumps()
                         .with_kill_volumes(deadly)
                         .with_hazard_volumes(hazard)
                         .with_ladders(&self.nav_ladders()),
@@ -2575,6 +2779,10 @@ impl BotSession {
         let Some(why) = self.follow.last_jump else {
             return true;
         };
+        // BOT-273: a jump at the rim of a gap is always needed (the way leaps over it)
+        if why.leap {
+            return true;
+        }
         let next = self.follow.points().first().copied();
         if why.face {
             let on_top = next.is_some_and(|w| {
@@ -2601,6 +2809,24 @@ impl BotSession {
                 },
                 steer,
                 evade,
+            ),
+            _ => true,
+        }
+    }
+
+    /// BOT-273: whether a gap jump of the grid now keeps the body out of the kill volumes (`evade::leap_safe`). True off
+    /// the ROM world.
+    fn leap_ok(&self, steer: Option<f32>) -> bool {
+        match (self.body.as_ref(), self.world.as_ref()) {
+            (Some(b), Some(w)) if b.rom_world => crate::evade::leap_safe(
+                b,
+                &w.collision,
+                if self.in_hazard {
+                    &self.kill_only
+                } else {
+                    &self.kill_now
+                },
+                steer,
             ),
             _ => true,
         }
@@ -2841,7 +3067,7 @@ impl BotSession {
                    "refusals_kept": s.refusals_kept, "traps": s.traps,
                    "place_spent": s.place_spent, "out_of_reach": s.out_of_reach,
                    "takeoffs": s.takeoffs, "jump_fails": s.jump_fails, "burst_holds": s.burst_holds,
-                   "rung_holds": s.rung_holds,
+                   "rung_holds": s.rung_holds, "leaps": s.leaps, "leaps_near": s.leaps_near,
                    "waypoints": self.follow.points().len(),
                    "busy_us": c.busy_us, "steps": c.steps, "step_max_us": c.step_max_us,
                    "plan_max_us": s.plan_max_us, "grow_max_us": s.grow_max_us,
@@ -3155,6 +3381,14 @@ impl BotSession {
                     // ends the settle of its first shot
                     if d.damage > 0 && self.hit_from_settle_target(d.from_dir) {
                         self.threat_cut(now, true);
+                    }
+                    // BOT-259: the foe the hit came from (its direction, the client's damage indicator)
+                    if d.damage > 0 {
+                        if let Some(pid) = self.hit_from(d.from_dir) {
+                            if let Some(s) = self.shooter.as_mut() {
+                                s.on_hit_by(now, pid);
+                            }
+                        }
                     }
                 }
                 if d.damage > 0 {
@@ -3674,6 +3908,8 @@ impl BotSession {
             players,
             time_ms: self.ms(now),
             world: self.world.as_ref().map(|w| w.collision.clone()),
+            // BOT-289: the shot set (the ray-hit models in it), when it differs
+            shot_world: self.world.as_ref().and_then(|w| w.shot.clone()),
             facing: self.facing,
             moving: self.body.as_ref().map_or_else(Default::default, |b| {
                 dc_cone::MoveState::of_controls(b.controls(), b.jumping())
@@ -3681,6 +3917,218 @@ impl BotSession {
             prefer,
             mates: self.spread_mates(now),
             rushers: self.qrt_rushers(),
+            claw: self.qrt_claw.filter(|_| self.life_state == 1),
+        }
+    }
+
+    /// The living humans an infected knows of: BOT-253, a human-style infected only where it saw or heard them (its
+    /// marks); the classic style every living human's place.
+    fn qrt_known_humans(&self, now: Millis) -> Vec<(u8, [f32; 3])> {
+        use crate::qrt;
+        let living = self.living_others();
+        let human = |o: &&(u8, u8, [f32; 3])| o.1 == qrt::HUMANS && !self.qrt_round.infected.contains(&o.0);
+        if self.cfg.style.human() {
+            let living: Vec<u8> = living.iter().filter(human).map(|o| o.0).collect();
+            self.shooter
+                .as_ref()
+                .map(|s| s.known_places(now))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(pid, _)| living.contains(pid))
+                .collect()
+        } else {
+            living.iter().filter(human).map(|o| (o.0, o.2)).collect()
+        }
+    }
+
+    /// BOT-258: the side point a human-style infected walks to on its way to the human at `human` when other infected
+    /// are near him ([`crate::qrt::flank_point`]), snapped to the way grid; logs each new side.
+    // DC-DEFAULT: BOT-258 (proposed)
+    fn flank_goal(&mut self, now: Millis, human: [f32; 3]) -> Option<[f32; 3]> {
+        use crate::qrt;
+        let own = self.obs.client_id.map(|c| c.0 as u8)?;
+        let at = self.body.as_ref()?.pos();
+        let others: Vec<(u8, [f32; 3])> = self
+            .living_others()
+            .iter()
+            .filter(|o| o.1 == qrt::INFECTED || self.qrt_round.infected.contains(&o.0))
+            .map(|o| (o.0, o.2))
+            .collect();
+        let Some(p) = qrt::flank_point((own, at), human, &others) else {
+            self.qrt_flank = None;
+            return None;
+        };
+        let p = self.nav.as_ref().and_then(|n| n.safe_node(p, qrt::FLANK_R * 0.5))?;
+        if self.qrt_flank.is_none() {
+            let ms = self.ms(now);
+            self.rec.event(
+                "flank",
+                json!({"ms": ms, "pos": at, "human": human, "side": p, "group": others.len() + 1}),
+            );
+        }
+        self.qrt_flank = Some(p);
+        Some(p)
+    }
+
+    /// BOT-256: an infected (either style) that knows of a human in a lock's room while the lock's gate is shut and it
+    /// stands outside walks to the gate's nearest standing bar and, in its melee weapon's reach, claws the bar
+    /// ([`Shooter`]'s claw step) until the stage breaks and the next one, until the way is open. A plan whose
+    /// standing bars do not change in [`crate::gate::GIVE_UP_MS`] is given up for [`crate::gate::OFF_MS`].
+    // DC-DEFAULT: BOT-256 (proposed)
+    fn bar_goal(&mut self, now: Millis) -> Option<[f32; 3]> {
+        use crate::gate;
+        let at = self.body.as_ref()?.pos();
+        if self.qrt_bar_off.is_some_and(|t| later(t, now)) {
+            return None;
+        }
+        let w = self.world.as_ref()?;
+        let g = &w.gates;
+        if g.locks.is_empty() {
+            return None;
+        }
+        let standing = gate::standing(g, &self.table);
+        let mine = gate::room_of(g, at);
+        let known: Vec<[f32; 3]> = self.qrt_known_humans(now).into_iter().map(|h| h.1).collect();
+        let lock = known
+            .iter()
+            .filter_map(|h| gate::room_of(g, *h))
+            .find(|&l| mine != Some(l) && gate::locked(g, &standing, l));
+        let Some(lock) = lock else {
+            if let Some((bar, t0, _)) = self.qrt_bar.take() {
+                let ms = self.ms(now);
+                self.rec.event(
+                    "bars_end",
+                    json!({"ms": ms, "bar": bar, "after_ms": since(now, t0), "pos": at}),
+                );
+            }
+            return None;
+        };
+        let flat = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
+        let s = standing
+            .iter()
+            .filter(|s| s.down() && g.bars[s.bar].lock == lock)
+            .filter_map(|s| gate::claw_stand(g, s).map(|st| (*s, st)))
+            .min_by(|a, b| flat(a.1, at).total_cmp(&flat(b.1, at)))?;
+        let mut set: Vec<usize> = standing.iter().filter(|x| g.bars[x.bar].lock == lock).map(|x| x.bar).collect();
+        set.sort_unstable();
+        let eye = [at[0], at[1] + crate::shooter::EYE_FRACTION * BOT_STAND_DIMS[1], at[2]];
+        let reach = self.shooter.as_ref().and_then(Shooter::melee_reach).unwrap_or(0.0);
+        let claw = (reach > 0.0).then(|| gate::claw_point(g, &s.0, eye, reach)).flatten();
+        let name = String::from_utf8_lossy(&g.bars[s.0.bar].name).into_owned();
+        let ms = self.ms(now);
+        match &mut self.qrt_bar {
+            Some((_, t0, was)) if *was == set => {
+                if since(now, *t0) >= gate::GIVE_UP_MS {
+                    self.rec.event("bars_given_up", json!({"ms": ms, "bar": name, "pos": at}));
+                    self.qrt_bar = None;
+                    self.qrt_bar_off = Some(now.wrapping_add(gate::OFF_MS));
+                    return None;
+                }
+            }
+            Some((_, t0, was)) => {
+                // a stage broke (or the next one came): the clock starts again
+                self.rec.event(
+                    "bars_stage",
+                    json!({"ms": ms, "bar": name, "standing": set.len(), "was": was.len(), "pos": at}),
+                );
+                *t0 = now;
+                *was = set;
+            }
+            None => {
+                self.rec.event(
+                    "bars_start",
+                    json!({"ms": ms, "lock": lock, "bar": name, "standing": set.len(), "pos": at}),
+                );
+                self.qrt_bar = Some((s.0.bar, now, set));
+            }
+        }
+        self.qrt_claw = claw;
+        Some(s.1)
+    }
+
+    /// BOT-257: a human-style human in a lock's room locks it when an infected comes: with the outbreak past, the gate
+    /// open (no bar of the room down) and standing bars to close it, an infected in view or seen lately within
+    /// [`crate::gate::LOCK_THREAT`] outside the room and no team mate outside within [`crate::gate::MATE_WAIT`] of the
+    /// box (it does not lock out a mate a few steps away), it walks into the box and presses the use key once, and
+    /// stands there the box's time. A press that does not shut the gate is given up for [`crate::gate::OFF_MS`].
+    // DC-DEFAULT: BOT-257 (proposed)
+    fn lock_goal(
+        &mut self,
+        now: Millis,
+        at: [f32; 3],
+        infected: &[[f32; 3]],
+        mates: &[[f32; 3]],
+    ) -> Option<[f32; 3]> {
+        use crate::gate;
+        if self.qrt_lock_off.is_some_and(|t| later(t, now)) {
+            return None;
+        }
+        let w = self.world.as_ref()?;
+        let g = &w.gates;
+        // BOT-283: or at the box's reach outside the room
+        let room = gate::lock_at(g, at)?;
+        let standing = gate::standing(g, &self.table);
+        let ms = self.ms(now);
+        let lock = g.locks[room].clone();
+        let hold_ms = (lock.secs * 1000.0) as u32 + gate::HOLD_EXTRA_MS;
+        if gate::locked(g, &standing, room) {
+            self.lock_skip(ms, room, "locked", at);
+            if let Some((l, pressed)) = self.qrt_lock.take() {
+                self.rec.event(
+                    "lock_done",
+                    json!({"ms": ms, "lock": l, "after_ms": since(now, pressed), "pos": at}),
+                );
+            }
+            return None;
+        }
+        if let Some((l, pressed)) = self.qrt_lock {
+            if since(now, pressed) < hold_ms {
+                return Some(lock.pos);
+            }
+            self.qrt_lock = None;
+            self.qrt_lock_off = Some(now.wrapping_add(gate::OFF_MS));
+            self.rec.event("lock_failed", json!({"ms": ms, "lock": l, "pos": at}));
+            return None;
+        }
+        if !standing.iter().any(|s| g.bars[s.bar].lock == room) {
+            self.lock_skip(ms, room, "no_bars", at);
+            return None;
+        }
+        let flat = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
+        let threat = infected
+            .iter()
+            .filter(|p| gate::room_of(g, **p) != Some(room))
+            .map(|p| flat(*p, lock.pos))
+            .fold(f32::MAX, f32::min);
+        if threat > gate::LOCK_THREAT {
+            self.lock_skip(ms, room, "no_threat", at);
+            return None;
+        }
+        let mate_out = mates
+            .iter()
+            .any(|m| gate::lock_at(g, *m) != Some(room) && flat(*m, lock.pos) < gate::MATE_WAIT);
+        if mate_out {
+            self.lock_skip(ms, room, "mate_out", at);
+            return None;
+        }
+        self.lock_skip(ms, room, "go", at);
+        // BOT-283: the press within the use key's reach of the box (DSV-753), not only standing in it
+        if lock.in_reach(at) {
+            self.send_shell(true, crate::doors::UP_USE, &crate::doors::use_body(), now);
+            self.qrt_lock = Some((room, now));
+            self.rec.event(
+                "lock_press",
+                json!({"ms": ms, "lock": room, "threat": threat, "pos": at}),
+            );
+        }
+        Some(lock.pos)
+    }
+
+    /// BOT-285: why a human at a lock box does (`go`) or does not go and press it, logged when it changes.
+    fn lock_skip(&mut self, ms: u32, lock: usize, why: &'static str, at: [f32; 3]) {
+        if self.lock_why != Some(why) {
+            self.lock_why = Some(why);
+            self.rec.event("lock_why", json!({"ms": ms, "lock": lock, "why": why, "pos": at}));
         }
     }
 
@@ -3753,7 +4201,8 @@ impl BotSession {
             };
             self.fight_cover = (now.max(1), side);
         }
-        let s = self.evade_safe.1;
+        // BOT-260: a side that makes no way is refused as a side in danger is
+        let s = crate::evade::both(self.evade_safe.1, self.evade_room);
         let refused = match (s.left, s.right) {
             (false, true) => Some(-1),
             (true, false) => Some(1),
@@ -4653,6 +5102,25 @@ impl BotSession {
                 goal.is_some_and(|g| flat(*a, g) <= crate::nav::follow::TARGET_MOVED)
                     && body_at.is_none_or(|p| flat(p, *a) <= crate::nav::follow::TARGET_MOVED)
             });
+            // BOT-296: the human style near its goal whose body makes no way for a while has arrived: it stands until
+            // the goal moves (a cover spot by a wall was pressed at for the whole hide)
+            // (a cover spot or a hunt goal only: a goal the bot must touch keeps the way's stuck handling)
+            let near_ok = goal_kind.is_some_and(near_goal_holds);
+            if self.cfg.style.human()
+                && self.nav_arrived.is_none()
+                && near_goal_tick(
+                    &mut self.near_goal,
+                    goal.filter(|_| near_ok && !self.door_holding),
+                    body_at,
+                    now,
+                )
+            {
+                self.nav_arrived = goal;
+                self.rec.event(
+                    "near_goal_hold",
+                    json!({"ms": self.ms(now), "pos": body_at, "goal": goal, "kind": goal_kind}),
+                );
+            }
             let arrived = self.nav_arrived.is_some();
             let steer = match (goal, at) {
                 (Some(_), Some(_)) if arrived => {
@@ -4667,6 +5135,17 @@ impl BotSession {
                         self.nav_event(now);
                     }
                     Some(crate::hunt::yaw_to(pos, wp))
+                }
+                // BOT-285: a way short of a lock box (a Quarantine post or press at it) is not walked on by the greedy
+                // way-finder: the bot stands at the way's end and the gap jumps queued there are tried (BOT-282) while
+                // the grid grows. Walking on toward Overdose's room 2 box, the greedy walk went over the edge of the
+                // walk by the lift rooms and fell to the floor below.
+                (Some(g), Some((pos, true))) if self.lock_box_at(g) => {
+                    self.hunter.stop();
+                    if let Some(nav) = self.nav.as_mut() {
+                        nav.leap_near(&[pos, g]);
+                    }
+                    None
                 }
                 (Some(g), Some((pos, rom))) => {
                     let flips = self.hunter.flips;
@@ -4731,6 +5210,7 @@ impl BotSession {
                 }
                 _ => None,
             };
+            self.door_holding = door_yaw.is_some();
             let steer = if door_yaw.is_some() { None } else { steer };
             // BOT-159: the way off a small island of the grid is walked (jumped first) for its time, whatever the goal
             let escaping = match self.escape {
@@ -4839,6 +5319,15 @@ impl BotSession {
                             _ => crate::evade::Safety::default(),
                         };
                         self.evade_safe = (now.max(1), safe);
+                        // BOT-260: the human style also looks for the sides that make way (no strafe into a wall)
+                        if self.cfg.style.human() {
+                            self.evade_room = match (self.body.as_ref(), self.world.as_ref()) {
+                                (Some(b), Some(_)) if b.rom_world => {
+                                    crate::evade::evade_room(b, yaw, EVADE_PROBE_SECS)
+                                }
+                                _ => crate::evade::Safety::default(),
+                            };
+                        }
                         // BOT-170: a push is walked only when its run on a copy keeps out of danger (probed only
                         // while one is due; off the ROM world it is not walked)
                         self.push_safe = mv.push
@@ -4862,13 +5351,24 @@ impl BotSession {
                     }
                     // BOT-134: a strafe toward an unsafe side turns to the safe one (or stops), and a jump runs its
                     // whole flight on a copy first
-                    let gated = crate::evade::gate(&mut mv, self.evade_safe.1);
+                    // BOT-260: the human style's strafe and step back go only where they make way; a stop for a
+                    // wall alone is no deck's edge (no step inward, no crouch)
+                    let human_gate = self.cfg.style.human();
+                    let mut probe = mv;
+                    let danger_stop =
+                        human_gate && crate::evade::gate(&mut probe, self.evade_safe.1) == Some("stop");
+                    let gated = if human_gate {
+                        crate::evade::gate(&mut mv, crate::evade::both(self.evade_safe.1, self.evade_room))
+                    } else {
+                        crate::evade::gate(&mut mv, self.evade_safe.1)
+                    };
+                    let gated_stop = if human_gate { danger_stop } else { gated == Some("stop") };
                     // BOT-145: no side safe at a deck's edge: a step inward (the aim stays on the target), else a
                     // crouch where it stands
                     let stepping = self
                         .inside_step
                         .is_some_and(|s| since(s.0, now) < 0x8000_0000 && s.0 != now);
-                    if gated == Some("stop") && !stepping {
+                    if gated_stop && !stepping {
                         let inward = match (self.body.as_ref(), self.world.as_ref()) {
                             (Some(b), Some(w)) if b.rom_world => crate::evade::inside_heading(
                                 b,
@@ -4962,12 +5462,33 @@ impl BotSession {
                             self.obs.jumps_skipped += 1;
                         }
                         crate::nav::follow::Stuck::Jump => {
-                            // BOT-134: no jump whose flight or landing is in danger
-                            let safe = self.jump_ok(steer, jump_move(evade));
+                            // BOT-134: no jump whose flight or landing is in danger (BOT-273: a gap jump's flight
+                            // passes over the gap: only the kill volumes and its landing)
+                            let leap = self.follow.last_jump.is_some_and(|w| w.leap);
+                            // BOT-278: a knife gap jump only with the knife in hand (else the way is planned again
+                            // without such jumps for a while: the body is not to run on into the gap)
+                            let knife_leg = leap
+                                && match (self.nav.as_ref(), self.follow.points().first()) {
+                                    (Some(n), Some(w)) => n.knife_leap_leg(p, *w),
+                                    _ => false,
+                                };
+                            let in_hand = self.shooter.as_ref().is_some_and(|sh| sh.melee_in_hand());
+                            let safe = if leap {
+                                (!knife_leg || in_hand) && self.leap_ok(steer)
+                            } else {
+                                self.jump_ok(steer, jump_move(evade))
+                            };
                             if safe {
                                 evade = jump_move(evade);
+                                if knife_leg {
+                                    self.knife_leap_at = Some(now);
+                                }
                             } else {
                                 self.follow.jump_not_taken();
+                                if knife_leg && !in_hand {
+                                    self.knife_leap_off_until = Some(now.wrapping_add(KNIFE_LEAP_OFF_MS));
+                                    self.knife_leap_flag(now, true);
+                                }
                             }
                             let why = self.follow.last_jump;
                             // BOT-145: a jump up whose flight the jump test refuses is no way for this body: the
@@ -5037,18 +5558,16 @@ impl BotSession {
                 _ => self.walk_check = None,
             }
             // BOT-236: a human-style bot running a straight stretch of its way hops now and then (the jump test
-            // first)
-            if self.cfg.style.human()
-                && self.life_state == 1
-                && playing
-                && !paused
-                && door_yaw.is_none()
+            // first); BOT-292: a chain of hops is followed through its flights and landings whatever the way does (a
+            // landing off the way's straight stretch ends it)
+            let chaining = self.hops.as_ref().is_some_and(crate::gait::Hops::chaining);
+            let on_way = door_yaw.is_none()
                 && escaping.is_none()
                 && !climbing
                 && way.is_some()
                 && steer.is_some()
-                && !evade.is_some_and(|e| e.jump)
-            {
+                && !evade.is_some_and(|e| e.jump);
+            if self.cfg.style.human() && self.life_state == 1 && playing && !paused && (on_way || chaining) {
                 let (level, seed) = self.level_seed();
                 let sense = self.body.as_ref().map(|b| {
                     let p = b.pos();
@@ -5056,8 +5575,10 @@ impl BotSession {
                     let pts = self.follow.points();
                     let ahead = pts.first().map_or(0.0, |f| (f[0] - p[0]).hypot(f[2] - p[2]))
                         + pts.windows(2).map(|w| (w[0][0] - w[1][0]).hypot(w[0][2] - w[1][2])).sum::<f32>();
-                    let straight = ahead >= crate::gait::HOP_CLEAR_U
+                    let straight = on_way
+                        && ahead >= crate::gait::HOP_CLEAR_U
                         && crate::corners::bend_ahead(p, pts, crate::gait::HOP_CLEAR_U).is_none();
+                    let shooter = self.shooter.as_ref();
                     (
                         p,
                         crate::gait::HopSense {
@@ -5066,15 +5587,23 @@ impl BotSession {
                             can_jump: b.can_jump(),
                             straight,
                             quiet: b.quiet,
+                            in_air: !b.on_ground(),
+                            knife: shooter.is_some_and(Shooter::melee_in_hand),
+                            foe: shooter.is_some_and(|s| s.target().is_some()),
                         },
                     )
                 });
                 if let Some((p, sense)) = sense {
                     let hops = self.hops.get_or_insert_with(|| crate::gait::Hops::new(seed));
-                    if hops.due(now, &sense) {
+                    let chained = hops.chaining();
+                    let due = hops.due(now, &sense);
+                    if let Some(why) = hops.take_end() {
+                        self.rec.event("hop_chain_end", json!({"ms": self.ms(now), "why": why}));
+                    }
+                    if due {
                         if self.jump_ok(steer, jump_move(evade)) {
                             evade = jump_move(evade);
-                            self.rec.event("hop", json!({"ms": self.ms(now), "pos": p}));
+                            self.rec.event("hop", json!({"ms": self.ms(now), "pos": p, "chain": chained}));
                         } else if let Some(h) = self.hops.as_mut() {
                             h.refused();
                         }
@@ -5270,7 +5799,14 @@ impl BotSession {
                     }
                     _ => false,
                 };
-                let on_ladder = ladder_leg || self.body.as_ref().is_some_and(|b| b.on_ladder());
+                // BOT-273: nor a leg of the way that is a gap jump (the run-up and the flight pass over the gap)
+                let leap_leg = self.branch == "way"
+                    && match (self.body.as_ref(), self.follow.points().first(), self.nav.as_ref()) {
+                        (Some(b), Some(wp), Some(n)) => n.leap_leg(b.pos(), *wp),
+                        _ => false,
+                    };
+                let on_ladder =
+                    ladder_leg || leap_leg || self.body.as_ref().is_some_and(|b| b.on_ladder());
                 if let (Some(y), Some(b), Some(w), None, false) = (
                     body_steer,
                     self.body.as_ref(),
@@ -5378,6 +5914,20 @@ impl BotSession {
                 && self.shooter.as_ref().is_some_and(|s| s.target().is_some());
             if backing {
                 walk_look = None;
+            }
+            // BOT-287: a human-style bot with a target looks where its hand aims (the target, or for HIDDEN_HOLD_MS its
+            // last seen place once hidden) while its legs follow the way (the view turned along the walk swept the
+            // crosshair over the foes: yaw with a foe seen median 37 / p75 153 deg/s against the people's 6 / 45); a
+            // target hidden longer leaves the view to the way, and so does a ladder's climb
+            if self.cfg.style.human() {
+                let held = self.shooter.as_ref().is_some_and(|s| {
+                    s.target().is_some()
+                        && s.look().is_some()
+                        && s.hidden_for(now).is_none_or(|ms| ms < shooter::HIDDEN_HOLD_MS)
+                });
+                if held && !self.body.as_ref().is_some_and(|b| b.on_ladder()) {
+                    walk_look = None;
+                }
             }
             // BOT-222: a human-style bot turns its view toward a shot it heard while it walks on; BOT-227: and
             // pre-aims at where it saw an enemy last
@@ -5923,7 +6473,15 @@ impl BotSession {
         let knifing = sh.knifing();
         // BOT-182: a start looks further out than a stop (a hysteresis)
         let hear = if knifing { knife::HEAR_RANGE } else { knife::START_HEAR_RANGE };
-        let contact = if alive { sh.contact(now, &view, hear) } else { None };
+        // BOT-262: the human style counts only the contacts it knows of
+        let human = self.cfg.style.human();
+        let contact = if !alive {
+            None
+        } else if human {
+            sh.contact_known(now, &view, hear)
+        } else {
+            sh.contact(now, &view, hear)
+        };
         let ready = sh.knife_ready();
         if lapsed {
             let why = if alive {
@@ -5941,6 +6499,15 @@ impl BotSession {
         if let Some(c) = contact {
             self.knife.contact = Some((now, c));
         }
+        // BOT-278: the knife gap jumps: the ways take them out of a fight; one ahead has the knife out
+        let quiet = if human { knife::HUMAN_QUIET_MS } else { knife::QUIET_MS };
+        let fight = self
+            .knife
+            .contact
+            .is_some_and(|(t, c)| matches!(c, "sighting" | "target") && since(now, t) < quiet)
+            || self.last_hurt.is_some_and(|t| since(now, t) < quiet);
+        self.knife_leap_flag(now, fight);
+        let (leap_ahead, leap_flight) = self.knife_leap_now(now, pos);
         let flat = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
         // BOT-182: how long the walk has had no goal a run goes toward
         let walking = kind.is_some_and(|k| knife::FREE_KINDS.contains(&k) || knife::CONTESTED_KINDS.contains(&k));
@@ -5975,6 +6542,9 @@ impl BotSession {
             since_stop: self.knife.stopped.map(|t| since(now, t)),
             run_ms: self.knife.started.filter(|_| knifing).map_or(0, |t| since(now, t)),
             goal_lost_ms: self.knife.goal_lost.map_or(0, |t| since(now, t)),
+            human,
+            leap_ahead,
+            leap_flight,
         };
         match knife::verdict(knifing, &s) {
             Verdict::Start(why) => {
@@ -6665,6 +7235,32 @@ impl BotSession {
         (back.0 * to.0 + back.1 * to.1) / (lb * lt) >= THREAT_HIT_DEG.to_radians().cos()
     }
 
+    /// BOT-259: the enemy a hit with the direction `from_dir` came from: of the enemies whose streamed place lies within
+    /// [`THREAT_HIT_DEG`] of the way the hit came, the nearest (the shooter keeps him only while it sees him).
+    fn hit_from(&self, from_dir: [f32; 3]) -> Option<u8> {
+        let me = self.body.as_ref()?.pos();
+        let own = self.own_team();
+        let back = (-from_dir[0], -from_dir[2]);
+        let lb = back.0.hypot(back.1);
+        if lb < 1e-4 {
+            return None;
+        }
+        let own_pid = self.obs.client_id.map(|c| c.0 as u8);
+        self.obs
+            .roster
+            .values()
+            .filter(|p| Some(p.pid) != own_pid && (own.is_none() || Some(p.team) != own || self.obs.mode_class == Some(6)))
+            .filter_map(|p| {
+                let f = self.table.objects.get(&p.character)?.pos?;
+                let to = (f[0] - me[0], f[2] - me[2]);
+                let lt = to.0.hypot(to.1);
+                (lt > 1e-4 && (back.0 * to.0 + back.1 * to.1) / (lb * lt) >= THREAT_HIT_DEG.to_radians().cos())
+                    .then_some((p.pid, lt))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|x| x.0)
+    }
+
     /// BOT-248: the settle's threat cut (an event with the ms saved).
     fn threat_cut(&mut self, now: Millis, hit: bool) {
         if let Some(saved) = self.shooter.as_mut().and_then(|s| s.on_threat(now, hit)) {
@@ -7250,9 +7846,27 @@ impl BotSession {
         let team = self.own_team();
         self.qrt_camp = false;
         self.qrt_plan = None;
+        self.qrt_claw = None;
         if self.obs.mode_class != Some(qrt::QRT_CLASS) || team != Some(qrt::HUMANS) {
             self.qrt_retreat = None;
             self.qrt_guard = None;
+            self.qrt_lock = None;
+            // BOT-256: an infected whose human is behind a shut lock gate claws the gate's bars
+            if self.obs.mode_class == Some(qrt::QRT_CLASS) && team == Some(qrt::INFECTED) {
+                if let Some(g) = self.bar_goal(now) {
+                    return (Some((g, "bars")), false);
+                }
+            } else {
+                self.qrt_bar = None;
+            }
+            // BOT-258: a human-style infected in a group goes for the human it hunts from its own side
+            if self.obs.mode_class == Some(qrt::QRT_CLASS) && team == Some(qrt::INFECTED) && self.cfg.style.human() {
+                if let Some(h) = self.shooter.as_ref().and_then(Shooter::hunt_goal) {
+                    if let Some(g) = self.flank_goal(now, h) {
+                        return (Some((g, "flank")), false);
+                    }
+                }
+            }
             // BOT-143: an infected bot whose hunt has no goal (no target, or its place was lost) walks to the
             // nearest living human it knows of; BOT-160: one it gains nothing on in 10 s is given up for 30 s
             // DC-DEFAULT: BOT-143 (proposed), BOT-160 (proposed)
@@ -7266,12 +7880,9 @@ impl BotSession {
                 let Some(at) = self.body.as_ref().map(|b| b.pos()) else {
                     return (None, false);
                 };
-                let humans: Vec<(u8, [f32; 3])> = self
-                    .living_others()
-                    .iter()
-                    .filter(|o| o.1 == qrt::HUMANS && !self.qrt_round.infected.contains(&o.0))
-                    .map(|o| (o.0, o.2))
-                    .collect();
+                // BOT-253: a human-style infected knows a human only where it saw or heard him (its marks), never
+                // the live place of one it neither sees nor hears; with none it searches the places humans hold
+                let humans = self.qrt_known_humans(now);
                 let ms = self.ms(now);
                 // BOT-183: the walked cells and the humans' last places feed the search
                 self.qrt_round.note_walk(at);
@@ -7285,6 +7896,11 @@ impl BotSession {
                 }
                 if let Some(g) = g {
                     self.qrt_round.search = None;
+                    if self.cfg.style.human() {
+                        if let Some(f) = self.flank_goal(now, g.1) {
+                            return (Some((f, "flank")), false);
+                        }
+                    }
                     return (Some((g.1, "chase")), false);
                 }
                 return (self.qrt_search(now, at).map(|g| (g, "search")), false);
@@ -7327,6 +7943,15 @@ impl BotSession {
             .chain(qrt::nearest(at, &recent))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let alone = mates.iter().all(|m| flat(*m, at) > qrt::ALONE);
+        // BOT-257: a human-style human in a lock's room locks it when an infected comes
+        if self.cfg.style.human() && outbreak {
+            let mut seen = infected.clone();
+            seen.extend(self.qrt_round.seen_within(ms, qrt::SEEN_THREAT_MS));
+            if let Some(g) = self.lock_goal(now, at, &seen, &mates) {
+                self.qrt_plan = Some("lock");
+                return (Some((g, "lock")), true);
+            }
+        }
         // the pull of a fall-back: the stand, else the humans' middle as a safe place (BOT-143)
         let raw_mid = qrt::centroid(&mates);
         let nav = self.nav.as_ref();
@@ -7503,12 +8128,16 @@ impl BotSession {
     ) -> Option<[f32; 3]> {
         use crate::qrt;
         let flat = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[2] - b[2]);
+        // BOT-268: a lock box's room is an upper floor: only places on its level are posts there (a place of the floor
+        // below, flat near it, is no way into the room)
+        let lock = self.world.as_ref().is_some_and(|w| w.gates.locks.iter().any(|l| flat(l.pos, spot) < 1.0));
+        let level = |p: [f32; 3]| !lock || (p[1] - spot[1]).abs() <= qrt::LOCK_LEVEL_DY;
         let bad = &self.qrt_round.bad;
         let nav = self.nav.as_mut()?;
         let nodes: Vec<[f32; 3]> = nav
             .links_near(spot, max)
             .into_iter()
-            .filter(|(p, l)| !l.is_empty() && bad.iter().all(|b| flat(*b, *p) > 64.0))
+            .filter(|(p, l)| !l.is_empty() && level(*p) && bad.iter().all(|b| flat(*b, *p) > 64.0))
             .map(|(p, _)| p)
             .collect();
         let cands = qrt::posts(spot, &nodes, min, max, slot, crowd);
@@ -7519,9 +8148,13 @@ impl BotSession {
             .copied()
             .find(|c| nav.path(at, *c).is_some_and(|p| qrt::way_reaches(at, &p, *c)))
             .or_else(|| {
-                nav.path(at, spot)
-                    .and_then(|p| p.last().copied())
-                    .filter(|p| bad.iter().all(|b| flat(*b, *p) > 64.0))
+                let end = nav.path(at, spot).and_then(|p| p.last().copied());
+                // BOT-282: a way short of the stand tries the gap jumps queued near its end and the stand (Overdose's
+                // room 2: the posts round its box lie past the pit, and the way to the post ended at its rim)
+                if let Some(e) = end.filter(|e| flat(*e, spot) > crate::nav::STEP) {
+                    nav.leap_near(&[e, spot]);
+                }
+                end.filter(|p| level(*p) && bad.iter().all(|b| flat(*b, *p) > 64.0))
             })
     }
 
@@ -7598,6 +8231,15 @@ impl BotSession {
             self.qrt_spots = Some((w.sha16.clone(), ranked));
         }
         let s = qrt::spot_for_round(&self.qrt_spots.as_ref()?.1, self.qrt_round.round)?;
+        // BOT-257: a human-style human holds a lock's room every other round on a world that has one (the room a
+        // person can lock against the infected), the locks in turn
+        // DC-DEFAULT: BOT-257 (proposed)
+        let locks = &w.gates.locks;
+        let s = if self.cfg.style.human() && !locks.is_empty() && self.qrt_round.round.is_multiple_of(2) {
+            locks[(self.qrt_round.round as usize / 2) % locks.len()].pos
+        } else {
+            s
+        };
         self.rec.event(
             "qrt_spot",
             json!({"ms": self.ms(now), "round": self.qrt_round.round, "spot": s}),
@@ -8162,6 +8804,47 @@ impl BotSession {
 
 #[cfg(test)]
 mod tests {
+    /// BOT-296: near its goal a body that stops making way has arrived; one that still closes in, or is farther off,
+    /// has not; a new goal starts the watch again.
+    #[test]
+    fn bot296_only_cover_and_hunt_goals_hold_near() {
+        assert!(near_goal_holds("cover") && near_goal_holds("hunt"));
+        for k in [
+            "flag", "bomb", "objective", "defuse", "lock", "bars", "post", "case", "spy", "spy_guard", "spy_lurk",
+            "spy_wait", "ammo", "door", "switch", "leave_hazard", "regroup", "stand", "hold", "idle", "roam", "lost",
+            "keep_away", "space", "far", "farthest", "search", "chase", "flank",
+        ] {
+            assert!(!near_goal_holds(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn bot296_a_body_held_near_its_goal_has_arrived() {
+        let g = [100.0, 0.0, 0.0];
+        let mut n = None;
+        // closing in at 60 u/s (a crouched walk): never arrived
+        for k in 0..15u32 {
+            let p = [53.0 + 3.0 * k as f32, 0.0, 0.0];
+            assert!(!near_goal_tick(&mut n, Some(g), Some(p), 1000 + k * 50), "{k}");
+        }
+        // held 30 units off (a wall between): arrived once NEAR_GOAL_MS passed
+        let mut n = None;
+        let held = [70.0, 0.0, 0.0];
+        assert!(!near_goal_tick(&mut n, Some(g), Some(held), 1000));
+        assert!(!near_goal_tick(&mut n, Some(g), Some(held), 1000 + NEAR_GOAL_MS - 50));
+        assert!(near_goal_tick(&mut n, Some(g), Some(held), 1000 + NEAR_GOAL_MS));
+        // farther than NEAR_GOAL_U: no watch
+        let mut n = None;
+        for k in 0..20u32 {
+            assert!(!near_goal_tick(&mut n, Some(g), Some([0.0, 0.0, 0.0]), 1000 + k * 50));
+        }
+        // a goal that moves starts again
+        let mut n = None;
+        assert!(!near_goal_tick(&mut n, Some(g), Some(held), 1000));
+        assert!(!near_goal_tick(&mut n, Some([90.0, 0.0, 0.0]), Some(held), 1000 + NEAR_GOAL_MS));
+        assert!(near_goal_tick(&mut n, Some([90.0, 0.0, 0.0]), Some(held), 1000 + 2 * NEAR_GOAL_MS));
+    }
+
     #[test]
     fn bot225_a_leave_goal_still_hurting_after_3_s_is_given_up() {
         assert!(!leave_given_up(1_000, 3_999, true));
@@ -8278,6 +8961,8 @@ mod tests {
                 full: coll.clone(),
                 linked: Vec::new(),
                 solid: None,
+                shot: None,
+                shot_stops: None,
                 kill_volumes: Vec::new(),
                 hazard_volumes: Vec::new(),
                 hazard_named: Vec::new(),
@@ -8285,8 +8970,9 @@ mod tests {
                 hazard_off: Vec::new(),
                 infected: false,
                 scripts: Default::default(),
+                gates: Default::default(),
             });
-            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS);
+            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS).with_gap_jumps();
             assert!(nav.seed(pos));
             while nav.links_near(pos, crate::takecover::SEARCH_R).len() < 60 {
                 assert!(nav.expand(400, Some(pos)) > 0, "the grid grows");
@@ -8306,6 +8992,7 @@ mod tests {
                     spread: [None; 4],
                     cone: Default::default(),
                     cycle_ms: Some(100),
+                    fire_radius: None,
                 },
             );
             let mut sh = Shooter::new(ShooterConfig {
@@ -8342,12 +9029,14 @@ mod tests {
                 }],
                 time_ms: 0,
                 world: Some(coll.clone()),
+                shot_world: None,
                 // BOT-226: the bot faces the threat (an enemy behind it is not seen)
                 facing: Some((crate::shooter::aim_angles(pos, threat).0, 0.0)),
                 moving: Default::default(),
                 prefer: None,
                 mates: Vec::new(),
                 rushers: Vec::new(),
+                claw: None,
             };
             sh.poll(0, &view);
             assert_eq!(sh.threat(), Some((1, threat)), "the enemy it fights, where it saw him");
@@ -8406,7 +9095,7 @@ mod tests {
                 style,
                 ..Default::default()
             }));
-            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS);
+            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS).with_gap_jumps();
             assert!(nav.seed(pos));
             for _ in 0..200 {
                 if nav.expand(2000, Some(goal)) == 0 {
@@ -8477,6 +9166,8 @@ mod tests {
                 full: coll.clone(),
                 linked: Vec::new(),
                 solid: None,
+                shot: None,
+                shot_stops: None,
                 kill_volumes: Vec::new(),
                 hazard_volumes: Vec::new(),
                 hazard_named: Vec::new(),
@@ -8484,6 +9175,7 @@ mod tests {
                 hazard_off: Vec::new(),
                 infected: false,
                 scripts: Default::default(),
+                gates: Default::default(),
             });
             s.shooter = Some(crate::shooter::Shooter::new(crate::shooter::ShooterConfig {
                 skill: Some(crate::skill::Skill::new(100)),
@@ -8491,7 +9183,7 @@ mod tests {
                 seed,
                 ..Default::default()
             }));
-            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS);
+            let mut nav = crate::nav::NavGrid::new(coll.clone(), BOT_STAND_DIMS).with_gap_jumps();
             assert!(nav.seed(pos));
             for _ in 0..200 {
                 if nav.expand(2000, Some(goal)) == 0 {
@@ -8559,7 +9251,7 @@ mod tests {
             vec![solid_box([-2000.0, -64.0, -2000.0], [2000.0, 0.0, 2000.0])],
             &[],
         ));
-        let mut nav = crate::nav::NavGrid::new(w, BOT_STAND_DIMS);
+        let mut nav = crate::nav::NavGrid::new(w, BOT_STAND_DIMS).with_gap_jumps();
         assert!(nav.is_empty());
         let pos = [0.0, BOT_STAND_DIMS[1], 0.0];
         let (g, _) = roam_pick(&mut nav, pos, 7).expect("a roam goal on a fresh grid");

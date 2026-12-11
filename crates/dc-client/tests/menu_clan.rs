@@ -156,6 +156,16 @@ fn menu(rom: PathBuf, stack: &Stack, user: &str) -> Menu {
 {"do":"wait_screen","screen":"lobby","timeout":20}"#,
     );
     assert!(failed.is_empty(), "to the lobby: {failed:?}");
+    // a notice the lobby sends after the login (the daily bonus) may land after the lobby screen on a loaded machine
+    // and take the first click: the lobby settles for a second and OK notices are read and closed, as a player would
+    let settle = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < settle {
+        m.update();
+        if m.popup().is_some_and(|p| p.kind == dc_client::menu::popup::BoxKind::Ok) {
+            m.input(MenuInput::Key(dc_client::menu::MenuKey::Escape));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let d = &mut m.data;
     let me = d.profile.char_no;
     d.char_extras.clan_id = 7;
@@ -198,7 +208,8 @@ fn menu(rom: PathBuf, stack: &Stack, user: &str) -> Menu {
 /// Runs `script` against the menu (frames of 5 ms) until the steps are done; returns the failures.
 fn run(m: &mut Menu, script: &str) -> Vec<String> {
     let mut r = StepRunner::new(parse(script).expect("steps parse"), true);
-    let end = Instant::now() + Duration::from_secs(30);
+    // every step ends as soon as it holds: the windows are wide for a loaded machine (a 5 s window failed once there)
+    let end = Instant::now() + Duration::from_secs(120);
     while !r.done() && Instant::now() < end {
         m.update();
         r.poll(&mut Here::Menu(m));
@@ -231,8 +242,8 @@ fn clan_button_opens_the_clan_screen_and_messenger_button_the_window() {
     let failed = run(
         &mut m,
         r#"{"id":"L8-clan","do":"click","widget":"lobby.clan","handled":true}
-{"do":"expect","screen":"clan","within":5}
-{"do":"wait_screen","screen":"clan","timeout":5}"#,
+{"do":"expect","screen":"clan","within":30}
+{"do":"wait_screen","screen":"clan","timeout":30}"#,
     );
     assert!(failed.is_empty(), "{failed:?}");
     assert!(
@@ -256,13 +267,13 @@ fn clan_button_opens_the_clan_screen_and_messenger_button_the_window() {
     let failed = run(
         &mut m,
         r#"{"id":"clan-exit","do":"click","widget":"clan.exit","handled":true}
-{"do":"expect","screen":"lobby","within":5}
-{"do":"wait_screen","screen":"lobby","timeout":5}
+{"do":"expect","screen":"lobby","within":30}
+{"do":"wait_screen","screen":"lobby","timeout":30}
 {"id":"L8-clan","do":"click","widget":"lobby.clan","handled":true}
-{"do":"wait_screen","screen":"clan","timeout":5}
+{"do":"wait_screen","screen":"clan","timeout":30}
 {"do":"dismiss"}
-{"do":"expect","screen":"lobby","within":5}
-{"do":"wait_screen","screen":"lobby","timeout":5}"#,
+{"do":"expect","screen":"lobby","within":30}
+{"do":"wait_screen","screen":"lobby","timeout":30}"#,
     );
     assert!(failed.is_empty(), "{failed:?}");
     let cues = m.take_sound_cues();

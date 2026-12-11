@@ -265,16 +265,17 @@ impl Mover {
         self.cornered = false;
         let stand = self.roll(curve(&anchors::STAND_SHARE, l));
         let push = !stand && s.dist > PUSH_DIST && self.roll(curve(&anchors::PUSH_CHANCE, l));
-        // BOT-237: the human style crouches a period at least at its own share
-        let crouch_p = curve(&anchors::CROUCH_CHANCE, l).max(if self.switches.gait {
+        // BOT-237: the human style crouches a period at least at its own share; BOT-261: at its own share only (the
+        // recorded people fired 5.6 % of their shots crouched, the bots 16 %)
+        let crouch_p = if self.switches.gait {
             crate::gait::fight_crouch(l)
         } else {
-            0.0
-        });
+            curve(&anchors::CROUCH_CHANCE, l)
+        };
         let crouch = !stand && !push && self.roll(crouch_p);
         (self.stand, self.push, self.crouch) = (stand, push, crouch);
         self.still = self.switches.still && s.dist > STILL_DIST && self.roll(curve(&table::STILL_CHANCE, l));
-        self.still_crouch = self.still && self.roll(curve(&table::STILL_CROUCH, l));
+        self.still_crouch = self.still && !self.switches.gait && self.roll(curve(&table::STILL_CROUCH, l));
         if s.dist < BACK_DIST && self.rng.unit() < BACK_CHANCE {
             self.back_until = Some(now.wrapping_add(BACK_MS));
         }
@@ -406,8 +407,11 @@ impl Mover {
             strafe: if standing && !disengage { 0 } else { self.strafe },
             back: (back || disengage) && !self.stand && !push,
             jump: hop && !disengage,
+            // BOT-261: no crouch far off by itself for the human style (its periods' share only)
             crouch: !disengage
-                && ((s.dist > CROUCH_DIST && calm) || self.crouch || (self.still_crouch && s.firing)),
+                && ((s.dist > CROUCH_DIST && calm && !self.switches.gait)
+                    || self.crouch
+                    || (self.still_crouch && s.firing)),
             push,
             note,
         }
@@ -485,6 +489,28 @@ pub fn side_place(pos: [f32; 3], yaw: f32, side: i8) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    /// BOT-261: far off and calm the human style crouches only in its own periods (the people's share); the classic
+    /// arrangement crouches there all the time.
+    #[test]
+    fn bot261_the_human_style_does_not_crouch_far_off_by_itself() {
+        let share = |gait: bool| {
+            let mut m = Mover::new(5);
+            m.switches.gait = gait;
+            let s = sense(3000.0, 50);
+            let (mut c, mut n) = (0, 0);
+            let mut t = 0;
+            while t < 120_000 {
+                c += m.tick(t, &s).crouch as u32;
+                n += 1;
+                t += 20;
+            }
+            c as f32 / n as f32
+        };
+        let (human, other) = (share(true), share(false));
+        assert!(human < 0.3, "{human}");
+        assert!(other > 0.9, "{other}");
+    }
+
     use super::*;
 
     fn sense(dist: f32, level: u8) -> Sense {

@@ -95,6 +95,45 @@ pub struct InfectState {
     pub rows: BTreeMap<u8, i8>,
     /// The outbreak is due but waits for a second living human (DSV-746).
     pub waiting: bool,
+    /// DSV-782: each player's Quarantine points of this match (the board's and the result page's Points column).
+    pub points: BTreeMap<u8, i32>,
+    /// DSV-782: the players whose basic points this match has credited.
+    pub basic_paid: BTreeSet<u8>,
+}
+
+/// DSV-782: the room's Quarantine point values (the room line's `qrt`, from the ROM mode file's `ExpAndGPSetting`
+/// `QRT_*` keys in this order); all 0 when the room line has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QrtPoints {
+    pub basic: i32,
+    pub kill: i32,
+    pub dead: i32,
+    pub infect: i32,
+    pub infected: i32,
+    pub human_win: i32,
+    pub infect_win: i32,
+}
+
+impl QrtPoints {
+    /// The seven values of the room line's `qrt` (`basic,kill,dead,infect,infected,human_win,infect_win`); a short or
+    /// malformed list gives all 0.
+    pub fn parse(text: Option<&str>) -> QrtPoints {
+        let v: Vec<i32> = text
+            .map(|t| t.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        if v.len() < 7 {
+            return QrtPoints::default();
+        }
+        QrtPoints {
+            basic: v[0],
+            kill: v[1],
+            dead: v[2],
+            infect: v[3],
+            infected: v[4],
+            human_win: v[5],
+            infect_win: v[6],
+        }
+    }
 }
 
 /// How often a due outbreak looks again for a second living human (DSV-746), in ms.
@@ -153,6 +192,13 @@ impl Game {
     pub(super) fn infect_round_start(&mut self, now: Millis, announce: bool) {
         if !self.is_infect() {
             return;
+        }
+        // DSV-782: the basic points once per match, at the start of a player's first round
+        let basic = self.qrt_points().basic;
+        for pid in self.introduced() {
+            if self.infect.basic_paid.insert(pid) {
+                self.qrt_credit(pid, basic);
+            }
         }
         let back: Vec<u8> = std::mem::take(&mut self.infect.infected)
             .into_iter()
@@ -288,6 +334,10 @@ impl Game {
         }
         if let Some(b) = by {
             *self.infect.infections.entry(b).or_insert(0) += 1;
+            // DSV-782: the infector's and the infected's points (the outbreak's hosts take none)
+            let q = self.qrt_points();
+            self.qrt_credit(b, q.infect);
+            self.qrt_credit(pid, q.infected);
         }
         let infector = by.map_or(NO_INFECTOR, u32::from);
         self.broadcast(&team_message(INFECTED, infector, pid, &look));
@@ -309,6 +359,85 @@ impl Game {
             ))
         ));
         let _ = now;
+    }
+
+    /// DSV-782: the basic points of a player who enters play in a running Quarantine round (once per match per
+    /// player, with the round starts': a player already credited takes nothing).
+    pub(super) fn qrt_basic_on_entry(&mut self, pid: u8) {
+        if !self.is_infect() || !matches!(self.phase, super::RoundPhase::Running { .. }) {
+            return;
+        }
+        if self.infect.basic_paid.insert(pid) {
+            let basic = self.qrt_points().basic;
+            self.qrt_credit(pid, basic);
+        }
+    }
+
+    /// DSV-782: the room's Quarantine point values.
+    pub fn qrt_points(&self) -> QrtPoints {
+        QrtPoints::parse(self.room.get("qrt"))
+    }
+
+    /// DSV-782: a player's Quarantine points of this match, as the 0x6b `v64` sends them (0..=255).
+    pub fn qrt_points_of(&self, pid: u8) -> u8 {
+        self.infect
+            .points
+            .get(&pid)
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, 255) as u8
+    }
+
+    /// DSV-782: credits `n` points to `pid` and sends his record again when the column changes.
+    fn qrt_credit(&mut self, pid: u8, n: i32) {
+        if n == 0 || !self.players.contains_key(&pid) {
+            return;
+        }
+        let before = self.qrt_points_of(pid);
+        let total = {
+            let t = self.infect.points.entry(pid).or_insert(0);
+            *t += n;
+            *t
+        };
+        self.log(format!("infect: points: client {pid} {n:+} = {total}"));
+        if self.qrt_points_of(pid) != before {
+            self.refresh_record(pid);
+        }
+    }
+
+    /// DSV-782: a death in a Quarantine round: the victim's dead points, the killer's kill points (a foe kill).
+    pub(super) fn qrt_on_death(&mut self, vpid: u8, foe_killer: Option<u8>) {
+        if !self.is_infect() {
+            return;
+        }
+        let q = self.qrt_points();
+        self.qrt_credit(vpid, q.dead);
+        if let Some(k) = foe_killer {
+            self.qrt_credit(k, q.kill);
+        }
+    }
+
+    /// DSV-782: a round's end: every player of the winning side takes its win points (humans: team 1, infected:
+    /// team 2, as the sides stand at the end).
+    pub(super) fn qrt_on_round_end(&mut self, win: u8) {
+        if !self.is_infect() || !(win == HUMANS || win == INFECTED) {
+            return;
+        }
+        let q = self.qrt_points();
+        let n = if win == HUMANS {
+            q.human_win
+        } else {
+            q.infect_win
+        };
+        let side: Vec<u8> = self
+            .players
+            .values()
+            .filter(|p| p.team == win)
+            .map(|p| p.pid)
+            .collect();
+        for pid in side {
+            self.qrt_credit(pid, n);
+        }
     }
 
     /// The override row of an infected player (`host`: one of the outbreak's first): the player's body row's

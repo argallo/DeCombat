@@ -76,6 +76,10 @@ pub fn parse_start_loadout(text: &str) -> Result<Vec<SeedEntry>, String> {
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
+        // LG-454: `wear` is the random wear, drawn per account (`expand_wear`): no item of its own here
+        if part.eq_ignore_ascii_case("wear") {
+            continue;
+        }
         let bad = || {
             format!(
                 "--start-loadout: bad entry '{part}' (want <slot>:<item>[+<option>...] or <item>)"
@@ -208,20 +212,45 @@ pub fn bot_seed(login: &str) -> u64 {
 }
 
 /// The options a new account's start loadout is resolved with: a bot name gets `--bot-start-loadout` when it is
-/// set, else (LG-260, `--bot-kits random`) a random GP primary and secondary of the ROM shop picked by its name
-/// (`rom` supplies the shop for the random kits).
+/// set, else (LG-260, `--bot-kits random`) a random GP primary and secondary of the ROM shop and (LG-454) random GP
+/// wear, picked by its name (`rom` supplies the shop for the random kits). LG-454: a `wear` entry of the start
+/// loadout (any account) is the random wear picked by the name; without a shop it draws nothing.
 pub fn options_for_account_with(o: &Options, login: &str, rom: Option<&RomData>) -> Options {
     let mut o = o.clone();
     if is_bot_name(login) {
         if !o.bot_start_loadout.trim().is_empty() {
             o.start_loadout = o.bot_start_loadout.clone();
         } else if o.bot_kits_random {
-            if let Some(kit) = rom.and_then(|r| r.random_kit(bot_seed(login))) {
+            if let Some(kit) = rom.and_then(|r| r.random_outfit(bot_seed(login))) {
                 o.start_loadout = kit;
             }
         }
     }
+    o.start_loadout = expand_wear(&o.start_loadout, rom, bot_seed(login));
     o
+}
+
+/// LG-454: a spec with its `wear` entries replaced by the random wear of `seed` (drawn first, so the entries the spec
+/// names win their slots); a spec without one comes back as it is.
+pub fn expand_wear(spec: &str, rom: Option<&RomData>, seed: u64) -> String {
+    let parts: Vec<&str> = spec
+        .split([',', ' ', ';'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !parts.iter().any(|p| p.eq_ignore_ascii_case("wear")) {
+        return spec.to_string();
+    }
+    let wear = rom.map(|r| r.random_wear_spec(seed)).unwrap_or_default();
+    std::iter::once(wear.as_str())
+        .chain(
+            parts
+                .into_iter()
+                .filter(|p| !p.eq_ignore_ascii_case("wear")),
+        )
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Puts the `--start-items` in a new player character's inventory: owned for good, not equipped, for trying them out
@@ -388,6 +417,32 @@ pub fn apply(c: &Connection, g: &Grant, account: u32) -> db::DbResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LG-454: a `wear` entry of the start loadout is the random wear of the account's name (the named entries win
+    /// their slots); the parser takes it without an item; a bot's random kit wears its draw.
+    #[test]
+    fn a_wear_entry_is_the_names_random_wear() {
+        let rom = crate::rom::wear_fixture();
+        let Ok(parsed) = crate::cli::parse_full(["dc-lobby-server"], &[]) else {
+            panic!("default options")
+        };
+        let mut o = parsed.opts;
+        o.start_loadout = "wear,0:1".into();
+        assert!(start_loadout(&o, &rom).is_ok());
+        let lo = options_for_account_with(&o, "n00b01", Some(&rom));
+        let wear = rom.random_wear_spec(bot_seed("n00b01"));
+        let want = if wear.is_empty() {
+            "0:1".to_string()
+        } else {
+            format!("{wear},0:1")
+        };
+        assert_eq!(lo.start_loadout, want);
+        assert_eq!(expand_wear("0:1", Some(&rom), 1), "0:1");
+        assert_eq!(expand_wear("wear", None, 1), "");
+        o.start_loadout.clear();
+        let bot = options_for_account_with(&o, "bot7", Some(&rom));
+        assert_eq!(Some(bot.start_loadout), rom.random_outfit(bot_seed("bot7")));
+    }
 
     fn setup() -> (Connection, u32) {
         let c = db::memory();

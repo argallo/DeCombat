@@ -80,6 +80,8 @@ pub struct LoadedWorld {
     pub top_map: Option<crate::hud::worldmap::TopMap>,
     /// The last sky table applied to the scene (client-hudgaps).
     pub sky_applied: Option<crate::objects::SkyTable>,
+    /// CLI-2009: the server's fog variables last applied to the scene.
+    pub fog_applied: Option<crate::net::FogVars>,
     /// The world's far plane from its world settings, when it gives one (`dc_render::world_far_z`): the camera's far
     /// plane in this world ([`crate::ViewSettings::with_world_far`]).
     // DC-DEFAULT: CLI-1851 (proposed), see DC_DEFAULTS.md
@@ -97,6 +99,25 @@ impl LoadedWorld {
     ) -> Vec<crate::objects::WorldEffect> {
         self.world_models
             .apply(objs, &mut self.collision, self.scene.as_mut())
+    }
+
+    /// CLI-2007: the model sun follows the server's `S2C_DIR_LIGHT` (each new one, `count` the messages so far).
+    pub fn apply_sun(&mut self, light: ServerLight, count: u32) {
+        if let Some(l) = self.model_lights.as_mut() {
+            l.server_sun(light, count);
+        }
+    }
+
+    /// CLI-2009: the world and sky fog from the server's world-settings variables in place of the world file's
+    /// (when they changed since the last call).
+    pub fn apply_server_fog(&mut self, vars: &crate::net::FogVars) {
+        if self.fog_applied.as_ref() == Some(vars) {
+            return;
+        }
+        if let Some(s) = self.scene.as_mut() {
+            (s.fog, s.sky_fog) = vars.fogs();
+            self.fog_applied = Some(vars.clone());
+        }
     }
 
     /// Applies the server's sky table to the render scene when it changed (view box, sky models drawn).
@@ -224,8 +245,11 @@ pub struct WorldLights {
     pub grid: AmbientGrid,
     /// Static lights of the world's light objects (without the sun).
     pub statics: Vec<ModelLight>,
-    /// The sun as built from the world's global light object.
+    /// The sun as built from the world's global light object, then as the server's `S2C_DIR_LIGHT` gives it
+    /// (CLI-2007).
     pub sun: Option<ModelLight>,
+    /// CLI-2007: the count of the server's light messages the sun last took.
+    server_sun_count: Option<u32>,
     /// World geometry for the sun visibility ray (no blockers) and the ray length.
     sky: Option<Arc<CollisionWorld>>,
     sky_reach: f32,
@@ -488,7 +512,7 @@ pub const SKY_SURFACE_FLAG: u32 = 0x10;
 impl WorldLights {
     /// The lighting inputs of a parsed world and its collision geometry: light groups at intensity 1 (REN-9) and the
     /// world's global light object as the sun (REN-11; the same seven numbers dc-dserver sends in `S2C_DIR_LIGHT`,
-    /// DSV-40, which this client does not read yet).
+    /// DSV-40; the server's messages replace it, CLI-2007).
     // DC-DEFAULT: CLI-106 (proposed), see the staged rows (the sun from the world object until the client takes
     // `S2C_DIR_LIGHT`; groups on at intensity 1 as dc-render's viewer)
     pub fn of(world: &World<'_>, collision: Option<&CollisionWorld>) -> WorldLights {
@@ -509,6 +533,7 @@ impl WorldLights {
             dynamics: FxLightList::default(),
             statics,
             sun,
+            server_sun_count: None,
             sky: collision.map(|c| Arc::new(CollisionWorld::from_parts(c.models.clone(), &[]))),
             sky_reach: if reach.is_finite() && reach > 1.0 {
                 reach
@@ -637,6 +662,26 @@ impl WorldLights {
             .unwrap_or_default()
     }
 
+    /// CLI-2007: the sun as the server's `S2C_DIR_LIGHT` gives it (the 2009 reader hands each one to the world
+    /// interface, whose model light builder reads it back for every model), once per new message (`count`); a black
+    /// colour leaves no sun record, as at load. The per-position and per-object sun caches start again (a new
+    /// direction changes the visibility).
+    // SPEC: UDP_SESSION_2009_B.md §8.4 (reader engine+0xa31f0: the three vectors to the client world interface
+    // methods +0x144, +0x14c, +0x154; engine+0x1b21b0 reads them back per model); RENDER_2009.md §6.3.1
+    // DC-DEFAULT: CLI-2007 (proposed) supersedes CLI-106's "the client does not read it yet"
+    pub fn server_sun(&mut self, light: ServerLight, count: u32) {
+        if self.server_sun_count == Some(count) {
+            return;
+        }
+        self.server_sun_count = Some(count);
+        let (dir, colour, to_ambient) = light;
+        // the same record dc-render's `GlobalLight::light` builds from the world object
+        let sun = ModelLight::sun_with(Vec3::from(dir).normalize_or_zero(), Vec3::from(colour), to_ambient);
+        self.sun = Some(sun).filter(|l| l.colour.max_element() > 0.0);
+        self.sun_memo = SunMemo::default();
+        self.sun_objects = SunObjects::default();
+    }
+
     /// Lighting inputs without a world file (tests, tools): the grid, the static lights and the sun as given; no
     /// geometry, so the sun is fully visible everywhere. The static-light index is built here as in
     /// [`WorldLights::of`] (render-core; engineering, no rule of its own).
@@ -653,6 +698,7 @@ impl WorldLights {
             dynamics: FxLightList::default(),
             statics,
             sun,
+            server_sun_count: None,
             sky: None,
             sky_reach: 1.0e5,
         }
@@ -806,6 +852,9 @@ pub struct RemoteLook {
     pub aim: Option<[f32; 2]>,
 }
 
+/// CLI-2007: a server global light: direction, colour, convert-to-ambient.
+pub type ServerLight = ([f32; 3], [f32; 3], f32);
+
 /// What a server-backed source hands the frame loop besides corrections; local sources return the default.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameState {
@@ -892,6 +941,12 @@ pub struct FrameState {
     /// The server's sky table with its objects resolved this frame (`None`: not received, or a local source; the
     /// sky pass then keeps the viewer's default).
     pub sky: Option<crate::objects::SkyTable>,
+    /// CLI-2007: the server's last `S2C_DIR_LIGHT` (direction, colour, convert-to-ambient) and how many came (`None`:
+    /// none received, or a local source; the sun then stays the world object's, CLI-106).
+    pub sun: Option<(ServerLight, u32)>,
+    /// CLI-2009: the server's fog variables (`None`: the server sent none, or a local source; the fog then stays the
+    /// world file's, REN-22).
+    pub server_fog: Option<crate::net::FogVars>,
     /// The local player's team from the roster (`None`: unknown or a local source).
     pub own_team: Option<u8>,
     /// The own heartbeat sensor (`None`: none carried, or a local source; [`crate::hud::sensor`]).
@@ -1275,6 +1330,7 @@ fn build(
         model_lights,
         surface_types,
         sky_applied: None,
+        fog_applied: None,
         far_z: dc_render::world_far_z(&world),
     })
 }
@@ -1940,6 +1996,30 @@ mod light_index_tests {
     //! ROM-free tests of the static-light index sizing and the sun memo (render-core; engineering only).
     use super::*;
     use dc_render::Falloff;
+
+    /// CLI-2007: the sun follows each new server light (by its count), a black light leaves no sun.
+    #[test]
+    fn the_sun_follows_the_server_light() {
+        let file = ModelLight::sun_with(Vec3::new(0.0, -1.0, 0.0), Vec3::splat(300.0), 0.4);
+        let mut l = WorldLights::new(
+            AmbientGrid {
+                origin: Vec3::ZERO,
+                cell: Vec3::ONE,
+                dims: [0; 3],
+                rgb: Vec::new(),
+                groups: Vec::new(),
+            },
+            Vec::new(),
+            Some(file),
+        );
+        l.server_sun(([0.0, -1.0, 0.0], [22.0, 22.0, 22.0], 0.1), 1);
+        assert_eq!(l.sun.as_ref().map(|s| s.colour), Some(Vec3::splat(22.0)));
+        // the same message count: nothing taken again
+        l.server_sun(([0.0, -1.0, 0.0], [99.0, 99.0, 99.0], 0.1), 1);
+        assert_eq!(l.sun.as_ref().map(|s| s.colour), Some(Vec3::splat(22.0)));
+        l.server_sun(([0.0, -1.0, 0.0], [0.0, 0.0, 0.0], 0.1), 2);
+        assert!(l.sun.is_none());
+    }
 
     fn point(pos: Vec3, radius: f32) -> ModelLight {
         ModelLight {

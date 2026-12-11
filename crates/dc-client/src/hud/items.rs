@@ -1442,7 +1442,13 @@ fn intro(
 // CLI-657); the 0x65 gains show only on the menu result page ([`crate::menu::result`])
 // DC-DEFAULT: CLI-682 (proposed) with the last round's win / lose / draw header (the mark 0x3f reset, kept in
 // [`super::state::ResultScreen::mark`])
+// DC-DEFAULT: CLI-1982 (proposed) class 5 draws the co-op board (CLI-1977) and no win / lose header: 2009 drew no
+// HUD after 0x3f (CLI-80), and the team board's ALPHA / BRAVO columns mean nothing in a co-op room
 fn result_screen(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
+    if s.mode_class == Some(5) {
+        super::coopboard::draw(out, layout, s);
+        return;
+    }
     board(out, layout, s);
     result_header(out, layout, s.result_screen.and_then(|r| r.mark));
 }
@@ -1459,6 +1465,51 @@ fn result_screen(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
 // EVIDENCE: cshell+0xc0ac0 (row widget), cshell+0xbf100 (place `%d`, flag 2), cshell+0x2ee7c0 (flag 4 centres the
 // line on the point, flag 2 ends it there); DISASM: cshell+0xc3226..0xc32b8 (place = count + 1 per team list, 12
 // rows), cshell+0xc34b7..0xc3533 (own bar)
+/// CLI-2008: the pictures the single-list window adds (cshell+0xbfc90), each at the window origin plus its place: the
+/// operation title, the operation map (the 0x45 caption's picture; none before it came), the mode picture and the
+/// round picture (the format with the round limit).
+// EVIDENCE: cshell+0xbfc90 (window +0x130 operation title, +0x134 operation map from the caption argument, +0x138
+// mode picture, +0x13c round picture; each added to the window at its place), cshell+0x49a40 (0x45 calls it with the
+// caption for classes 6, 9 and 11)
+// SPEC: GAME_MESSAGES_2009_S2C.md §2.1.1 field a (the caption), 0x7d (board +0x7c := `round_limit`)
+// DC-DEFAULT: CLI-2008 (proposed) the round limit of the last 0x44 (the same number 0x7d writes to +0x7c)
+fn single_window_pictures(
+    out: &mut Vec<DrawItem>,
+    sw: &super::board::SingleWindow,
+    origin: [i32; 2],
+    s: &HudState,
+) {
+    let at = |p: [i32; 2]| [origin[0] + p[0], origin[1] + p[1]];
+    let mut put = |tex: String, pos: [i32; 2], size: [i32; 2]| {
+        out.push(image(
+            &Img {
+                tex,
+                pos: at(pos),
+                size,
+            },
+            OPAQUE,
+        ))
+    };
+    if let Some((t, p, z)) = &sw.operation {
+        put(t.clone(), *p, *z);
+    }
+    let caption = s
+        .intro_block
+        .as_ref()
+        .and_then(|b| b.caption.clone())
+        .filter(|c| !c.is_empty());
+    if let (Some(c), Some((p, z))) = (caption, sw.map) {
+        put(c, p, z);
+    }
+    if let Some((t, p, z)) = &sw.mode {
+        put(t.clone(), *p, *z);
+    }
+    if let Some((f, p, z)) = &sw.round {
+        let n = i32::try_from(s.round_limit).unwrap_or(i32::MAX);
+        put(super::board::round_picture(f, n), *p, *z);
+    }
+}
+
 /// The board window's screen position (the origin of its rows, labels and result header).
 fn board_origin(b: &super::layout::BoardLayout) -> [i32; 2] {
     match (&b.window, b.panel) {
@@ -1472,8 +1523,24 @@ fn board(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
     let b = &layout.board;
     let cols = &layout.board_columns;
     let origin = board_origin(b);
+    // CLI-2008: the infection board is the single-list window (its own picture, the operation title and map, the
+    // round and mode pictures) with the points header
+    let infect = s.mode_class == Some(super::board::INFECT_CLASS);
+    let single_window = cols.single_window.as_ref().filter(|_| infect);
     if let Some(w) = &b.window {
-        out.push(image(w, OPAQUE));
+        match single_window {
+            Some(sw) => out.push(image(
+                &Img {
+                    tex: sw.window.clone(),
+                    ..w.clone()
+                },
+                OPAQUE,
+            )),
+            None => out.push(image(w, OPAQUE)),
+        }
+    }
+    if let Some(sw) = single_window {
+        single_window_pictures(out, sw, origin, s);
     }
     if let Some((rect, colour)) = b.panel {
         out.push(DrawItem::Fill {
@@ -1508,7 +1575,12 @@ fn board(out: &mut Vec<DrawItem>, layout: &HudLayout, s: &HudState) {
             &cols.clan_label,
             &b.kill_label,
             &b.death_label,
-            &cols.mission_label,
+            // CLI-2008: class 11 shows the points header in the mission header's place (cshell+0xc05a0)
+            if infect {
+                &cols.points_label
+            } else {
+                &cols.mission_label
+            },
         ]
         .into_iter()
         .flatten()

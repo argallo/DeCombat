@@ -368,6 +368,8 @@ pub struct WorldRenderer {
     /// MAP-118: the recipes again for the back faces ([`Side::Back`]) and for the front faces of filler
     /// ([`Side::Filler`]), built when the first two-sided scene is uploaded (a one-sided world never builds them).
     two_sided_pipelines: std::sync::OnceLock<TwoSidedPipelines>,
+    /// The self-lit mask's pass over a world model's lit sections (CLI-1999): the unlit texture blended by its alpha.
+    self_lit_overlay: wgpu::RenderPipeline,
     /// MAP-118: the opaque world draws a two-sided frame recorded, replayed for the back faces (kept between frames,
     /// so the replay allocates nothing once it has grown).
     back_runs: std::sync::Mutex<Vec<WorldRun>>,
@@ -658,6 +660,19 @@ impl WorldRenderer {
         // CLI-1593: every pipeline that draws into the frame's 3D target carries the sample count; the client's
         // passes into the same target (debug boxes, effect quads) read it from [`WorldRenderer::msaa`]
         let msaa = settings.msaa_count();
+        // CLI-1999: blended over the lit section with the Z test kept and no Z write
+        let self_lit_overlay = world_pipeline(
+            device,
+            &module,
+            &layout,
+            "self-lit overlay",
+            "fs_self_lit_overlay",
+            colour_format,
+            Some(translucent_blend(false)),
+            DepthMode(wgpu::CompareFunction::LessEqual, false),
+            msaa,
+            Side::Front,
+        );
         let mut pipelines = HashMap::new();
         let mut sky_pipelines = HashMap::new();
         let mut blend_pipelines = HashMap::new();
@@ -818,6 +833,7 @@ impl WorldRenderer {
             world_module: module,
             world_layout: layout,
             two_sided_pipelines: std::sync::OnceLock::new(),
+            self_lit_overlay,
             back_runs: std::sync::Mutex::new(Vec::new()),
             uploads: std::sync::Mutex::new(Default::default()),
         }
@@ -871,6 +887,13 @@ impl WorldRenderer {
     /// The settings this renderer was built with.
     pub fn settings(&self) -> &RenderSettings {
         &self.settings
+    }
+
+    /// Sets the lightmap texture factor `F_lm` of the next frames (packed ARGB; 0 = white, the default): the frame
+    /// uniform's factor of the lightmap passes. No pipeline depends on it.
+    // SPEC: RENDER_2009.md §5.2 (`F_lm`), §13 (the engine setting)
+    pub fn set_lightmap_tfactor(&mut self, v: u32) {
+        self.settings.lightmap_tfactor = v;
     }
 
     /// Switches view-frustum culling of the opaque world batches (on by default). A batch whose bounds lie entirely
@@ -1028,6 +1051,7 @@ impl WorldRenderer {
         let mut groups: Vec<wgpu::BindGroup> = Vec::new();
         // MAP-118: what the two-sided passes need to know of each group's first texture
         let mut group_sides: Vec<GroupSides> = Vec::new();
+        let mut group_self_lit: Vec<bool> = Vec::new();
         let mut group_of: HashMap<MaterialKey, usize> = HashMap::new();
         let mut resolve = |b: &Batch| -> Option<usize> {
             if b.index_count == 0 {
@@ -1035,20 +1059,24 @@ impl WorldRenderer {
             }
             let key = if b.pass == PassKind::Lightmap {
                 // undecodable lightmap: nothing to draw
-                (None, None, Some(b.lightmap?))
+                (None, None, Some(b.lightmap?), false)
             } else {
-                (b.tex0, b.tex1, None)
+                // DC-DEFAULT: CLI-1999 (a world model's lightmapped section whose texture is a self-lit mask)
+                let self_lit = b.pass == PassKind::LightmappedTexture
+                    && b.tex0.is_some_and(|t| mesh.self_lit_textures.contains(&t))
+                    && mesh.model_of(b.first_index).is_some();
+                (b.tex0, b.tex1, None, self_lit)
             };
             if let Some(&g) = group_of.get(&key) {
                 return Some(g);
             }
             let (v0, s0, info): (&wgpu::TextureView, &wgpu::Sampler, MaterialInfo) = match key {
-                (_, _, Some(l)) => (
+                (_, _, Some(l), _) => (
                     &lm_views[l as usize],
                     &self.clamp_sampler,
                     MaterialInfo::default(),
                 ),
-                (Some(t), _, _) => (
+                (Some(t), _, _, _) => (
                     &views[t as usize],
                     &self.wrap_sampler,
                     textures[t as usize].1,
@@ -1109,6 +1137,7 @@ impl WorldRenderer {
                 ],
             });
             groups.push(g);
+            group_self_lit.push(key.3);
             group_sides.push(GroupSides {
                 flat: info.flat,
                 alpha_tested: info.alpha_cutoff.is_some(),
@@ -1281,6 +1310,7 @@ impl WorldRenderer {
             sky_fog: mesh.sky_fog,
             two_sided: mesh.two_sided,
             group_sides,
+            group_self_lit,
             stats,
             sky_draw_model,
             sky_model_names: mesh.sky_models.iter().map(|m| m.name.clone()).collect(),
@@ -1587,6 +1617,23 @@ impl WorldRenderer {
         }
         if let Some(r) = run.take() {
             flush(&mut pass, r, &mut report);
+        }
+        // A world model's self-lit mask: its lit sections' masked texels again, as the unlit texture blended by the
+        // alpha over what the lightmap pair drew: lerp(lit, T0, T0.a); the unmasked texels stay lit.
+        // DC-DEFAULT: CLI-1999 (the reading of the `hi` buckets 7 / 8 / 9, RENDER_2009.md §5.2, applied to the
+        // lightmapped sections of world models)
+        if scene.group_self_lit.iter().any(|&s| s) {
+            pass.set_pipeline(&self.self_lit_overlay);
+            for (i, (b, g)) in scene.draws.iter().enumerate() {
+                if !scene.group_self_lit[*g]
+                    || scene.draw_model[i].is_some_and(|m| scene.model_off[m])
+                {
+                    continue;
+                }
+                pass.set_bind_group(1, &scene.groups[*g], &[]);
+                pass.draw_indexed(b.first_index..b.first_index + b.index_count, 0, 0..1);
+                report.draw_calls += 1;
+            }
         }
         // ---- back faces of a two-sided world (MAP-118) ----
         // The same draws in the same bucket order with the front faces culled and the depth biased away from the eye,
@@ -2262,7 +2309,8 @@ struct GpuBlended {
 }
 
 /// Bind-group key: (first texture, second texture, lightmap).
-type MaterialKey = (Option<u32>, Option<u32>, Option<u32>);
+/// (first texture, second texture, lightmap, a world model's self-lit mask).
+type MaterialKey = (Option<u32>, Option<u32>, Option<u32>, bool);
 
 /// Where a frame goes: colour and depth views of one size.
 ///
@@ -2502,6 +2550,8 @@ pub struct GpuScene {
     pub two_sided: bool,
     /// Per material bind group: what the two-sided passes need to know of its first texture (MAP-118).
     group_sides: Vec<GroupSides>,
+    /// Per material bind group: a world model's self-lit mask (CLI-1999).
+    group_self_lit: Vec<bool>,
     /// The sky model of each entry of `sky_draws`, the sky models' names and which are switched off.
     sky_draw_model: Vec<Option<usize>>,
     sky_model_names: Vec<Vec<u8>>,

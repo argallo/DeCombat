@@ -43,6 +43,8 @@ fn world_file() -> WorldFile {
 /// the far wall, well behind the client), then stands still. The run starts at once: the server holds the body from
 /// about 2 s on (the round-start hold of `-holds`), and the run lies inside the spawn note's window.
 struct RunThenStand {
+    /// Opened by the first frame: the bots' timelines start there.
+    gate: FirstFrame,
     t: f64,
     alive_at: Option<f64>,
     wait_s: f64,
@@ -60,7 +62,9 @@ impl RunThenStand {
 }
 
 impl InputSource for RunThenStand {
-    fn frame(&mut self, _view: &mut ViewAngles) {}
+    fn frame(&mut self, _view: &mut ViewAngles) {
+        self.gate.open();
+    }
     fn server(&mut self, v: &dc_client::ServerHold) {
         if v.life_state == Some(1) && self.alive_at.is_none() {
             self.alive_at = Some(self.t);
@@ -91,8 +95,11 @@ fn shooter(
     port: u16,
     world: PathBuf,
     secs: u64,
+    gate: FirstFrame,
 ) -> std::thread::JoinHandle<BotSession> {
     std::thread::spawn(move || {
+        // the bot's load time and shots count from the client's first frame (see [`FirstFrame`])
+        gate.wait(Duration::from_secs(60));
         let mut cfg = GameConfig::new(name);
         cfg.hello_tag = name.to_lowercase();
         cfg.motion = MotionKind::Stand;
@@ -159,8 +166,9 @@ fn flyby_and_team_callout_in_a_scripted_match() {
     srv.line("user 1 1 1 0 0 CueClient");
     srv.line("user 2 2 2 1 0 Shooter");
     srv.line("user 3 3 3 0 0 Mate");
-    let bot = shooter("Shooter", 200, 2000, port, world.clone(), 26);
-    let mate = shooter("Mate", 3_600_000, 8000, port, world.clone(), 26);
+    let gate = FirstFrame::default();
+    let bot = shooter("Shooter", 200, 2000, port, world.clone(), 26, gate.clone());
+    let mate = shooter("Mate", 3_600_000, 8000, port, world.clone(), 26, gate.clone());
     let mut o = NetOptions::new(
         Connect::Udp(format!("127.0.0.1:{port}").parse().unwrap()),
         "CueClient",
@@ -183,6 +191,7 @@ fn flyby_and_team_callout_in_a_scripted_match() {
     };
     opts.sound.log = Some(log.clone());
     let mut input = RunThenStand {
+        gate,
         t: 0.0,
         alive_at: None,
         wait_s: 0.0,

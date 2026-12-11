@@ -320,6 +320,32 @@ pub fn kill_pid(pid: u32) {
 }
 
 /// `dc-dserver` on an ephemeral loopback port with the made-up world; returns the process and its UDP port.
+/// Opens when the client's frame loop has run its first frame. A test's bot threads wait on it, so their own wall-clock
+/// timeline (load time, first shot) starts with the client's frames and not with the thread: the client's start before
+/// its first frame (GPU, HUD and sound set-up) takes seconds more on a loaded machine (a loaded gate saw 9 s), and a
+/// bot timed from its thread had then killed the client before its first frame, or fired its bullets before the
+/// client ran past them.
+#[derive(Clone, Default)]
+pub struct FirstFrame(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl FirstFrame {
+    pub fn open(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Waits until the gate opens (`false` after `limit`: the caller goes on, the test's own checks report it).
+    pub fn wait(&self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while !self.0.load(std::sync::atomic::Ordering::Acquire) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+}
+
 pub fn start_dserver(world: &Path, extra: &[&str]) -> (Proc, u16) {
     let mut cmd = Command::new(dserver_exe());
     cmd.args(["-port", "0", "-worldfile"])

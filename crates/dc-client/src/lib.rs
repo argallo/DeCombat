@@ -50,6 +50,7 @@ pub mod frametimes;
 pub mod fx;
 pub mod fxkeys;
 pub mod fxmodels;
+pub mod fxtrail;
 pub mod gameprofile;
 pub mod gpulost;
 pub mod grabkeep;

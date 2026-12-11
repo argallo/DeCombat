@@ -49,6 +49,11 @@ pub struct LoadedWorld {
     pub full: Arc<CollisionWorld>,
     pub linked: Vec<LinkedModel>,
     pub solid: Option<Vec<bool>>,
+    /// BOT-289: the set a shot meets when it differs from `collision`: the linked models the server's named brushes
+    /// mark ray-hit but not solid (a shot stops there, a body walks through), in it too ([`server_shot_stops`]).
+    pub shot: Option<Arc<CollisionWorld>>,
+    /// BOT-289: the linked models in the shot set at the last [`LoadedWorld::follow_server`].
+    pub shot_stops: Option<Vec<bool>>,
     /// BOT-111: the world's kill volumes (lower-case name, the region inside the brush's planes).
     pub kill_volumes: Vec<(Vec<u8>, ConvexVolume)>,
     /// BOT-143: the world's hazard volumes that hurt (a damage property above 0: Warhead's and Two Towers' water),
@@ -65,6 +70,8 @@ pub struct LoadedWorld {
     pub infected: bool,
     /// BOT-177: the world's start scripts (the code the game server evaluates them with, `dc_world::scripts`).
     pub scripts: dc_world::scripts::StartScripts,
+    /// BOT-255: the Quarantine lock boxes and the bars by them.
+    pub gates: crate::gate::Gates,
 }
 
 /// A world model an object of the world file links to by name, in the bot's collision set.
@@ -81,6 +88,10 @@ pub struct LinkedModel {
 /// Flag bit of a named brush that makes it solid on the clients (the client's collision rule).
 // SPEC: UDP_SESSION_2009_B.md §4.2 item 3; DC-DEFAULT: CLI-230 (proposed) 0x2000 collides
 pub const BRUSH_FLAG_SOLID: u16 = 0x2000;
+/// Flag bit of a named brush that stops a ray (a shot) though it may not be solid; a model made invisible loses it.
+// DISASM: engine+0x40920 (the segment query tests an object's flag word for 0x1000 or 0x2000)
+// DC-DEFAULT: BOT-289 (proposed) a shot meets the ray-hit models as the server's shot trace (DSV-761) does
+pub const BRUSH_FLAG_RAYHIT: u16 = 0x1000;
 /// A mover counts as moved (open) once its object lies this far from its created position.
 // DC-DEFAULT: CLI-251 (proposed) 0.5 units
 pub const MOVER_MOVED_EPS: f32 = 0.5;
@@ -128,7 +139,31 @@ pub fn server_solid(linked: &[LinkedModel], table: &ObjectTable) -> Vec<bool> {
         .collect()
 }
 
+/// BOT-289: whether each linked model stops a shot by the server's objects: solid by [`server_solid`], or a plain
+/// model (not a door or switch) whose named brush has the ray-hit flag.
+// DC-DEFAULT: BOT-289 (proposed)
+pub fn server_shot_stops(linked: &[LinkedModel], table: &ObjectTable, solid: &[bool]) -> Vec<bool> {
+    let mut rayhit: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for o in table.objects.values() {
+        if o.kind == kind::BRUSH && o.flags & BRUSH_FLAG_RAYHIT != 0 {
+            if let Some(n) = &o.name {
+                rayhit.insert(n.to_ascii_lowercase());
+            }
+        }
+    }
+    linked
+        .iter()
+        .zip(solid)
+        .map(|(l, s)| *s || (!l.mover && rayhit.contains(&l.name)))
+        .collect()
+}
+
 impl LoadedWorld {
+    /// The set a shot line is tested on (BOT-289): `collision` with the ray-hit models in it.
+    pub fn shot_world(&self) -> Arc<CollisionWorld> {
+        self.shot.clone().unwrap_or_else(|| self.collision.clone())
+    }
+
     /// Applies the server's objects to the collision set. `Some((collision, gone))` when the solid set changed: the
     /// new set and the indices of the models that left it (a body standing on one is detached).
     // DC-DEFAULT: BOT-110 (proposed)
@@ -140,6 +175,20 @@ impl LoadedWorld {
             return None;
         }
         let solid = server_solid(&self.linked, table);
+        // BOT-289: the shot set follows the ray-hit flags too (a change there alone leaves the body's set alone)
+        let stops = server_shot_stops(&self.linked, table, &solid);
+        if self.shot_stops.as_ref() != Some(&stops) {
+            self.shot = (stops != solid).then(|| {
+                let mut c = (*self.full).clone();
+                for (i, l) in self.linked.iter().enumerate() {
+                    if !stops[i] && l.index < c.models.len() {
+                        c.models[l.index] = CollModel::new(&[], &[], None);
+                    }
+                }
+                Arc::new(c)
+            });
+            self.shot_stops = Some(stops);
+        }
         if self.solid.as_ref() == Some(&solid) {
             return None;
         }
@@ -312,6 +361,8 @@ fn world_from_bytes_as(
             .collect(),
         linked,
         solid: None,
+        shot: None,
+        shot_stops: None,
         kill_volumes,
         hazard_volumes,
         hazard_named,
@@ -319,6 +370,7 @@ fn world_from_bytes_as(
         hazard_off: Vec::new(),
         infected: false,
         scripts: dc_world::scripts::start_scripts(&w),
+        gates: crate::gate::from_world(&w),
     })
 }
 

@@ -76,10 +76,13 @@ pub mod table {
     /// BOT-208: a line blocked for less than this keeps the reaction (a post, a corner), ms.
     pub const KEEP_MS: [(u8, f32); 3] = [(0, 250.0), (50, 400.0), (100, 600.0)];
     /// BOT-209: the share of the level's burst (BOT-24) fired in the middle range and far.
-    pub const MID_BURST: [(u8, f32); 3] = [(0, 0.8), (50, 0.75), (100, 0.7)];
-    pub const FAR_BURST: [(u8, f32); 3] = [(0, 0.45), (50, 0.35), (100, 0.3)];
-    /// BOT-209: the close range's burst factor (BOT-178's, never under this).
-    pub const CLOSE_BURST: [(u8, f32); 3] = [(0, 1.5), (50, 1.6), (100, 3.0)];
+    /// BOT-266: longer (amends BOT-209's 0.8 / 0.75 / 0.7 and 0.45 / 0.35 / 0.3): the recorded people fired a median 5
+    /// shots a burst within 900 units and 3 beyond, the human-style bots 3 and 2 (FFA rooms 2026-12-08).
+    // DC-DEFAULT: BOT-266 (proposed)
+    pub const MID_BURST: [(u8, f32); 3] = [(0, 1.3), (50, 1.2), (100, 1.1)];
+    pub const FAR_BURST: [(u8, f32); 3] = [(0, 0.75), (50, 0.6), (100, 0.5)];
+    /// BOT-209: the close range's burst factor (BOT-178's, never under this); BOT-266: amends 1.5 / 1.6 / 3.0.
+    pub const CLOSE_BURST: [(u8, f32); 3] = [(0, 2.2), (50, 2.4), (100, 4.0)];
 }
 
 /// BOT-207: the wander's time constant, ms (the shots of a burst share it).
@@ -89,6 +92,24 @@ pub const WANDER_TAU_MS: u32 = 600;
 /// near target's angle fast: uncapped, the term made the hand a third worse close by).
 // DC-DEFAULT: BOT-207 (proposed) 1.5 deg
 pub const SPEED_NOISE_CAP_DEG: f32 = 1.5;
+/// BOT-288: a bot standing (not moving) on a target whose angular speed is under this holds its hand: the aim point's
+/// drift keeps its offset (it is not drawn on) and the follower is damped to [`CALM_ZETA`] (no swing past and back).
+/// The people (FFA recordings) standing with a foe within 15 degrees of the crosshair turned the view not at all
+/// (yaw rate median 0 and p75 0 deg/s, foe still under 5 or slow 5-30 deg/s, firing or not; pitch moved with the
+/// recoil), and a flick of theirs swung back a median 0.4 degrees within 400 ms (the human-style bots 5.9 at 50).
+// DC-DEFAULT: BOT-288 (proposed) 30 deg/s, damping 1
+pub const CALM_RATE_DEG: f32 = 30.0;
+pub const CALM_ZETA: f32 = 1.0;
+/// BOT-290: a turn to a goal more than this far off the hand, begun by a jump of the goal (a new target or aim point,
+/// the goal moved this far since the last poll) or from a hand at rest where the view is, is a flick (a lag behind a
+/// target the hand follows is not): the follower is damped to [`CALM_ZETA`] until the hand is within [`FLICK_DONE_DEG`] of the goal and turning no faster than the goal's own motion plus
+/// [`FLICK_DONE_RATE_DEG`] (one move, no swing past and back). The people (FFA recordings, 800 flicks: a sample
+/// over 90 deg/s after one under 30) swung back a median 0.4 degrees within 400 ms (moving 0.3, standing 0.9); the
+/// human-style bots at 50 5.4 (the follower's damping 0.5 overshooting a 30-degree turn by about a sixth).
+// DC-DEFAULT: BOT-290 (proposed) 3 deg; done within 0.5 deg and 10 deg/s
+pub const FLICK_DEG: f32 = 3.0;
+pub const FLICK_DONE_DEG: f32 = 0.5;
+pub const FLICK_DONE_RATE_DEG: f32 = 10.0;
 /// BOT-207: the follower is integrated in steps no longer than this, ms (arithmetic only).
 pub const SUBSTEP_MS: f32 = 4.0;
 /// BOT-207: the perceived angular speed is smoothed with this time constant, ms.
@@ -242,6 +263,11 @@ pub struct Hand {
     rates: VecDeque<(Millis, (f32, f32))>,
     /// The wander offsets (yaw, pitch), radians.
     wander: (f32, f32),
+    /// BOT-288: the wander has been drawn (a held hand keeps it).
+    drawn: bool,
+    /// BOT-290: a flick is under way (the follower damped until it ends), and the goal at the last poll.
+    flick: bool,
+    flick_goal: Option<(f32, f32)>,
     /// The hand holds still until then (the perception delay of a new sighting).
     hold_until: Option<Millis>,
     /// The last step.
@@ -283,6 +309,9 @@ impl Hand {
             rate: (0.0, 0.0),
             rates: VecDeque::new(),
             wander: (0.0, 0.0),
+            drawn: false,
+            flick: false,
+            flick_goal: None,
             hold_until: None,
             stepped: None,
         }
@@ -343,10 +372,17 @@ impl Hand {
         });
         let idle = self.stepped.is_none_or(|t| since(now, t) > RESYNC_IDLE_MS);
         self.stepped = Some(now);
-        if self.pos.is_none() || idle || off > RESYNC_RAD {
+        let resynced = self.pos.is_none() || idle || off > RESYNC_RAD;
+        if resynced {
             self.pos = Some(synced);
             self.vel = (0.0, 0.0);
         }
+        // BOT-290: the goal jumped (a new target or aim point) or the hand starts at rest
+        let jumped = resynced
+            || self.flick_goal.is_none_or(|g| {
+                wrap_diff(i.goal.0, g.0).abs().max((i.goal.1 - g.1).abs()) > FLICK_DEG.to_radians()
+            });
+        self.flick_goal = Some(i.goal);
         // the target's angular speed, smoothed, kept for the late perception
         if i.seen && dt > 0 {
             if let Some(g0) = self.goal_prev {
@@ -364,18 +400,26 @@ impl Hand {
         while self.rates.len() > 2 && self.rates.get(1).is_some_and(|(t, _)| since(now, *t) >= p.motion_react_ms) {
             self.rates.pop_front();
         }
-        // the wander (Ornstein-Uhlenbeck), never under the floor in units at the target
+        // the wander (Ornstein-Uhlenbeck), never under the floor in units at the target; BOT-288: held while the bot
+        // stands on a calm target (a hand that has drifted nowhere yet takes its drift's spread at once)
+        let speed = self.rate.0.abs().max(self.rate.1.abs());
+        let calm = !i.moving && speed < CALM_RATE_DEG.to_radians();
         if self.switches.wander && dt > 0 {
             let floor = (p.wander_floor_u / i.dist.max(1.0)).atan();
-            let speed = self.rate.0.abs().max(self.rate.1.abs());
             let extra = (p.speed_noise * speed).min(SPEED_NOISE_CAP_DEG.to_radians());
             let sigma = (p.wander_rad * i.widen.max(1.0)).max(floor)
                 * if i.moving { p.moving_k } else { 1.0 }
                 * i.loose.max(1.0)
                 + extra;
-            let k = (-(dt as f32) / WANDER_TAU_MS as f32).exp();
-            let kick = sigma * (1.0 - k * k).max(0.0).sqrt();
-            self.wander = (self.wander.0 * k + kick * self.rng.normal(), self.wander.1 * k + kick * self.rng.normal());
+            if !calm {
+                let k = (-(dt as f32) / WANDER_TAU_MS as f32).exp();
+                let kick = sigma * (1.0 - k * k).max(0.0).sqrt();
+                self.wander = (self.wander.0 * k + kick * self.rng.normal(), self.wander.1 * k + kick * self.rng.normal());
+                self.drawn = true;
+            } else if !self.drawn {
+                self.wander = (sigma * self.rng.normal(), sigma * self.rng.normal());
+                self.drawn = true;
+            }
         } else if !self.switches.wander {
             self.wander = (0.0, 0.0);
         }
@@ -387,9 +431,17 @@ impl Hand {
         let lead = if self.switches.lead { p.lead } else { 0.0 };
         let r = self.perceived_rate(now, p);
         let ff = (r.0 * lead, r.1 * lead);
-        let (w, z) = (p.omega, p.zeta);
         let mut x = self.pos.unwrap_or(synced);
         let mut v = self.vel;
+        // BOT-290: a flick runs damped until the hand is on the goal and turning with it
+        let off = wrap_diff(goal.0, x.0).abs().max((goal.1 - x.1).abs());
+        let slip = (v.0 - ff.0).abs().max((v.1 - ff.1).abs());
+        if jumped && off > FLICK_DEG.to_radians() {
+            self.flick = true;
+        } else if off < FLICK_DONE_DEG.to_radians() && slip < FLICK_DONE_RATE_DEG.to_radians() {
+            self.flick = false;
+        }
+        let (w, z) = (p.omega, if calm || self.flick { p.zeta.max(CALM_ZETA) } else { p.zeta });
         let mut left = dt as f32;
         while left > 0.0 {
             let h = left.min(SUBSTEP_MS);
@@ -458,6 +510,17 @@ mod tests {
 
     /// Runs the hand toward `goal(t)` from facing 0 for `ms`; the error (rad) to the goal at each step.
     fn track(level: u8, ms: u32, sw: Switches, goal: impl Fn(u32) -> (f32, f32)) -> Vec<(u32, f32, (f32, f32))> {
+        track_as(level, ms, sw, false, goal)
+    }
+
+    /// [`track`] with the bot moving (`moving`) or standing.
+    fn track_as(
+        level: u8,
+        ms: u32,
+        sw: Switches,
+        moving: bool,
+        goal: impl Fn(u32) -> (f32, f32),
+    ) -> Vec<(u32, f32, (f32, f32))> {
         let p = Params::of(level);
         let mut h = Hand::new(1);
         h.switches = sw;
@@ -465,7 +528,7 @@ mod tests {
         let mut view = (0.0, 0.0);
         for t in (0..=ms).step_by(16) {
             let g = goal(t);
-            let a = h.step(t, if t == 0 { 0 } else { 16 }, &p, &Input { view, ..input(g) });
+            let a = h.step(t, if t == 0 { 0 } else { 16 }, &p, &Input { view, moving, ..input(g) });
             view = a;
             out.push((t, crate::skill::angle_between(a, g), a));
         }
@@ -479,23 +542,45 @@ mod tests {
         }
     }
 
-    /// BOT-207: a flick of 30 degrees overshoots and settles: past the goal, then within half a degree for
-    /// good within about 110..340 ms of the first crossing (level 0 about 320, 50 about 290, 100 about 130).
+    /// BOT-207: a flick of 30 degrees reaches the goal and settles within half a degree for good. BOT-288 / BOT-290:
+    /// standing or moving it does not swing past (as the people's: one move), within 3 degrees by 350 ms; a higher
+    /// level settles sooner.
     #[test]
-    fn a_flick_overshoots_and_settles() {
+    fn a_flick_settles_without_swinging_past() {
         let mut settle = Vec::new();
         for level in [0u8, 50, 100] {
             let goal = (30f32.to_radians(), 0.0);
-            let run = track(level, 1500, still(), |_| goal);
-            let cross = run.iter().find(|(_, _, a)| a.0 >= goal.0).map(|r| r.0).expect("reaches");
-            let peak = run.iter().map(|(_, _, a)| a.0).fold(f32::MIN, f32::max);
-            assert!(peak > goal.0 + 0.3f32.to_radians(), "{level}: overshoot {}", (peak - goal.0).to_degrees());
-            let last_out = run.iter().rev().find(|(_, e, _)| *e > 0.5f32.to_radians()).map(|r| r.0).unwrap();
-            let s = last_out.saturating_sub(cross);
-            assert!((110..=340).contains(&s), "{level}: settles {s} ms after the crossing");
-            settle.push(s);
+            for moving in [false, true] {
+                let run = track_as(level, 1500, still(), moving, |_| goal);
+                let peak = run.iter().map(|(_, _, a)| a.0).fold(f32::MIN, f32::max);
+                // (moving: the drift's damping ends with the flick, a tenth of a degree may be left past the goal)
+                let past = if moving { 0.25f32 } else { 0.05 };
+                assert!(peak <= goal.0 + past.to_radians(), "{level} {moving}: overshoot {}", (peak - goal.0).to_degrees());
+                let reach = run.iter().find(|(_, e, _)| *e <= 3f32.to_radians()).map(|r| r.0).expect("reaches");
+                assert!(reach <= 350, "{level} {moving}: within 3 degrees after {reach} ms");
+                let last_out = run.iter().rev().find(|(_, e, _)| *e > 0.5f32.to_radians()).map(|r| r.0).unwrap();
+                eprintln!("level {level} moving {moving}: within 3 deg {reach} ms, within 0.5 for good {last_out} ms");
+                assert!(last_out <= 600, "{level} {moving}: settles at {last_out} ms");
+                if moving {
+                    settle.push(last_out);
+                }
+            }
         }
         assert!(settle[0] > settle[2], "{settle:?}");
+    }
+
+    /// BOT-288: standing on a still target the hand does not drift (its offset is kept); moving it drifts.
+    #[test]
+    fn bot288_standing_on_a_still_target_the_hand_holds() {
+        let goal = (0.0, 0.0);
+        let drift = |moving: bool| {
+            let run = track_as(50, 4000, Switches::default(), moving, |_| goal);
+            let tail: Vec<(f32, f32)> = run.iter().filter(|r| r.0 > 2000).map(|r| r.2).collect();
+            tail.windows(2).map(|w| wrap_diff(w[1].0, w[0].0).abs() + (w[1].1 - w[0].1).abs()).sum::<f32>()
+        };
+        let (standing, moving) = (drift(false), drift(true));
+        assert!(standing < 0.05f32.to_radians(), "standing {}", standing.to_degrees());
+        assert!(moving > 1.0f32.to_radians(), "moving {}", moving.to_degrees());
     }
 
     /// BOT-207: the error at a strafing target grows with its angular speed (a dice roll per shot does not

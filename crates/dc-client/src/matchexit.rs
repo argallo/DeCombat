@@ -32,6 +32,18 @@ pub const RESULT_AUTO_EXIT_MS: u64 = 60_000;
 pub const RESULT_CMD_EXIT: i32 = 6;
 pub const RESULT_CMD_LEAVE_ROOM: i32 = 0x3b;
 
+/// The result screen's mark picture (CLI-2003), in the order of
+/// [`crate::menu::catalog::pins::RESULT_MARKS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultMark {
+    Win = 0,
+    Lose = 1,
+    Draw = 2,
+    ListWin = 3,
+    ListDraw = 4,
+    GameOver = 5,
+}
+
 /// One player row of the result screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultRow {
@@ -126,8 +138,23 @@ impl MatchResult {
                 }
             })
             .collect();
+        // DC-DEFAULT: CLI-2003 (proposed) in the round classes the result's winner value is the side with more round
+        // wins at the match end (the pair the last 0x46 carried, DSV-400), and the last round's winner only when the
+        // wins are equal; the other classes keep the last 0x46 `win_team`. The 2009 screen takes the value from its
+        // result holder (cshell+0x137dd0, a getter not traced to a message); the last round alone names the wrong
+        // side when a match ends at the round cap after a drawn round
+        let last = s.round_winner.unwrap_or(0);
+        let winner = if s.mode_class.is_some_and(|c| ROUND_CLASSES.contains(&c)) {
+            match s.round_wins[0].cmp(&s.round_wins[1]) {
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => 2,
+                std::cmp::Ordering::Equal => last,
+            }
+        } else {
+            last
+        };
         Some(MatchResult {
-            winner: s.round_winner.unwrap_or(0),
+            winner,
             own_pid: s.own_pid,
             own_team,
             score,
@@ -219,6 +246,28 @@ impl MatchResult {
         match (self.winner, self.own_team) {
             (1 | 2, Some(t)) => Some(self.winner as u8 == t),
             _ => None,
+        }
+    }
+
+    /// The mark picture over the result lists (`None` in class 5, whose co-op window has its own mark, CLI-1975).
+    // EVIDENCE: cshell+0x137dd0 (the winner step cshell+0x1326b0 runs for every class but 6, 9 and 0xb),
+    // cshell+0x1326b0 (team classes: winner value 0 the draw picture, the own team the win picture, else the lose
+    // picture), cshell+0x137720 (classes 6 / 9: the first row's name the own name -> the single-list win picture,
+    // else its draw picture; class 0xb: the game-over picture, whoever leads)
+    pub fn mark(&self) -> Option<ResultMark> {
+        match self.mode_class {
+            Some(5) => None,
+            Some(11) => Some(ResultMark::GameOver),
+            _ if self.one_ranking() => Some(if self.own_won() == Some(true) {
+                ResultMark::ListWin
+            } else {
+                ResultMark::ListDraw
+            }),
+            _ if self.winner == 0 => Some(ResultMark::Draw),
+            _ if self.own_team.is_some_and(|t| i16::from(t) == i16::from(self.winner)) => {
+                Some(ResultMark::Win)
+            }
+            _ => Some(ResultMark::Lose),
         }
     }
 
@@ -398,6 +447,81 @@ mod tests {
         let me = r.own_row().unwrap();
         assert_eq!((me.exp_gain, me.gp_gain), (43, 34));
         assert_eq!(r.rows_of(2)[0].name, "foe");
+    }
+
+    /// CLI-2003: the mark of each kind of match. Quarantine (class 11) shows the game-over mark whoever won and
+    /// whatever the kill scores (the part 8 run: rounds 1:2, kills 0:0, drawn as a draw); the single lists the win
+    /// mark for the top player only; the team classes the 0x46 winner against the own team, 0 the draw mark.
+    #[test]
+    fn the_result_mark_follows_the_class_and_the_match_winner() {
+        let mut r = MatchResult::sample();
+        r.mode_class = Some(11);
+        r.score = [0, 0];
+        for row in &mut r.rows {
+            row.kills = 0;
+            row.deaths = 0;
+        }
+        for w in [0, 1, 2] {
+            r.winner = w;
+            assert_eq!(r.mark(), Some(ResultMark::GameOver), "class 11, winner {w}");
+        }
+        r.mode_class = Some(6);
+        r.rows[0].kills = 9;
+        assert_eq!(r.mark(), Some(ResultMark::ListWin), "own row on top");
+        r.rows[0].kills = 0;
+        r.rows[2].kills = 9;
+        assert_eq!(r.mark(), Some(ResultMark::ListDraw), "someone else on top");
+        r.mode_class = Some(9);
+        assert_eq!(r.mark(), Some(ResultMark::ListDraw));
+        for class in [1, 2, 7, 12] {
+            r.mode_class = Some(class);
+            r.winner = 1;
+            assert_eq!(r.mark(), Some(ResultMark::Win), "class {class}");
+            r.winner = 2;
+            assert_eq!(r.mark(), Some(ResultMark::Lose), "class {class}");
+            r.winner = 0;
+            assert_eq!(r.mark(), Some(ResultMark::Draw), "class {class}");
+        }
+        r.mode_class = Some(5);
+        assert_eq!(r.mark(), None, "co-op has its own mark");
+    }
+
+    /// CLI-2003: in a round class the winner is the side with more round wins at the end, not the last round's
+    /// winner (a match decided at the round cap after a drawn last round); equal wins keep the last round's winner.
+    #[test]
+    fn a_round_class_result_takes_the_winner_from_the_round_wins() {
+        let run = |class: u8, last: i8, wins: [u8; 2]| {
+            let mut s = HudState::default();
+            for e in [
+                HudEvent::Own {
+                    pid: Some(0),
+                    mode_class: Some(class),
+                },
+                HudEvent::Roster(rec(0, "me", 1)),
+                HudEvent::Roster(rec(1, "foe", 2)),
+                HudEvent::RoundResult {
+                    round_secs: 0,
+                    win_team: last,
+                    wins,
+                    coop: None,
+                },
+                HudEvent::ResultScreen {
+                    flag: false,
+                    value: 0,
+                },
+            ] {
+                s.apply(&e, 100, 0.0);
+            }
+            MatchResult::from_hud(&s).expect("result").winner
+        };
+        for class in [2, 3, 12, 13] {
+            assert_eq!(run(class, 0, [3, 2]), 1, "class {class}: a drawn last round");
+            assert_eq!(run(class, 1, [2, 3]), 2, "class {class}: the last round to the trailing side");
+            assert_eq!(run(class, 2, [3, 3]), 2, "class {class}: equal wins");
+        }
+        // the other classes keep the last 0x46 winner
+        assert_eq!(run(1, 2, [5, 0]), 2);
+        assert_eq!(run(11, 1, [1, 2]), 1);
     }
 
     /// CLI-688: an FFA result (class 6, team values 1..7) ranks every player in one list; the top player wins, the

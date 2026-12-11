@@ -750,3 +750,443 @@ fn room_line(rom: &std::path::Path, key: &str, arg: &str) -> Option<String> {
     }
     None
 }
+
+/// The worlds the ROM gives a Quarantine row (`GMS_QRT`): (map key, world argument, room line).
+fn quarantine_worlds(rom: &std::path::Path) -> Vec<(String, String, String)> {
+    let vfs = dc_rez::RezVfs::new(rom);
+    let Ok(gr) = dc_bute::GameRoomData::from_vfs(&vfs) else {
+        return Vec::new();
+    };
+    let unq = |s: &str| s.trim().trim_matches('"').to_string();
+    let Some(mode) = gr.modes(false).iter().position(|m| {
+        m.get("Key")
+            .is_some_and(|k| unq(k).eq_ignore_ascii_case("QRT"))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, m) in gr.maps().iter().enumerate() {
+        if !m.contains_key("GMS_QRT") {
+            continue;
+        }
+        let (_md, doc) = dc_bute::gms_file_with_vfs(&vfs, &gr, i, mode, false);
+        let Some(world) = doc.get_str("MapInfo", "Map").map(unq) else {
+            continue;
+        };
+        let n = world.replace('/', "\\").to_ascii_uppercase();
+        let b = n.rsplit('\\').next().unwrap_or(&n).to_string();
+        let stem = b.strip_suffix(WORLD_EXT).map(str::to_string).unwrap_or(b);
+        let Some(arg) = world_arg(rom, &stem) else {
+            continue;
+        };
+        let cfg = dc_bute::RoomConfig {
+            map: i,
+            mode,
+            ..dc_bute::RoomConfig::default()
+        };
+        let line = dc_bute::room_line_with_vfs(&vfs, &gr, &cfg, &dc_bute::RoomOptions::default());
+        out.push((m.get("Key").map(|k| unq(k)).unwrap_or_default(), arg, line));
+    }
+    out
+}
+
+/// Every Quarantine world of the ROM runs its statements through a round: two players, past the outbreak and the
+/// two-minute reopen. No statement is counted skipped and none addresses a name the world lacks. DSV-750: a word no
+/// part of the server acts on is filed `NotHandled` and counted apart; the test lists them (word > target kind).
+#[test]
+fn rom_quarantine_worlds_run_their_statements() {
+    use dc_dserver::script::Taken;
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let worlds = quarantine_worlds(&rom);
+    if worlds.is_empty() {
+        println!("skipped: no Quarantine world");
+        return;
+    }
+    let (tables, _) = RomTables::load(&rom);
+    for (key, arg, line) in &worlds {
+        let w = load_from_rom(&rom, arg, NameForm::Listed, None).expect("the world");
+        // the names a statement may address: every named object of the file
+        let (_, bytes) =
+            dc_dserver::world::world_bytes_from_rom(&rom, arg).expect("the world bytes");
+        let file = dc_world::World::parse(&bytes).expect("the world parses");
+        let names: std::collections::BTreeMap<Vec<u8>, String> = file
+            .objects
+            .iter()
+            .filter_map(|o| {
+                o.name()
+                    .map(|n| (n.to_ascii_lowercase(), format!("{:?}", o.role)))
+            })
+            .collect();
+        let mut cfg = ServerTuning::default();
+        cfg.game.move_check = false;
+        cfg.game.fall.enabled = false;
+        let mut server = Server::with_tables(cfg, w.clone(), tables.clone(), 0);
+        server.trace_world_statements();
+        assert!(server.handle_line(0, line));
+        let two: [(u32, &str); 2] = [(1, "Dave"), (2, "Erin")];
+        for (k, (_, name)) in two.iter().enumerate() {
+            assert!(server.handle_line(0, &format!("user {} 3 99 0 120 {name}", 7 + k)));
+        }
+        let mut peers = peers(w.extent_min, w.extent_max, &two, 11);
+        let mut now = 0u32;
+        let mut kept = Vec::new();
+        while now < 150_000 {
+            step(&mut server, &mut peers, now);
+            kept.extend(server.take_statement_trace());
+            now += 5;
+        }
+        let mut kinds: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for t in &kept {
+            let role = names
+                .get(&t.target.to_ascii_lowercase())
+                .map_or("-", String::as_str);
+            *kinds.entry(format!("{:?} {role}", t.taken)).or_default() += 1;
+        }
+        let net = &server.world_statements().net;
+        let unread: Vec<String> = kept
+            .iter()
+            .filter(|t| t.taken == Taken::Unread || t.taken == Taken::Count(false))
+            .map(|t| {
+                format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&t.target),
+                    String::from_utf8_lossy(&t.word)
+                )
+            })
+            .collect();
+        let nobody: Vec<String> = kept
+            .iter()
+            .filter(|t| {
+                t.taken == Taken::Object && !names.contains_key(&t.target.to_ascii_lowercase())
+            })
+            .map(|t| {
+                format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&t.target),
+                    String::from_utf8_lossy(&t.word)
+                )
+            })
+            .collect();
+        let mut not_handled: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for t in kept.iter().filter(|t| t.taken == Taken::NotHandled) {
+            let role = names
+                .get(&t.target.to_ascii_lowercase())
+                .map_or("-", String::as_str);
+            *not_handled
+                .entry(format!("{} > {role}", String::from_utf8_lossy(&t.word)))
+                .or_default() += 1;
+        }
+        assert_eq!(
+            net.not_handled as usize,
+            not_handled.values().sum::<usize>(),
+            "{key}: the not-handled count is the trace's"
+        );
+        println!(
+            "{key} ({arg}): {} statements run in 150 s {kinds:?}, {} skipped, {} client-only, {} not handled {not_handled:?}, unread {unread:?}, to no object {nobody:?}; infected {}",
+            kept.len(),
+            net.skipped,
+            net.client_only,
+            net.not_handled,
+            server.game().infect().infected.len()
+        );
+        assert!(!kept.is_empty(), "{key}: the start statements ran");
+        // DSV-783: the global light's words change the light every client gets (only where the world sends them)
+        let sun_words = kept.iter().filter(|t| t.taken == Taken::Sun).count();
+        let file = w.global_light.map(|l| (l.colour, l.extra));
+        for p in &peers {
+            let got = p.client.seen.dir_light.map(|(_, _, c, e)| (c, e));
+            if sun_words > 0 {
+                assert!(
+                    got.is_some() && got != file,
+                    "{key}: the light as the statements left it"
+                );
+            } else {
+                assert_eq!(got, file, "{key}: the file's light");
+            }
+        }
+        println!("{key}: {sun_words} global light statement(s); file light {file:?}");
+        // DSV-784: the world-settings object's fog words change the fog variables every entering client gets (only
+        // where the world sends them; here the start texts run before the clients are sent the world)
+        let fog_words = kept.iter().filter(|t| t.taken == Taken::Fog).count();
+        let fog_labels = ["fog_near_z", "fog_far_z", "fog_r", "fog_g", "fog_b"];
+        let file_fog: Vec<(Vec<u8>, Vec<u8>)> = w
+            .world_vars
+            .iter()
+            .filter(|v| fog_labels.contains(&v.label))
+            .filter_map(|v| Some((v.name.clone()?, v.value.clone())))
+            .collect();
+        for p in &peers {
+            let got: Vec<(Vec<u8>, Vec<u8>)> = file_fog
+                .iter()
+                .filter_map(|(n, _)| {
+                    let v = p.client.seen.evars.iter().rev().find(|e| &e.1 == n)?;
+                    Some((n.clone(), v.2.clone()))
+                })
+                .collect();
+            assert_eq!(got.len(), file_fog.len(), "{key}: every fog variable sent");
+            if fog_words > 0 {
+                assert_ne!(got, file_fog, "{key}: the fog as the statements left it");
+            } else {
+                assert_eq!(got, file_fog, "{key}: the file's fog");
+            }
+        }
+        println!(
+            "{key}: {fog_words} fog statement(s), {} fog variable(s) named",
+            file_fog.len()
+        );
+        // DSV-785: the lightmap factor reaches the entering clients only where the world's statement is in range (on
+        // the ROM: Junk Flea and Warhead; the Two Towers statement has a component above 255)
+        assert!(
+            w.lightmap_factor_name.is_some(),
+            "{key}: the lightmap factor's client name is found"
+        );
+        if let Some(n) = &w.lightmap_factor_name {
+            let want = matches!(key.as_str(), "JunkFlea" | "Warhead");
+            for p in &peers {
+                let got = p.client.seen.evars.iter().any(|e| &e.1 == n);
+                assert_eq!(got, want, "{key}: the lightmap factor sent");
+            }
+        }
+        assert_eq!(net.skipped, 0, "{key}: skipped statements {unread:?}");
+        assert!(
+            nobody.is_empty(),
+            "{key}: statements to no object {nobody:?}"
+        );
+    }
+}
+
+/// The state a round start leaves: every door (offset, wanted, locked), the brushes the clients get (by name:
+/// visible, solid, place), the live bound breakables (by name: hit points left, door shift), the switch boxes' locks,
+/// the light groups and the live kill volumes.
+#[derive(Debug, Clone, PartialEq)]
+struct RoundState {
+    doors: Vec<(i32, bool, bool)>,
+    brushes: Vec<(Vec<u8>, bool, bool, [i32; 3])>,
+    bars: Vec<(Vec<u8>, i32, [i32; 3])>,
+    boxes: Vec<bool>,
+    lights: Vec<bool>,
+    kill: Vec<usize>,
+}
+
+fn round_state(server: &Server<u32>) -> RoundState {
+    let r = |v: f32| v.round() as i32;
+    let mut brushes: Vec<_> = server
+        .world_objects()
+        .iter()
+        .filter_map(|o| match o {
+            dc_dserver::worldobj::WorldObject::Brush { brush, .. } => Some((
+                brush.name.to_ascii_lowercase(),
+                brush.visible,
+                brush.solid,
+                brush.pos.map(r),
+            )),
+            _ => None,
+        })
+        .collect();
+    brushes.sort();
+    let mut bars: Vec<_> = server
+        .game()
+        .breakables()
+        .iter()
+        .filter(|b| !b.dead)
+        .map(|b| (b.name.to_ascii_lowercase(), r(b.left), b.shift.map(r)))
+        .collect();
+    bars.sort();
+    let net = &server.world_statements().net;
+    RoundState {
+        doors: server
+            .doors()
+            .iter()
+            .map(|d| (r(d.offset), d.want, d.locked))
+            .collect(),
+        brushes,
+        bars,
+        boxes: net.activate_locked.clone(),
+        lights: net.lights_on.clone(),
+        kill: server.active_kill_volumes().to_vec(),
+    }
+}
+
+/// A Quarantine round that ends with its bars broken, its switch box locked and a light group switched starts the
+/// next round as the first one started (DSV-747: the world's state is restored with the round, RND-5): doors, the
+/// brushes the clients get, the bars and their stages, the switch boxes, the light groups and the kill volumes.
+#[test]
+fn rom_quarantine_next_round_starts_as_the_first() {
+    use dc_dserver::game::RoundPhase;
+    let rom = dc_rez::dc_rom::rom_or_skip!();
+    let Some(arg) = world_arg(&rom, "OVERDOSE") else {
+        println!("skipped: no Overdose world");
+        return;
+    };
+    let (tables, _) = RomTables::load(&rom);
+    let w = load_from_rom(&rom, &arg, NameForm::Listed, None).expect("Overdose");
+    let Some(line) = room_line(&rom, "QRT", &arg) else {
+        println!("skipped: no Quarantine room on the world");
+        return;
+    };
+    let (lo, hi) = (w.extent_min, w.extent_max);
+    let mut cfg = ServerTuning::default();
+    cfg.game.move_check = false;
+    cfg.game.fall.enabled = false;
+    let mut server = Server::with_tables(cfg, w.clone(), tables, 0);
+    assert!(server.handle_line(0, &line));
+    assert!(server.handle_line(0, "user 7 3 99 0 120 Dave"));
+    assert!(server.handle_line(0, "user 8 3 99 0 120 Erin"));
+    let mut peers = peers(lo, hi, &[(1, "Dave"), (2, "Erin")], 11);
+    let mut now = 0u32;
+    let running =
+        |server: &Server<u32>| matches!(server.game().phase(), RoundPhase::Running { .. });
+    while now < 30_000 && !(running(&server) && peers.iter().all(|p| p.client.life_state() == 1)) {
+        step(&mut server, &mut peers, now);
+        now += 5;
+    }
+    let r1_start = now;
+    run(&mut server, &mut peers, &mut now, 3000);
+    let first = round_state(&server);
+    for t in server.take_statement_trace() {
+        let s = String::from_utf8_lossy(&t.target).to_string();
+        if s.to_ascii_lowercase().contains("light") {}
+    }
+    println!(
+        "round 1 at 3 s: {} doors, {} brushes, {} live breakables, boxes {:?}, lights {:?}, {} kill volumes live",
+        first.doors.len(),
+        first.brushes.len(),
+        first.bars.len(),
+        first.boxes,
+        first.lights,
+        first.kill.len()
+    );
+    // past the two-minute reopen
+    run(&mut server, &mut peers, &mut now, 125_000);
+    let reopened = round_state(&server);
+    assert_ne!(reopened.doors, first.doors, "the reopen moved the doors");
+    // every bar of the gate and each stage after it: the stages come from the dead ones' statements
+    let gate_bars: Vec<Vec<u8>> = w
+        .mission
+        .door_attach
+        .iter()
+        .flat_map(|(_, l)| l.iter())
+        .filter(|a| w.destructibles.breakable(a).is_some())
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    assert!(!gate_bars.is_empty());
+    for _ in 0..3 {
+        let live: Vec<Vec<u8>> = server
+            .game()
+            .breakables()
+            .iter()
+            .filter(|b| !b.dead && gate_bars.contains(&b.name.to_ascii_lowercase()))
+            .map(|b| b.name.clone())
+            .collect();
+        for n in live {
+            assert!(server.harness_break(now, &n));
+            run(&mut server, &mut peers, &mut now, 300);
+        }
+    }
+    let broken = round_state(&server);
+    assert!(
+        broken.boxes.iter().any(|&l| l),
+        "a second stage's death locked a switch box"
+    );
+    // a light group switched off by its switch
+    let sw = server
+        .turns()
+        .iter()
+        .find(|t| t.info.kind == TurnKind::Switch)
+        .map(|t| t.info.clone())
+        .expect("a light switch");
+    let lights_before = server.world_statements().net.lights_on.clone();
+    let mut at = mid(sw.lo, sw.hi);
+    at[1] -= 60.0;
+    stand_at(&mut server, &mut peers, 0, &mut now, at, 500);
+    press_use(&mut server, &mut peers, 0, &mut now, at, 1500);
+    assert_ne!(
+        server.world_statements().net.lights_on,
+        lights_before,
+        "the switch flipped a group"
+    );
+    println!(
+        "GROUPS {:?}",
+        w.mission
+            .lights
+            .iter()
+            .map(|l| String::from_utf8_lossy(&l.name).to_string())
+            .collect::<Vec<_>>()
+    );
+    // the round ends: every human dies
+    let humans: Vec<u8> = server
+        .game()
+        .players()
+        .values()
+        .filter(|p| !server.game().infect().infected.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    for pid in humans {
+        server.harness_kill_human(now, pid);
+    }
+    let until = now + 60_000;
+    while now < until && server.game().round_no() < 2 {
+        step(&mut server, &mut peers, now);
+        now += 5;
+    }
+    assert_eq!(server.game().round_no(), 2, "the next round began");
+    while now < until && !running(&server) {
+        step(&mut server, &mut peers, now);
+        now += 5;
+    }
+    let r2_start = now;
+    run(&mut server, &mut peers, &mut now, 3000);
+    let second = round_state(&server);
+    println!(
+        "round 1 began at {} s, round 2 at {} s; round 2 at 3 s: boxes {:?}, lights {:?}, {} kill volumes live, {} live breakables",
+        r1_start / 1000,
+        r2_start / 1000,
+        second.boxes,
+        second.lights,
+        second.kill.len(),
+        second.bars.len()
+    );
+    let diff = |a: &RoundState, b: &RoundState| -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, (x, y)) in a.doors.iter().zip(&b.doors).enumerate() {
+            if x != y {
+                out.push(format!("door {i}: {x:?} -> {y:?}"));
+            }
+        }
+        for x in &a.brushes {
+            if !b.brushes.contains(x) {
+                out.push(format!(
+                    "brush {:?} {:?} gone or changed",
+                    String::from_utf8_lossy(&x.0),
+                    (x.1, x.2, x.3)
+                ));
+            }
+        }
+        for y in &b.brushes {
+            if !a.brushes.contains(y) {
+                out.push(format!(
+                    "brush {:?} {:?} new or changed",
+                    String::from_utf8_lossy(&y.0),
+                    (y.1, y.2, y.3)
+                ));
+            }
+        }
+        if a.bars != b.bars {
+            out.push(format!("breakables {} -> {}", a.bars.len(), b.bars.len()));
+        }
+        if a.boxes != b.boxes {
+            out.push(format!("boxes {:?} -> {:?}", a.boxes, b.boxes));
+        }
+        if a.lights != b.lights {
+            out.push(format!("lights {:?} -> {:?}", a.lights, b.lights));
+        }
+        if a.kill != b.kill {
+            out.push(format!("kill volumes {:?} -> {:?}", a.kill, b.kill));
+        }
+        out
+    };
+    let d = diff(&first, &second);
+    assert!(d.is_empty(), "round 2 does not start as round 1: {d:#?}");
+}

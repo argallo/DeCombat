@@ -274,6 +274,86 @@ pub const SWITCH_DRAW_MS: u32 = 700;
 // DC-DEFAULT: BOT-146 (proposed) 500 ms
 pub const FLICKER_MS: u32 = 500;
 pub const MELEE_ENGAGE: f32 = 400.0;
+/// BOT-251: the human style swings (a melee weapon) at a foe within this many degrees of its view, crosshair or not.
+// DC-DEFAULT: BOT-251 (proposed) 30 degrees
+pub const MELEE_ON_DEG: f32 = 30.0;
+/// BOT-259: a human-style bot commits to the foe it picked: one out of sight is kept (no other foe taken unless it is
+/// [`crate::skill::Skill::stick_ratio`] nearer than where the committed one was seen) for [`COMMIT_HOLD_MS`]; a foe
+/// that hit it within [`ATTACKER_MS`] and is in sight is taken over the pick unless the bot fired at its target within
+/// [`BUSY_MS`]. A person picks one foe (the nearest, the one shooting him) and stays on him.
+// DC-DEFAULT: BOT-259 (proposed) 1200 ms, 1500 ms, 600 ms
+pub const COMMIT_HOLD_MS: u32 = 1200;
+pub const ATTACKER_MS: u32 = 1500;
+pub const BUSY_MS: u32 = 600;
+/// BOT-287: how long the human style's view stays on its target's last seen place once the target is hidden (no clear
+/// aim line); the view then follows its path. The people (FFA recordings, 153 losses of the foe on the crosshair):
+/// 250 and 500 ms after the loss the view is nearer the foe's last seen place than the walk heading in 60 / 53 % of
+/// the moving cases (median 25 degrees off that place), after 1 s in 39 %.
+// DC-DEFAULT: BOT-287 (proposed) 500 ms
+pub const HIDDEN_HOLD_MS: u32 = 500;
+/// BOT-264: a foe that comes into sight within this angle of the human style's crosshair (flat or up and down) is
+/// shot after the perception delay alone, without the first-shot settle (BOT-239): a person fires about 100 ms after
+/// his crosshair is on a foe. Bots held the crosshair 300 ms or more on a seen foe without a shot 12-14 times a minute
+/// of foe-in-sight time, the recorded people 7.3 (FFA rooms 2026-12-08).
+// DC-DEFAULT: BOT-264 (proposed) 6 degrees
+pub const MET_IN_CROSSHAIR_DEG: f32 = 6.0;
+
+/// BOT-270 / BOT-281: the part of a foe's box (fraction of its half width across and of its half height down from
+/// the centre) the crosshair must be on for the human style to start a burst at it: the whole box below
+/// [`BODY_ON_TOP`], across measured flat at the foe's distance as the match recorder measures a shot.
+// DC-DEFAULT: BOT-281 (proposed; amends BOT-270's 0.8) 1.0
+pub const BODY_ON_FRACTION: f32 = 1.0;
+/// BOT-281: how far across (units, flat at the foe's distance) the crosshair may lie off his middle for a burst to
+/// start, by the foe's flat distance (linear between, held beyond the ends): the recorded people's first shots of a
+/// burst lay this far across off the foe they saw (FFA, Junk Flea and Warhead, 2026-12-08: median 18 / 22 / 28 / 27
+/// and 75th centile 40 / 43 / 61 / 67 units under 300, 300-600, 600-1000 and over 1000 units). With the box's own
+/// half width (16) the human style fired at 15-21 % of its crosshair stretches and hit 0.30-0.34 a shot.
+// DC-DEFAULT: BOT-281 (proposed) the people's median
+pub const START_ACROSS_U: [(f32, f32); 4] = [(150.0, 40.0), (450.0, 43.0), (800.0, 61.0), (1200.0, 67.0)];
+
+/// BOT-281: [`START_ACROSS_U`] at a flat distance.
+pub fn start_across(dist: f32) -> f32 {
+    let t = &START_ACROSS_U;
+    if dist <= t[0].0 {
+        return t[0].1;
+    }
+    for w in t.windows(2) {
+        if dist <= w[1].0 {
+            let f = (dist - w[0].0) / (w[1].0 - w[0].0);
+            return w[0].1 + f * (w[1].1 - w[0].1);
+        }
+    }
+    t[t.len() - 1].1
+}
+
+/// BOT-272: the top of that part, a fraction of the half height above the centre: below the head band (the top fifth
+/// of the box), so a crosshair crossing the head does not start a burst there (with the whole box counted the human
+/// style's first shots of a burst hit the head 15 % of the time, the people 1 %; FFA rooms 2026-12-08).
+// DC-DEFAULT: BOT-272 (proposed) 0.3
+pub const BODY_ON_TOP: f32 = 0.3;
+
+/// BOT-276: the human style ends a burst when its crosshair is above this fraction of the foe's half height over the
+/// middle (the bottom of the head band is 0.6).
+// DC-DEFAULT: BOT-276 (proposed) 0.4
+pub const BURST_TOP: f32 = 0.4;
+
+/// BOT-263: the human style aims this fraction of the target's half height above its middle, by level (the classic
+/// style's skilled bots aim higher, BOT-170's lift); a looser hand scatters more shots onto the head, so the lower
+/// levels aim lower. The recorded people's hits on bots were 0-3.6 % heads a session (2.0 % pooled).
+// DC-DEFAULT: BOT-265 (proposed; amends BOT-263's -0.3 from 65 and -0.45 at 30 and under, which left 30 and 50 at
+// 7.1 / 6.0 % heads) -0.85 at 30 and under, -0.7 at 50, -0.6 at 65, -0.35 at 90, -0.3 at 100
+pub const HUMAN_AIM_FRACTION: [(u8, f32); 5] = [(30, -0.85), (50, -0.7), (65, -0.6), (90, -0.35), (100, -0.3)];
+
+/// BOT-275: the share of a shot's recoil climb the human style pulls down at once, by level (a person holds the
+/// muzzle down in a burst; the human style's head share grew with the shot's place in the burst, 2 % on the first
+/// shot to 9 % from the seventh on, FFA rooms 2026-12-08).
+// DC-DEFAULT: BOT-275 (proposed) 0.75 at 30 and under, 0.7 at 50, 0.6 from 65
+pub const HUMAN_RECOIL_PULL: [(u8, f32); 3] = [(30, 0.75), (50, 0.7), (65, 0.6)];
+
+/// BOT-263 / BOT-265: the human style's aim point at `level` (fraction of the half height above the middle).
+pub fn human_aim_fraction(level: u8) -> f32 {
+    skill::curve(&HUMAN_AIM_FRACTION, level)
+}
 
 // --------------------------------------------------------------------------------------------- ROM weapon table
 
@@ -288,6 +368,12 @@ pub const KEY_PELLETS: &str = "VectorsPerRound";
 pub const KEY_CLIP: &str = "ShotsPerClip";
 pub const KEY_AMMO_NAME0: &str = "AmmoName0";
 pub const KEY_RANGE: &str = "Range";
+/// BOT-252: the weapon row's fire sound radius key (the 2009 client plays a shot's fire sound out to it, CLI-525).
+pub const KEY_FIRE_RADIUS: &str = "FireSndRadius";
+/// BOT-252: a shot of a weapon whose row names no radius is heard this far (the 2009 client's weapon sound default,
+/// dc-client `sound::WEAPON_OUTER_DEFAULT`), units.
+// DC-DEFAULT: BOT-252 (proposed) 2000 units
+pub const FIRE_RADIUS_DEFAULT: f32 = 2000.0;
 // OBSERVED: ROM table keys WEAPONS.TXT [PVModelIdentifiers] Name<k>, [Weapon<n>] PVModel<ident>, RapidFireCount (same
 // reading as dc_client::arms: first-person model per hand identifier, count >= 1 = one shot per press)
 pub const KEY_PV_IDENTS: &str = "PVModelIdentifiers";
@@ -318,6 +404,8 @@ pub struct RomWeapon {
     pub cone: ConeRow,
     /// The least gap between two shots (the weapon's own clips, [`crate::shotcycle`]); `None` = unknown.
     pub cycle_ms: Option<u32>,
+    /// BOT-252: the row's fire sound radius (`FireSndRadius`: where its shot is no longer heard), units.
+    pub fire_radius: Option<f32>,
 }
 
 impl RomWeapon {
@@ -400,6 +488,7 @@ impl RomWeapons {
                         clip: num(sec.get(KEY_CLIP)).map(|x| x.max(0.0) as u32),
                         ammo: a.map(|x| x.0),
                         range: num(sec.get(KEY_RANGE)),
+                        fire_radius: num(sec.get(KEY_FIRE_RADIUS)),
                         max_amount: a.and_then(|x| x.1),
                         spread: [
                             num(sec.get(KEY_MIN_SPREAD)),
@@ -668,7 +757,7 @@ pub fn unseen_reason(p: &Seen) -> Option<&'static str> {
 // DC-DEFAULT: BOT-53 (proposed) an enemy behind world collision is "occluded": unseen (never chosen, aimed at or shot
 // at); a hunting bot walks toward the nearest occluded enemy's current position until the line clears
 pub fn occluded(view: &View, p: &Seen) -> bool {
-    let (Some(world), Some(pos)) = (view.world.as_deref(), p.pos) else {
+    let (Some(world), Some(pos)) = (view.shot(), p.pos) else {
         return false;
     };
     let half = p.dims.unwrap_or(view.own_dims);
@@ -678,12 +767,99 @@ pub fn occluded(view: &View, p: &Seen) -> bool {
         view.own_pos[2],
     ];
     let aim = [pos[0], pos[1] + SIGHT_HEIGHT_FRACTION * half[1], pos[2]];
-    !crate::hunt::line_clear(world, eye, aim)
+    !crate::hunt::shot_clear(world, eye, aim)
 }
 
 /// Why `p` is unseen from this view: [`unseen_reason`], else "occluded" (behind world collision).
 pub fn sight_reason(view: &View, p: &Seen) -> Option<&'static str> {
     unseen_reason(p).or_else(|| occluded(view, p).then_some("occluded"))
+}
+
+/// BOT-280: the places of a foe's box the human style's sight test traces to, as the server's sight set takes them
+/// from the viewer's own eye (VIS-4, without its look-ahead and peek eyes): the middle, the head and the low point
+/// (fractions of the half height above the box centre), and the two sides at the middle height, the half width and
+/// [`HUMAN_SIGHT_SIDE_MARGIN`] out across the line from the eye. The bot then sees what the server shows it.
+// DC-DEFAULT: BOT-280 (proposed; amends BOT-269 / BOT-277) 0, 0.9, -0.6; sides at the half width + 16
+pub const HUMAN_SIGHT_HEIGHTS: [f32; 3] = [0.0, 0.9, -0.6];
+pub const HUMAN_SIGHT_SIDE_MARGIN: f32 = 16.0;
+
+/// BOT-280: the five places of [`HUMAN_SIGHT_HEIGHTS`] and the sides, in that order.
+pub fn human_sight_points(eye: [f32; 3], pos: [f32; 3], half: [f32; 3]) -> [[f32; 3]; 5] {
+    let (dx, dz) = (pos[0] - eye[0], pos[2] - eye[2]);
+    let d = (dx * dx + dz * dz).sqrt();
+    let (sx, sz) = if d > 1e-3 { (-dz / d, dx / d) } else { (1.0, 0.0) };
+    let w = half[0].max(half[2]) + HUMAN_SIGHT_SIDE_MARGIN;
+    let up = |f: f32| [pos[0], pos[1] + f * half[1], pos[2]];
+    [
+        up(HUMAN_SIGHT_HEIGHTS[0]),
+        up(HUMAN_SIGHT_HEIGHTS[1]),
+        up(HUMAN_SIGHT_HEIGHTS[2]),
+        [pos[0] + sx * w, pos[1], pos[2] + sz * w],
+        [pos[0] - sx * w, pos[1], pos[2] - sz * w],
+    ]
+}
+
+/// BOT-272 / BOT-280: the heights the human style moves its aim point to when the line to it is blocked (fractions
+/// of the half height, lowest first): the body only, the server's low point first. A foe it sees by the head alone
+/// is waited for, not shot at the head (aiming at the head when only the head showed took the human style's head
+/// share from 4 % to 11 %; the people's is 1-2 %).
+// DC-DEFAULT: BOT-280 (proposed; amends BOT-272's -0.5, 0, 0.3) -0.6, 0, 0.3
+pub const HUMAN_AIM_STEPS: [f32; 3] = [-0.6, 0.0, BODY_ON_TOP];
+
+/// BOT-277: the share of the half width out to either side, across the line from the eye, where the human style
+/// aims at a foe whose middle column is hidden at a height (a body half past a corner, a shoulder beside a post).
+// DC-DEFAULT: BOT-277 (proposed) 0.6 of the half width
+pub const HUMAN_SIDE_FRACTION: f32 = 0.6;
+
+/// BOT-277: the offsets from a foe's centre column to its two sides as the eye sees them (the horizontal
+/// perpendicular of the line from the eye, [`HUMAN_SIDE_FRACTION`] of the half width out), left first.
+pub fn human_side_offsets(eye: [f32; 3], pos: [f32; 3], half: [f32; 3]) -> [[f32; 3]; 2] {
+    let (dx, dz) = (pos[0] - eye[0], pos[2] - eye[2]);
+    let d = (dx * dx + dz * dz).sqrt().max(1e-3);
+    let s = HUMAN_SIDE_FRACTION * half[0];
+    let n = [-dz / d * s, 0.0, dx / d * s];
+    [n, [-n[0], 0.0, -n[2]]]
+}
+
+/// BOT-280: the human style's aim point on a foe whose line to the level's aim point is blocked: the lowest of
+/// [`HUMAN_AIM_STEPS`] the eye sees, at each height the middle column before the sides (the offset from the centre
+/// and the height fraction). Never a head point.
+pub fn human_aim_point(
+    world: &dyn dc_sim::Collider,
+    eye: [f32; 3],
+    pos: [f32; 3],
+    half: [f32; 3],
+) -> Option<([f32; 3], f32)> {
+    let sides = human_side_offsets(eye, pos, half);
+    HUMAN_AIM_STEPS.iter().find_map(|f| {
+        [[0.0; 3], sides[0], sides[1]].into_iter().find_map(|o| {
+            let p = [pos[0] + o[0], pos[1] + f * half[1], pos[2] + o[2]];
+            crate::hunt::shot_clear(world, eye, p).then_some((o, *f))
+        })
+    })
+}
+
+/// BOT-269 / BOT-280: the human style sees a foe when the line from its eye to any of the server's sight places
+/// ([`human_sight_points`]) is clear (a person sees a head over a wall, a body past a corner). The view cone and the
+/// perception delay still apply; no hold of its own.
+pub fn occluded_human(view: &View, p: &Seen) -> bool {
+    let (Some(world), Some(pos)) = (view.shot(), p.pos) else {
+        return false;
+    };
+    let half = p.dims.unwrap_or(view.own_dims);
+    let eye = [
+        view.own_pos[0],
+        view.own_pos[1] + EYE_FRACTION * view.own_dims[1],
+        view.own_pos[2],
+    ];
+    !human_sight_points(eye, pos, half)
+        .iter()
+        .any(|q| crate::hunt::shot_clear(world, eye, *q))
+}
+
+/// BOT-269: [`sight_reason`] with the human style's sight test.
+pub fn sight_reason_human(view: &View, p: &Seen) -> Option<&'static str> {
+    unseen_reason(p).or_else(|| occluded_human(view, p).then_some("occluded"))
 }
 
 /// What the session tells the shooter each poll.
@@ -699,6 +875,9 @@ pub struct View {
     /// The loaded world's collision (line of sight); `None` = every line counts as clear (instant aim only; with
     /// a skill the bot never claims a hit without a world).
     pub world: Option<Arc<dc_sim::CollisionWorld>>,
+    /// BOT-289: the set a shot line is tested on when it differs from `world` (the models the server's brushes mark
+    /// ray-hit but not solid in it too); `None`: `world` ([`View::shot`]).
+    pub shot_world: Option<Arc<dc_sim::CollisionWorld>>,
     /// The (yaw, pitch) the bot's last update showed (its body and view), the start of every turn.
     pub facing: Option<(f32, f32)>,
     /// The bot's own movement state (control word, airborne after a jump): the shot scale's movement factor.
@@ -711,6 +890,16 @@ pub struct View {
     pub mates: Vec<(u8, [f32; 3])>,
     /// BOT-161: the enemies fired at full-auto and, coming head-on, at the head (a Quarantine human's infected).
     pub rushers: Vec<u8>,
+    /// BOT-256: a point of a lock gate's bar a Quarantine infected claws at (its melee weapon in hand), over any
+    /// target.
+    pub claw: Option<[f32; 3]>,
+}
+
+impl View {
+    /// BOT-289: the set the shot line is tested on (the sight of a target and the hit claim).
+    pub fn shot(&self) -> Option<&dc_sim::CollisionWorld> {
+        self.shot_world.as_deref().or(self.world.as_deref())
+    }
 }
 
 /// What the session should do.
@@ -814,6 +1003,13 @@ pub struct Shooter {
     /// was rolled for this settle, and the rolls' stream.
     gait_wait: Option<(u8, Millis)>,
     threat_rolled: bool,
+    /// BOT-259: the foe the human style committed to (and since when it is out of sight), and the last foe that hit it.
+    commit: Option<(u8, Option<Millis>)>,
+    attacker: Option<(u8, Millis)>,
+    /// BOT-287: the human style's target with no clear aim line, and since when.
+    hidden_since: Option<(u8, Millis)>,
+    /// The human style's reason for no shot this poll (logged as a `hold` event when it changes; the run's log only).
+    hold_note: Option<(&'static str, Option<u8>)>,
     threat_rng: AimRng,
     /// Shots left in the current burst (0 = a new burst starts after the pause).
     burst_left: u32,
@@ -914,6 +1110,10 @@ impl Shooter {
             gait_trigger: true,
             gait_wait: None,
             threat_rolled: false,
+            commit: None,
+            attacker: None,
+            hidden_since: None,
+            hold_note: None,
             threat_rng: AimRng::new(cfg.seed ^ 0x7468_7274),
             burst_left: 0,
             burst_fired: 0,
@@ -1015,6 +1215,13 @@ impl Shooter {
         self.look
     }
 
+    /// BOT-287: how long the human style's target has had no clear aim line (`None` while it has one).
+    pub fn hidden_for(&self, now: Millis) -> Option<u32> {
+        self.hidden_since
+            .filter(|h| self.target == Some(h.0))
+            .map(|h| since(now, h.1))
+    }
+
     pub fn target(&self) -> Option<u8> {
         self.target
     }
@@ -1079,6 +1286,28 @@ impl Shooter {
     /// `eye`. An enemy of the last poll not in clear sight now is heard within the level's range; a heard shot is no
     /// quiet moment for a reload (BOT-220). Returns true when it was heard.
     pub fn on_heard_shot(&mut self, now: Millis, pid: u8, from: [f32; 3], eye: [f32; 3]) -> bool {
+        self.on_heard_shot_within(now, pid, from, eye, None)
+    }
+
+    /// BOT-252: the fire sound radius of `weapon`'s ROM row ([`FIRE_RADIUS_DEFAULT`] without one).
+    pub fn fire_radius(&self, weapon: u16) -> f32 {
+        self.cfg
+            .rom
+            .as_ref()
+            .and_then(|r| r.rows.get(&weapon))
+            .and_then(|w| w.fire_radius)
+            .unwrap_or(FIRE_RADIUS_DEFAULT)
+    }
+
+    /// As [`Shooter::on_heard_shot`]; `range`: heard within this far in place of the level's range (BOT-252).
+    pub fn on_heard_shot_within(
+        &mut self,
+        now: Millis,
+        pid: u8,
+        from: [f32; 3],
+        eye: [f32; 3],
+        range: Option<f32>,
+    ) -> bool {
         let Some(sk) = self.cfg.skill.filter(|_| self.cfg.style.human() && self.alive) else {
             return false;
         };
@@ -1086,7 +1315,10 @@ impl Shooter {
         if seen || !self.foes.contains(&pid) || self.down.contains_key(&pid) {
             return false;
         }
-        let heard = self.hearing.hear(now, sk.level, eye, pid, from);
+        let heard = match range {
+            Some(r) => self.hearing.hear_within(now, sk.level, eye, pid, from, r),
+            None => self.hearing.hear(now, sk.level, eye, pid, from),
+        };
         if heard {
             self.last_contact = Some(now);
             // BOT-227: what was heard is a mark too (its guessed place, known once the reaction is over)
@@ -1277,6 +1509,109 @@ impl Shooter {
         self.engaged_at
     }
 
+    /// The human style's reason for holding its fire (or `fire`), logged when it changes: the run's log shows what the
+    /// shooter was doing while its view rested on a foe.
+    fn note_hold(&mut self, what: &'static str, pid: Option<u8>, out: &mut Vec<Action>) {
+        self.note_hold_with(what, pid, None, out);
+    }
+
+    /// [`Self::note_hold`] with what the hold saw at its start (`info`'s fields join the event).
+    fn note_hold_with(
+        &mut self,
+        what: &'static str,
+        pid: Option<u8>,
+        info: Option<serde_json::Value>,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.cfg.style.human() || self.hold_note == Some((what, pid)) {
+            return;
+        }
+        self.hold_note = Some((what, pid));
+        let mut ev = json!({"what": what, "pid": pid});
+        if let (Some(serde_json::Value::Object(m)), Some(e)) = (info, ev.as_object_mut()) {
+            e.extend(m);
+        }
+        out.push(Action::Event("hold", ev));
+    }
+
+    /// BOT-259: a hit came from the foe `pid` (the session matched the hit's direction to him).
+    pub fn on_hit_by(&mut self, now: Millis, pid: u8) {
+        self.attacker = Some((pid, now));
+    }
+}
+
+/// BOT-259: what [`commit_pick`] reads of the shooter.
+struct Keep<'a> {
+    down: &'a BTreeMap<u8, (Millis, Option<[f32; 3]>)>,
+    target: Option<u8>,
+    last_shot: Option<Millis>,
+}
+
+/// BOT-259: the human style's pick after the nearest-first rules (`best`): the foe that hit it lately when in sight
+/// (unless it is firing at its target), else the committed foe kept through a short loss of sight.
+#[allow(clippy::too_many_arguments)]
+fn commit_pick(
+        commit: &mut Option<(u8, Option<Millis>)>,
+        attacker: &mut Option<(u8, Millis)>,
+        k: &Keep<'_>,
+        now: Millis,
+        enemies: &[Seen],
+        why: &[Option<&'static str>],
+        best: Option<Seen>,
+    ) -> Option<Seen> {
+        let in_sight = |pid: u8| {
+            enemies
+                .iter()
+                .zip(why)
+                .find(|(p, r)| p.pid == pid && r.is_none() && p.pos.is_some())
+                .map(|(p, _)| *p)
+        };
+        if let Some((a, at)) = *attacker {
+            if since(now, at) > ATTACKER_MS || k.down.contains_key(&a) {
+                *attacker = None;
+            } else if let Some(ap) = in_sight(a) {
+                let busy = best.is_some_and(|b| b.pid != a && k.target == Some(b.pid))
+                    && k.last_shot.is_some_and(|t| since(now, t) <= BUSY_MS);
+                if !busy {
+                    *commit = Some((a, None));
+                    return Some(ap);
+                }
+            }
+        }
+        if let Some((c, lost)) = *commit {
+            if k.down.contains_key(&c) || !enemies.iter().any(|p| p.pid == c) {
+                *commit = None;
+            } else if in_sight(c).is_some() {
+                *commit = Some((c, None));
+            } else {
+                let lost = lost.unwrap_or(now);
+                // BOT-271 (amends BOT-259): a foe in sight is taken while the kept one is out of sight (holding no target
+                // left the bot resting on a seen foe without a shot)
+                if since(now, lost) <= COMMIT_HOLD_MS && best.is_none_or(|b| b.pid == c) {
+                    *commit = Some((c, Some(lost)));
+                } else {
+                    *commit = None;
+                }
+            }
+        }
+        if let Some(b) = best {
+            if commit.map(|c| c.0) != Some(b.pid) {
+                *commit = Some((b.pid, None));
+            }
+        }
+        best
+}
+
+impl Shooter {
+    /// BOT-256: the held melee weapon's reach (its row's range; `None` with a gun in hand or no range).
+    pub fn melee_reach(&self) -> Option<f32> {
+        self.held
+            .as_ref()
+            .filter(|h| self.is_melee(h))
+            .and_then(|h| h.range)
+            .filter(|r| *r > 0.0)
+    }
+
     /// BOT-217: a melee weapon is in hand (no cover run with one: its fight is the run at the enemy).
     pub fn melee_in_hand(&self) -> bool {
         self.held.as_ref().is_some_and(|h| self.is_melee(h))
@@ -1373,7 +1708,7 @@ impl Shooter {
                     ],
                 )
             })
-            .filter(|(_, p)| world.is_none_or(|w| crate::hunt::line_clear(w, origin, *p)))
+            .filter(|(_, p)| world.is_none_or(|w| crate::hunt::shot_clear(w, origin, *p)))
     }
 
     /// `rand()` in 2..=255 like the client's seed byte (xorshift; deterministic per seed).
@@ -1658,7 +1993,7 @@ impl Shooter {
         let why: Vec<Option<&'static str>> = enemies
             .iter()
             .zip(&cone)
-            .map(|(p, c)| match sight_reason(view, p) {
+            .map(|(p, c)| match if human { sight_reason_human(view, p) } else { sight_reason(view, p) } {
                 None if human && !c => Some("out_of_view"),
                 r => r,
             })
@@ -1813,6 +2148,15 @@ impl Shooter {
                 }
             }
         }
+        // BOT-259: the human style commits to its foe and answers the one shooting it
+        if human && self.cfg.skill.is_some() {
+            let k = Keep {
+                down: &self.down,
+                target: self.target,
+                last_shot: self.last_shot,
+            };
+            best = commit_pick(&mut self.commit, &mut self.attacker, &k, now, &enemies, &why, best);
+        }
         // BOT-142: the preferred enemy (a defuser) in sight is the target, nearer ones or not
         // DC-DEFAULT: BOT-142 (proposed)
         if let Some(pp) = view.prefer.filter(|p| !self.down.contains_key(p)) {
@@ -1918,8 +2262,8 @@ impl Shooter {
             origin[1] + dist * dir[1],
             origin[2] + dist * dir[2],
         ];
-        if let Some(world) = view.world.as_deref() {
-            if !crate::hunt::line_clear(world, origin, aim_point) {
+        if let Some(world) = view.shot() {
+            if !crate::hunt::shot_clear(world, origin, aim_point) {
                 return Err("blocked");
             }
         }
@@ -1940,7 +2284,7 @@ impl Shooter {
         for i in 0..n {
             // cone, then the pellet's own trace, then the report (AC-3.4): a tilted pellet may miss the box
             let pdir = self.pellet(&w.cone, &c);
-            let hit = Self::pellet_hit(origin, pdir, tpos, half_t, w.range, view.world.as_deref());
+            let hit = Self::pellet_hit(origin, pdir, tpos, half_t, w.range, view.shot());
             if hit.is_some() {
                 self.stats.hit_claims += 1;
             } else {
@@ -2166,6 +2510,8 @@ impl Shooter {
         self.lost
             .retain(|_, t| since(now, *t) <= skill::REACQUIRE_WINDOW_MS);
         let Some(target) = chosen.filter(|t| self.engages(now, t, view)) else {
+            let what = if chosen.is_some() { "not_engaged" } else { "no_target" };
+            self.note_hold(what, chosen.map(|c| c.pid), out);
             self.far_since = None;
             if let Some(pid) = self.target.take() {
                 self.lost.insert(pid, now);
@@ -2256,22 +2602,36 @@ impl Shooter {
         // BOT-170: a good player's aim point sits higher (toward the head band)
         // DC-DEFAULT: DSV-741 (proposed; amends BOT-161 (2), owner report 2026-12-07 "some of the infected easily got
         // headshotted") a rusher coming head-on is aimed at as anyone else, not at the head band
-        let mut lift = AIM_HEIGHT_FRACTION + sk.aim_lift;
+        let mut lift = if self.cfg.style.human() {
+            human_aim_fraction(sk.level)
+        } else {
+            AIM_HEIGHT_FRACTION + sk.aim_lift
+        };
         // BOT-170: a skilled bot shoots at what it sees: with the line to its aim point blocked (a target behind a
         // waist-high wall, a crate, a corner) it aims at the chest or the head when that line is clear
-        if let (true, Some(w)) = (sk.keep_sight, view.world.as_deref()) {
+        // BOT-269: the human style at every level, at the lowest part of the foe it sees (BOT-272: of the body)
+        let human_sight = self.cfg.style.human();
+        // BOT-277: the human style's aim point moved to a side of the foe it sees (offset from the centre column)
+        let mut side = [0.0f32; 3];
+        if let (true, Some(w)) = (sk.keep_sight || human_sight, view.shot()) {
             let at = |f: f32| [tpos[0], tpos[1] + f * half[1], tpos[2]];
-            if !crate::hunt::line_clear(w, eye, at(lift)) {
-                if let Some(f) = PEEK_FRACTIONS
+            if !crate::hunt::shot_clear(w, eye, at(lift)) {
+                if human_sight {
+                    // BOT-280: the lowest body point it sees, the middle column before the sides
+                    if let Some((o, f)) = human_aim_point(w, eye, tpos, half) {
+                        side = o;
+                        lift = f;
+                    }
+                } else if let Some(f) = PEEK_FRACTIONS
                     .into_iter()
-                    .find(|f| *f > lift && crate::hunt::line_clear(w, eye, at(*f)))
+                    .find(|f| *f > lift && crate::hunt::shot_clear(w, eye, at(*f)))
                 {
                     lift = f;
                 }
             }
         }
-        let aim_at = [tpos[0], tpos[1] + lift * half[1], tpos[2]];
-        let aim_lag = [lagged[0], lagged[1] + lift * half[1], lagged[2]];
+        let aim_at = [tpos[0] + side[0], tpos[1] + lift * half[1], tpos[2] + side[2]];
+        let aim_lag = [lagged[0] + side[0], lagged[1] + lift * half[1], lagged[2] + side[2]];
         // BOT-90: the wander drifts slowly (Ornstein-Uhlenbeck: the shots of a burst share it), the overshoot and
         // the recoil climb settle with their own time constants
         let dtf = dt as f32 / 1000.0;
@@ -2312,7 +2672,7 @@ impl Shooter {
         }
         let moving_now = view.moving.any_move || view.moving.airborne;
         // the line from the eye to the aim point must be clear in the loaded world
-        let Some(world) = view.world.clone() else {
+        let Some(world) = view.shot_world.clone().or_else(|| view.world.clone()) else {
             if !self.no_world_said {
                 self.no_world_said = true;
                 out.push(Action::Event(
@@ -2333,12 +2693,20 @@ impl Shooter {
             Err("out of range")
         } else if limited && far > ENGAGE_RANGE {
             Err("beyond engage range")
-        } else if !crate::hunt::line_clear(&*world, eye, aim_at) {
+        } else if !crate::hunt::shot_clear(&*world, eye, aim_at) {
             Err("blocked")
         } else {
             Ok(())
         };
         // BOT-126: a target kept beyond the engage range is let go after a while (the bot moves on)
+        // BOT-287: since when the human style's target has no clear aim line
+        if hand {
+            if sight != Err("blocked") {
+                self.hidden_since = None;
+            } else if self.hidden_since.is_none_or(|h| h.0 != target.pid) {
+                self.hidden_since = Some((target.pid, now));
+            }
+        }
         if sight.is_ok() || sight == Err("blocked") {
             self.far_since = None;
         } else {
@@ -2367,6 +2735,24 @@ impl Shooter {
             self.hand_seen = Some((target.pid, aim_at, vel.unwrap_or([0.0; 3]), now));
         }
         if let Err(why) = sight {
+            let what = match why {
+                "blocked" => "blocked",
+                "out of range" => "out_of_range",
+                _ => "beyond_engage",
+            };
+            // (what the hold saw: BOT-280's sight places the eye sees (middle, head, low, the two sides), and whether
+            // a body point is seen)
+            let clear: Vec<bool> = human_sight_points(eye, tpos, half)
+                .iter()
+                .map(|q| crate::hunt::shot_clear(&*world, eye, *q))
+                .collect();
+            let side_seen = human_aim_point(&*world, eye, tpos, half).is_some();
+            self.note_hold_with(
+                what,
+                Some(target.pid),
+                Some(json!({"clear": clear, "side": side_seen, "lift": lift, "far": far})),
+                out,
+            );
             self.goal = self.blocked_goal(now, &target);
             self.target_dist = None;
             // BOT-208: no tracking through the wall: the hand aims at the last seen place (led for a moment)
@@ -2464,7 +2850,12 @@ impl Shooter {
                     .map_or(0, |_| sk.sniper_settle_ms);
                 // BOT-239: the human style's first shot at a fresh sighting settles after the perception delay (the
                 // hand aims on meanwhile)
-                let gait = if hand && kind == "new" && self.gait_settle {
+                // BOT-251: no settle before a swing
+                let swinging = self.held.is_some_and(|h| self.is_melee(&h));
+                // BOT-264: nor at a foe met in the crosshair
+                let met = skill::wrap_diff(true_want.0, aim.0).abs() <= MET_IN_CROSSHAIR_DEG.to_radians()
+                    && (true_want.1 - aim.1).abs() <= MET_IN_CROSSHAIR_DEG.to_radians();
+                let gait = if hand && kind == "new" && self.gait_settle && !swinging && !met {
                     crate::gait::first_settle_ms(sk.level)
                 } else {
                     0
@@ -2515,6 +2906,7 @@ impl Shooter {
         }
         if let Some(r) = self.reload_until {
             if later(r, now) {
+                self.note_hold("reload", Some(target.pid), out);
                 return;
             }
             self.reload_until = None;
@@ -2534,6 +2926,18 @@ impl Shooter {
             }
         }
         if later(ready, now) || later(self.next_fire, now) {
+            let what = if later(ready, now) {
+                if self.settle_hold.is_some_and(|h| !later(h.0, now)) {
+                    "settle"
+                } else {
+                    "perceive"
+                }
+            } else if self.burst_left > 0 || self.last_shot.is_some_and(|t| since(now, t) <= 1500) {
+                "burst_gap"
+            } else {
+                "draw"
+            };
+            self.note_hold(what, Some(target.pid), out);
             return;
         }
         // turn before fire: no shot until the aim is within the tolerance of the aim point (the lag, the wander
@@ -2556,9 +2960,56 @@ impl Shooter {
             } else {
                 ((g.0 + w.0, g.1 + w.1), 1.0)
             };
-            if skill::angle_between((aim.0, aim.1 - self.recoil), at)
-                > hp.fire_tol(far) * held * on
-            {
+            // BOT-251: a swing (claws, a knife) needs the foe within a wide arc, not the crosshair on him: a person
+            // swings at what is in front of him, and at arm's length the hand cannot keep a crosshair on a body
+            let swing = self.held.is_some_and(|h| self.is_melee(&h))
+                && skill::angle_between(aim, g) <= MELEE_ON_DEG.to_radians();
+            // BOT-270: a burst also starts with the crosshair on the foe's body (a person fires when he sees it on him,
+            // wherever on him; the check against the aim point alone held 22 % of the bots' long rests on a foe)
+            // BOT-281: across, the flat distance off the foe's middle at his distance within the people's spread at
+            // the first shot of a burst ([`START_ACROSS_U`]); and a burst starts only with the crosshair in the body's
+            // height band (BOT-272's top), the tolerance round the aim point included
+            let start = self.gait_trigger && self.burst_left == 0;
+            let (band, on_body) = {
+                let a = (aim.0, aim.1 - self.recoil);
+                let c = aim_angles(eye, tpos);
+                let top = aim_angles(eye, [tpos[0], tpos[1] + BODY_ON_TOP * half[1], tpos[2]]).1;
+                let bottom = aim_angles(eye, [tpos[0], tpos[1] - BODY_ON_FRACTION * half[1], tpos[2]]).1;
+                let flat = ((tpos[0] - eye[0]).powi(2) + (tpos[2] - eye[2]).powi(2)).sqrt();
+                let across = skill::wrap_diff(a.0, c.0).abs().min(std::f32::consts::FRAC_PI_2).sin() * flat;
+                let band = a.1 >= top.min(bottom) && a.1 <= top.max(bottom);
+                (band, start && band && across <= start_across(flat))
+            };
+            // BOT-276: a burst ends when the crosshair has climbed over the body (a person lets go as the muzzle rises
+            // past the chest; the human style's later shots of a burst hit the head up to 12 % of the time)
+            if !swing && self.gait_trigger && self.burst_left > 0 {
+                let c = aim_angles(eye, tpos).1;
+                let top = aim_angles(eye, [tpos[0], tpos[1] + BURST_TOP * half[1], tpos[2]]).1;
+                let y = aim.1 - self.recoil;
+                if (y - top) * (top - c) > 0.0 {
+                    self.burst_left = 0;
+                    self.note_hold("over_body", Some(target.pid), out);
+                    return;
+                }
+            }
+            let off = skill::angle_between((aim.0, aim.1 - self.recoil), at);
+            let tol = hp.fire_tol(far) * held * on;
+            if !swing && !on_body && (off > tol || (start && !band)) {
+                let melee = self.held.is_some_and(|h| self.is_melee(&h));
+                // (what the check saw: how far off the point it aims at, the tolerance, how far off the body's
+                // middle across and up, the body's half width and the burst under way)
+                let a = (aim.0, aim.1 - self.recoil);
+                let c = aim_angles(eye, tpos);
+                let info = json!({
+                    "off_deg": off.to_degrees(),
+                    "tol_deg": tol.to_degrees(),
+                    "across_deg": skill::wrap_diff(a.0, c.0).to_degrees(),
+                    "up_deg": (a.1 - c.1).to_degrees(),
+                    "half_w_deg": (half[0] / far.max(1.0)).atan().to_degrees(),
+                    "in_burst": self.burst_left > 0,
+                    "far": far,
+                });
+                self.note_hold_with(if melee { "melee_arc" } else { "fire_check" }, Some(target.pid), Some(info), out);
                 return;
             }
         } else if skill::angle_between(aim, true_want)
@@ -2578,6 +3029,7 @@ impl Shooter {
             }
             // BOT-221: dry in a fight, the human style asks for a cover within a short run before it reloads
             if hand {
+                self.note_hold("empty", Some(target.pid), out);
                 if self.empty_hold.is_none() && self.reload_until.is_none() {
                     self.empty_hold = Some((now, None));
                     out.push(Action::Event(
@@ -2690,7 +3142,13 @@ impl Shooter {
                 self.burst_left = (self.burst_left + 1).min(h.clip.max(1));
             }
         }
-        self.recoil -= sk.recoil_deg.to_radians();
+        // BOT-275: the human style pulls part of the climb down at once
+        let pull = if hand {
+            skill::curve(&HUMAN_RECOIL_PULL, sk.level)
+        } else {
+            0.0
+        };
+        self.recoil -= sk.recoil_deg.to_radians() * (1.0 - pull);
         self.spread_f = h.spread.grow(f);
         self.last_shot = Some(now);
         self.burst_left -= 1;
@@ -2719,6 +3177,7 @@ impl Shooter {
                 json!({"pid": target.pid, "shot": self.stats.shots, "pellets": reports.len()}),
             ));
         }
+        self.note_hold("fire", Some(target.pid), out);
         out.push(Action::Fire(reports));
     }
 
@@ -2979,6 +3438,77 @@ impl Shooter {
         }
     }
 
+    /// BOT-256: one poll of clawing at the bar point `p`: the bot faces it and swings its melee weapon as its cycle
+    /// allows once its view is within [`MELEE_ON_DEG`] of the point; the swing is the miss form along the line to the
+    /// point (no object named: the server traces a world-model hit by the ray, as for the real client). False with no
+    /// melee weapon in hand or the point out of its reach (the poll goes on as before).
+    // SPEC: GAME_MESSAGES_2009_C2S.md §4.6 (`UP_FIRE`: the miss form, no extra block); DC_DEFAULTS DSV-743 (the claws
+    // break a bar by the ray)
+    // DC-DEFAULT: BOT-256 (proposed)
+    fn claw_step(&mut self, now: Millis, view: &View, p: [f32; 3], out: &mut Vec<Action>) -> bool {
+        let Some(h) = self.held.filter(|h| self.is_melee(h)) else {
+            return false;
+        };
+        let origin = Self::eye(view);
+        let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+        let dist = d.iter().map(|c| c * c).sum::<f32>().sqrt();
+        if h.range.is_some_and(|r| r > 0.0 && dist > r) {
+            return false;
+        }
+        let (yaw, pitch) = aim_angles(origin, p);
+        self.look = Some((yaw, pitch));
+        if self.target.take().is_some() {
+            out.push(Action::Event("claw_over_target", json!({"at": p})));
+        }
+        if later(self.next_fire, now) {
+            return true;
+        }
+        if let Some(f) = view.facing {
+            if skill::angle_between(f, (yaw, pitch)) > MELEE_ON_DEG.to_radians() {
+                return true;
+            }
+        }
+        let (s, c) = yaw.sin_cos();
+        let [r, u, f] = WEAPON_OFFSET;
+        let weapon_pos = [
+            origin[0] + r * c + f * s,
+            origin[1] + u,
+            origin[2] - r * s + f * c,
+        ];
+        let seed = self.seed_byte();
+        let report = FireReport {
+            wkind: 0,
+            weapon_id: h.weapon,
+            ammo_id: h.ammo,
+            weapon_pos,
+            origin,
+            aim: aim_quat(yaw, pitch),
+            yaw,
+            dir: forward(yaw, pitch),
+            seed,
+            moving: false,
+            wflag: false,
+            mode1: false,
+            frac: 0,
+            shot_no: 1.0f32.to_bits(),
+            time_ms: view.time_ms,
+            extra: None,
+            flag_c: false,
+            last: true,
+            hit: None,
+            stat: self.counter.value,
+        };
+        self.next_fire =
+            now.wrapping_add(self.cfg.shot_period_ms.max(h.cycle_ms.unwrap_or(0)).max(1));
+        self.stats.shots += 1;
+        self.stats.fire_msgs += 1;
+        self.stats.miss_reports += 1;
+        self.fired = true;
+        out.push(Action::Event("claw", json!({"at": p, "dist": dist})));
+        out.push(Action::Fire(vec![report]));
+        true
+    }
+
     /// Runs the shooter at `now`.
     pub fn poll(&mut self, now: Millis, view: &View) -> Vec<Action> {
         let mut out = self.poll_inner(now, view);
@@ -3157,6 +3687,11 @@ impl Shooter {
         }
         if self.held.is_none() {
             return out;
+        }
+        if let Some(p) = view.claw {
+            if self.claw_step(now, view, p, &mut out) {
+                return out;
+            }
         }
         if let Some(sk) = self.cfg.skill {
             if self.nade.is_some() {
@@ -3671,6 +4206,37 @@ fn near_first<T>(v: Vec<T>, at: impl Fn(&T) -> [f32; 3], own: [f32; 3]) -> Vec<T
 
 #[cfg(test)]
 mod tests {
+    /// BOT-259 / BOT-271: the committed foe out of sight is kept while no other foe is in sight, another in sight is
+    /// taken at once; the foe that hit the bot is taken when it is in sight, unless the bot is firing at its target.
+    #[test]
+    fn bot259_the_human_style_keeps_its_foe_and_answers_the_one_shooting_it() {
+        let (a, b) = (enemy(2, 20, [1000.0, 0.0, 0.0]), enemy(3, 30, [0.0, 0.0, 300.0]));
+        let down = BTreeMap::new();
+        let k = Keep { down: &down, target: Some(3), last_shot: None };
+        let (mut commit, mut attacker) = (Some((3u8, None)), None);
+        let lost = [None, Some("unseen")];
+        // 3 lost from sight, nobody else in sight: kept
+        let got = commit_pick(&mut commit, &mut attacker, &k, 100, &[a, b], &lost, None);
+        assert_eq!(got.map(|s| s.pid), None);
+        assert_eq!(commit, Some((3, Some(100))));
+        // BOT-271: 2 in sight is taken
+        let got = commit_pick(&mut commit, &mut attacker, &k, 200, &[a, b], &lost, Some(a));
+        assert_eq!(got.map(|s| s.pid), Some(2));
+        assert_eq!(commit, Some((2, None)));
+        // 3 hits it and is in sight while it looks at 2: 3 is taken
+        let mut attacker = Some((3u8, 5000));
+        let both = [None, None];
+        let k2 = Keep { target: Some(2), ..k };
+        let mut commit = Some((2u8, None));
+        let got = commit_pick(&mut commit, &mut attacker, &k2, 5100, &[a, b], &both, Some(a));
+        assert_eq!(got.map(|s| s.pid), Some(3));
+        // ... unless it is firing at 2
+        let k3 = Keep { last_shot: Some(5050), ..k2 };
+        let mut commit = Some((2u8, None));
+        let got = commit_pick(&mut commit, &mut Some((3u8, 5000)), &k3, 5100, &[a, b], &both, Some(a));
+        assert_eq!(got.map(|s| s.pid), Some(2));
+    }
+
     #[test]
     fn bot224_near_candidates_first_far_ones_only_when_none_is_near() {
         let own = [0.0, 0.0, 0.0];
@@ -3698,11 +4264,13 @@ mod tests {
             players,
             time_ms: 1234,
             world: None,
+            shot_world: None,
             facing: None,
             moving: MoveState::default(),
             prefer: None,
             mates: Vec::new(),
             rushers: Vec::new(),
+            claw: None,
         }
     }
 
@@ -4848,6 +5416,7 @@ mod tests {
                 spread: [None; 4],
                 cone: ConeRow::default(),
                 cycle_ms: None,
+                fire_radius: None,
             })
         );
     }
@@ -4873,6 +5442,7 @@ mod tests {
                     ..ConeRow::default()
                 },
                 cycle_ms: None,
+                fire_radius: None,
             },
         );
         let mut s = Shooter::new(ShooterConfig {
@@ -6149,7 +6719,8 @@ mod tests {
         let delay = |settle: bool| {
             let mut s = human(50);
             s.gait_settle = settle;
-            let v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (0.0, 0.0));
+            // BOT-264: the foe comes into sight aside (one met in the crosshair takes no settle)
+            let v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (30f32.to_radians(), 0.0));
             let a = s.poll(0, &v);
             let r = event(&a, "reaction").unwrap();
             assert_eq!(r["kind"], "new");
@@ -6157,6 +6728,198 @@ mod tests {
         };
         let settle = crate::gait::first_settle_ms(50);
         assert_eq!(delay(true), delay(false) + settle);
+    }
+
+    /// BOT-272: the human style's aim steps and the top of the body a burst starts on lie below the head band.
+    #[test]
+    fn bot272_the_human_style_steps_its_aim_on_the_body_only() {
+        let head_from = 1.0 - 2.0 * HEAD_BAND;
+        assert!(HUMAN_AIM_STEPS.iter().all(|f| *f < head_from - 0.2));
+        assert!(BODY_ON_TOP < head_from - 0.2);
+        assert!(HUMAN_AIM_STEPS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// BOT-276: a burst runs while the crosshair is anywhere a burst may start (up to BOT-272's top of the body) and
+    /// ends below the head band.
+    #[test]
+    fn bot276_a_burst_ends_over_the_body_below_the_head() {
+        let (top, head_from) = (BURST_TOP, 1.0 - 2.0 * HEAD_BAND);
+        assert!(top > BODY_ON_TOP && top < head_from, "{top} {head_from}");
+    }
+
+    /// BOT-277: a foe whose middle column a post hides at every height is seen by a side and aimed at there (the
+    /// shooter calls nothing blocked); a post wider than the foe hides him.
+    #[test]
+    fn bot277_a_foe_half_past_a_post_is_seen_and_aimed_at_by_his_side() {
+        let world = |half_w: f32| {
+            Arc::new(dc_sim::CollisionWorld::from_parts(
+                vec![
+                    dc_nav::testworld::solid_box([-5000.0, -64.0, -5000.0], [5000.0, 0.0, 5000.0]),
+                    dc_nav::testworld::solid_box([-half_w, 0.0, 240.0], [half_w, 300.0, 260.0]),
+                ],
+                &[],
+            ))
+        };
+        let foe = enemy(1, 40, [0.0, 50.0, 500.0]);
+        let mut v = view(vec![foe]);
+        v.world = Some(world(2.0));
+        let eye = Shooter::eye(&v);
+        assert!(HUMAN_AIM_STEPS
+            .iter()
+            .all(|f| !crate::hunt::line_clear(&*world(2.0), eye, [0.0, 50.0 + f * 50.0, 500.0])));
+        assert!(!occluded_human(&v, &foe));
+        let (o, f) = human_aim_point(&*world(2.0), eye, [0.0, 50.0, 500.0], [15.0, 50.0, 15.0]).unwrap();
+        assert_eq!(f, HUMAN_AIM_STEPS[0]);
+        assert!((o[0].abs() - HUMAN_SIDE_FRACTION * 15.0).abs() < 1e-3 && o[2].abs() < 1e-3, "{o:?}");
+        let mut s = human(50);
+        v.facing = Some((0.0, 0.0));
+        let mut holds = Vec::new();
+        for t in (0..1500).step_by(50) {
+            for a in s.poll(t, &v) {
+                if let Action::Event("hold", e) = a {
+                    holds.push(e["what"].as_str().unwrap_or("").to_string());
+                }
+            }
+        }
+        assert!(!holds.iter().any(|h| h == "blocked"), "{holds:?}");
+        v.world = Some(world(40.0));
+        assert!(occluded_human(&v, &foe));
+    }
+
+    /// BOT-280: behind a wall that hides his low point the human style aims at his middle; behind one that leaves his
+    /// head alone it sees him (as the server does) and aims at no point of his.
+    #[test]
+    fn bot280_the_human_style_sees_the_servers_places_and_aims_low_on_the_body() {
+        let world = |top: f32| {
+            Arc::new(dc_sim::CollisionWorld::from_parts(
+                vec![
+                    dc_nav::testworld::solid_box([-5000.0, -64.0, -5000.0], [5000.0, 0.0, 5000.0]),
+                    dc_nav::testworld::solid_box([-200.0, 0.0, 240.0], [200.0, top, 260.0]),
+                ],
+                &[],
+            ))
+        };
+        let foe = enemy(1, 40, [0.0, 50.0, 500.0]);
+        let (pos, half) = ([0.0, 50.0, 500.0], [15.0, 50.0, 15.0]);
+        let mut v = view(vec![foe]);
+        let eye = Shooter::eye(&v);
+        let low = world(60.0);
+        assert!(!crate::hunt::line_clear(&*low, eye, [0.0, 50.0 + HUMAN_AIM_STEPS[0] * 50.0, 500.0]));
+        assert_eq!(human_aim_point(&*low, eye, pos, half), Some(([0.0; 3], 0.0)));
+        v.world = Some(low);
+        assert!(!occluded_human(&v, &foe));
+        let high = world(80.0);
+        assert_eq!(human_aim_point(&*high, eye, pos, half), None);
+        v.world = Some(high);
+        assert!(!occluded_human(&v, &foe));
+        v.world = Some(world(200.0));
+        assert!(occluded_human(&v, &foe));
+    }
+
+    /// BOT-287: the human style counts how long its target has had no clear aim line (its view holds the last seen
+    /// place for HIDDEN_HOLD_MS of it), and not while the line is clear.
+    #[test]
+    fn bot287_the_time_a_target_is_hidden_is_kept() {
+        let world = |top: f32| {
+            Arc::new(dc_sim::CollisionWorld::from_parts(
+                vec![
+                    dc_nav::testworld::solid_box([-5000.0, -64.0, -5000.0], [5000.0, 0.0, 5000.0]),
+                    dc_nav::testworld::solid_box([-200.0, 0.0, 240.0], [200.0, top, 260.0]),
+                ],
+                &[],
+            ))
+        };
+        let foe = enemy(1, 40, [0.0, 50.0, 500.0]);
+        let mut v = view(vec![foe]);
+        v.facing = Some((0.0, 0.0));
+        v.world = Some(world(80.0));
+        let mut s = human(50);
+        let mut first = None;
+        for t in (0..1500).step_by(50) {
+            s.poll(t, &v);
+            if s.target() == Some(1) && first.is_none() {
+                first = s.hidden_for(t).map(|ms| t - ms);
+            }
+        }
+        let start = first.expect("hidden");
+        assert_eq!(s.hidden_for(1450), Some(1450 - start));
+        v.world = Some(world(10.0));
+        s.poll(1500, &v);
+        assert_eq!(s.hidden_for(1500), None);
+    }
+
+    /// BOT-281: the start window across grows with the distance as the people's did.
+    #[test]
+    fn bot281_the_start_window_follows_the_peoples_spread() {
+        assert_eq!(start_across(0.0), START_ACROSS_U[0].1);
+        assert_eq!(start_across(5000.0), START_ACROSS_U[3].1);
+        assert!(START_ACROSS_U.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+        let mid = start_across(300.0);
+        assert!(mid > START_ACROSS_U[0].1 && mid < START_ACROSS_U[1].1, "{mid}");
+    }
+
+    /// BOT-264: a foe that comes into sight in the crosshair is shot after the perception delay alone; one 30 degrees
+    /// aside waits the settle.
+    #[test]
+    fn bot264_a_foe_met_in_the_crosshair_is_shot_without_the_settle() {
+        let delay = |yaw_deg: f32| {
+            let mut s = human(50);
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (yaw_deg.to_radians(), 0.0));
+            // the view level with the low aim point (BOT-265)
+            let pitch = aim_angles(Shooter::eye(&v), [0.0, 50.0 + human_aim_fraction(50) * 50.0, 500.0]).1;
+            v.facing = Some((yaw_deg.to_radians(), pitch));
+            let a = s.poll(0, &v);
+            event(&a, "reaction").unwrap()["delay_ms"].as_u64().unwrap() as u32
+        };
+        let (on, aside) = (delay(0.0), delay(30.0));
+        assert_eq!(aside, on + crate::gait::first_settle_ms(50), "{on} {aside}");
+    }
+
+    /// BOT-252: a shot 2900 units off is beyond the level's hearing but within a fire sound radius of 3000 (an
+    /// infected's ears); the radius comes from the weapon row, the client's default without one.
+    #[test]
+    fn bot252_a_shot_is_heard_out_to_its_fire_sound_radius() {
+        let mut s = human(50);
+        let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, -2900.0])], (0.0, 0.0));
+        v.players[0].pos = Some([0.0, 50.0, -2900.0]);
+        s.poll(0, &v);
+        let eye = [0.0, 75.0, 0.0];
+        assert!(!s.on_heard_shot(10, 1, [0.0, 75.0, -2900.0], eye));
+        assert!(s.on_heard_shot_within(20, 1, [0.0, 75.0, -2900.0], eye, Some(3000.0)));
+        assert_eq!(s.fire_radius(60_000), FIRE_RADIUS_DEFAULT);
+    }
+
+    /// BOT-251: a human-style bot with only claws (a melee weapon) swings at a foe circling it at arm's length about as
+    /// often as a classic one: the swing needs the foe in a wide arc, not the crosshair on him, and no settle.
+    #[test]
+    fn bot251_the_human_style_swings_at_a_foe_at_arms_length() {
+        let swings = |style: crate::style::Style| {
+            let mut r = (*rom()).clone();
+            r.rows.insert(0, RomWeapon { pellets: Some(1), range: Some(100.0), ..RomWeapon::default() });
+            r.kinds.insert(0, dc_bute::arms::TYPE_MELEE);
+            let mut s = Shooter::new(ShooterConfig {
+                rom: Some(Arc::new(r)),
+                skill: Some(Skill::new(50)),
+                style,
+                ..ShooterConfig::default()
+            });
+            s.on_shot_seed(7);
+            s.on_life(0, 1);
+            s.on_grant(grant(2, 0, 0, 1000.0));
+            let mut v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 60.0])], (0.0, 0.0));
+            let mut n = 0;
+            for t in (0..4000u32).step_by(20) {
+                // the foe circles the bot at 60 units, half a turn a second
+                let a = t as f32 / 1000.0 * std::f32::consts::PI;
+                v.players[0].pos = Some([60.0 * a.sin(), 50.0, 60.0 * a.cos()]);
+                let acts = s.poll(t, &v);
+                v.facing = s.look().or(v.facing);
+                n += fires(&acts).len();
+            }
+            n
+        };
+        let (human, classic) = (swings(crate::style::Style::Human), swings(crate::style::Style::Classic));
+        assert!(classic > 0 && human * 2 >= classic, "human {human} classic {classic}");
     }
 
     /// BOT-248: a hit from the target ends the settle (the shot is due THREAT_MS later, never before the perception
@@ -6173,7 +6936,8 @@ mod tests {
             });
             s.on_life(0, 1);
             s.on_grant(grant(0, 9, 9, 300.0));
-            let v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (0.0, 0.0));
+            // BOT-264: the foe comes into sight aside (one met in the crosshair takes no settle)
+            let v = walled_view(vec![enemy(1, 40, [0.0, 50.0, 500.0])], (30f32.to_radians(), 0.0));
             let a = s.poll(0, &v);
             let delay = event(&a, "reaction").unwrap()["delay_ms"].as_u64().unwrap() as u32;
             (s, delay)
@@ -6655,10 +7419,15 @@ mod tests {
             eprintln!("level {level}: human / classic {ratio:.2}; (dist, moving, human %, classic %) {cells:?}");
             rows.push((level, ratio, cells));
         }
+        // BOT-265: the lower aim point of the low levels: 30 1.2..1.9 (1.50), 50 1.4..2.1 (1.73), 70 1.3..2.0 (1.67)
+        // BOT-279: the wider burst start: 50 1.2..1.9 (1.39; rooms 0.21 hits a shot, people 0.22)
+        // BOT-281: the start in the body's height band: 30 1.8..2.9 (2.37; rooms 0.17 hits a shot, classic 0.11)
+        // BOT-288: the hand held standing on a calm target (the far strafer at 900 is one, 18 deg/s): 30 2.6..3.8
+        // (3.22; rooms 0.19 hits a shot), 50 1.7..2.6 (2.17; rooms 0.21)
         let band = |level: u8| match level {
-            30 => 2.0..=3.2,
-            50 => 2.0..=2.9,
-            70 => 1.5..=2.2,
+            30 => 2.6..=3.8,
+            50 => 1.7..=2.6,
+            70 => 1.3..=2.0,
             _ => 0.75..=1.05,
         };
         for (level, ratio, cells) in &rows {

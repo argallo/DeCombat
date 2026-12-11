@@ -242,6 +242,23 @@ pub const GUN_SHARES: [(i32, i64, u64); 7] = [
     (5, 1, 15),
 ];
 
+/// LG-454: the worn slots a bot's random kit draws and the item number range of each: `(slot, first item number)`:
+/// vest (8, 3000s), head gear (4, 4000s), goggles (6, 5000s), uniform (7, 2000s). The character slot (14) is not drawn:
+/// the GP shop's characters are the three code-named mercenaries (rank-locked, a week's rent), no normal kit. The
+/// backpack is not drawn either: the starter backpack stays (the GP backpacks only add `MovePenalty` and specialist
+/// slots).
+// SPEC: PROTOCOL_2009.md §4.5 (item number ranges); EVIDENCE: cshell+0x259f00 (equip slot by class)
+// DC-DEFAULT: LG-454 (proposed; COORDINATOR DECISION 2026-12-09: the bots wear gear as players do, drawn from the
+// normal GP shop items under the gun rule of LG-453)
+pub const WEAR_SLOTS: [(i64, i64); 4] = [(SLOT_VEST, VEST_BASE), (4, 4000), (6, 5000), (7, 2000)];
+
+/// LG-454: the vest draw's shares: (the fastest GP vest, the other GP vests together, no vest). Sized from the
+/// people's recorded speeds: their knife runs top out at 395 u/s, a kit penalty of 0.01, the fastest vest's body
+/// with the starter backpack; most bots wear it, a share wears what a new player starts with (no vest) or a heavier
+/// GP vest. A missing kind gives its share to the others.
+// DC-DEFAULT: LG-454 (proposed)
+pub const VEST_SHARES: (u64, u64, u64) = (50, 30, 20);
+
 /// xorshift64* step for the bots' picks (deterministic per seed, no dependency).
 fn mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -591,6 +608,116 @@ impl RomData {
         Some(parts.join(","))
     }
 
+    /// LG-454: the wear a bot's random kit draws from, by equipment slot (the slots of [`WEAR_SLOTS`]): every item a
+    /// product of the shop's GP list sells (sale type 0, a product the shop shows) whose catalogue row is listed in
+    /// the GP shop (`GP_DisplayNum` > 0), whose class goes in that slot and whose item number lies in the slot's
+    /// range: the gun rule of [`RomData::random_guns`] for the worn items. Each item once, in item number order.
+    // OBSERVED: ROM shop table keys SHOP_ITEM_LIST.TXT [Product<n>] SaleType, Shopview, Itemindex0; [ItemInfo<n>]
+    // Itemid, Itemtype, GP_DisplayNum (values read at run time); SPEC: PROTOCOL_2009.md §4.5 (item number ranges)
+    pub fn random_wear_items(&self) -> std::collections::BTreeMap<i64, Vec<i64>> {
+        let mut out: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+        let Some(cat) = self.shop.catalog.as_ref() else {
+            return out;
+        };
+        for pid in cat.view_list() {
+            let Some(p) = cat.product(pid).filter(|p| p.sale_type == 0) else {
+                continue;
+            };
+            let Some(&(ix, _, _)) = p.items.first() else {
+                continue;
+            };
+            let Some(info) = cat.info(ix).filter(|i| i.gp_display > 0) else {
+                continue;
+            };
+            let item = i64::from(info.itemid);
+            let Some(&(slot, base)) = WEAR_SLOTS.iter().find(|w| {
+                dc_bute::equip_slot_by_class_code(info.class_code).map(i64::from) == Some(w.0)
+            }) else {
+                continue;
+            };
+            if !(base..base + 1000).contains(&item) {
+                continue;
+            }
+            let v = out.entry(slot).or_default();
+            if !v.contains(&item) {
+                v.push(item);
+            }
+        }
+        for v in out.values_mut() {
+            v.sort_unstable();
+        }
+        out
+    }
+
+    /// LG-454: the wear of a bot's random kit by `seed`, as `(slot, item)` pairs in [`WEAR_SLOTS`] order (a slot
+    /// drawn empty is left out, so it keeps what the account has: no vest, no head gear, no goggles, the starter
+    /// uniform). The vest by [`VEST_SHARES`] (the GP vest with the highest `MoveHandicap`, the other GP vests alike,
+    /// none); every other slot alike over its GP items and "none". The same seed gives the same wear.
+    pub fn random_wear(&self, seed: u64) -> Vec<(i64, i64)> {
+        let items = self.random_wear_items();
+        let mut out = Vec::new();
+        for (k, &(slot, _)) in WEAR_SLOTS.iter().enumerate() {
+            let Some(v) = items.get(&slot).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let r = mix(seed ^ 0x3ea7_0000 ^ k as u64);
+            let pick = if slot == SLOT_VEST {
+                let fastest = self
+                    .vest_list()
+                    .into_iter()
+                    .filter(|row| v.contains(&row.0))
+                    .max_by(|a, b| a.2.cmp(&b.2).then(b.0.cmp(&a.0)))
+                    .map(|row| row.0);
+                let others: Vec<i64> = v.iter().copied().filter(|i| Some(*i) != fastest).collect();
+                let (fast, rest, none) = VEST_SHARES;
+                let shares = [
+                    (fast * u64::from(fastest.is_some())),
+                    (rest * u64::from(!others.is_empty())),
+                    none,
+                ];
+                let total: u64 = shares.iter().sum();
+                let at = r % total.max(1);
+                if at < shares[0] {
+                    fastest
+                } else if at < shares[0] + shares[1] {
+                    Some(others[(mix(r) % others.len() as u64) as usize])
+                } else {
+                    None
+                }
+            } else {
+                let n = v.len() as u64 + 1;
+                let at = (r % n) as usize;
+                v.get(at).copied()
+            };
+            if let Some(item) = pick {
+                out.push((slot, item));
+            }
+        }
+        out
+    }
+
+    /// LG-454: [`RomData::random_wear`] in `--start-loadout` syntax (`8:<vest>,4:<head>,...`; empty when it draws
+    /// nothing).
+    pub fn random_wear_spec(&self, seed: u64) -> String {
+        self.random_wear(seed)
+            .iter()
+            .map(|(s, i)| format!("{s}:{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// LG-260, LG-453, LG-454: a bot's whole random kit: [`RomData::random_kit`]'s guns, then the wear of
+    /// [`RomData::random_wear`] drawn from the same seed. `None` as `random_kit`.
+    pub fn random_outfit(&self, seed: u64) -> Option<String> {
+        let guns = self.random_kit(seed)?;
+        let wear = self.random_wear_spec(seed);
+        Some(if wear.is_empty() {
+            guns
+        } else {
+            format!("{guns},{wear}")
+        })
+    }
+
     /// LG-260: a random face of the creation table by `seed` (`None` without the table).
     pub fn random_face(&self, seed: u64) -> Option<i64> {
         if self.faces.is_empty() {
@@ -909,6 +1036,13 @@ pub const VEST_BASE: i64 = 3000;
 /// A synthetic shop (no ROM data): every class of the draw, a specialist's backpack-only item, a launcher, an
 /// NX-only gun and a gun the GP list does not show.
 pub(crate) fn shop_fixture() -> RomData {
+    shop_fixture_with(&[], "")
+}
+
+/// LG-454: [`shop_fixture`] with worn items in the catalogue (`wear`: item, class code, sold for GP, GP listed) and
+/// extra item table text (`table`, e.g. `[ClassVest<n>]` rows).
+#[cfg(test)]
+pub(crate) fn shop_fixture_with(wear: &[(i32, i32, bool, bool)], table: &str) -> RomData {
     let mut items = String::new();
     let mut shop = String::new();
     let mut ix = 0;
@@ -940,12 +1074,48 @@ pub(crate) fn shop_fixture() -> RomData {
         ));
         ix += 1;
     }
+    for &(item, class, gp, listed) in wear {
+        shop.push_str(&format!(
+            "[ItemInfo{ix}]\nItemindex={}\nItemid={item}\nItemtype={class}\nGP_DisplayNum={}\n\
+             [Product{ix}]\nProductID={}\nSaleType={}\nShopview=1\nItemnum=1\nItemindex0={}\n",
+            ix + 500,
+            if listed { ix + 1 } else { 0 },
+            ix + 1,
+            if gp { 0 } else { 1 },
+            ix + 500
+        ));
+        ix += 1;
+    }
+    items.push_str(table);
     let mut rom = RomData::empty();
     let d = ButeDoc::parse(&items);
     rom.weapon_kinds = weapon_kinds(&d);
     rom.items = Some(ItemsTable::from_doc(d));
     rom.shop.catalog = Some(dc_bute::ShopCatalog::from_doc(&ButeDoc::parse(&shop)));
     rom
+}
+
+/// LG-454: a shop with GP and NX wear, a code-named character and a GP backpack (made-up rows).
+#[cfg(test)]
+pub(crate) fn wear_fixture() -> RomData {
+    shop_fixture_with(
+        &[
+            (3011, 0xf, true, true),  // the fast vest
+            (3012, 0xf, true, true),  // a heavy vest
+            (3015, 0xf, true, true),  // a middle vest
+            (3028, 0xf, false, true), // NX only
+            (4003, 0xb, true, true),
+            (4004, 0xb, true, true),
+            (4015, 0xb, false, true), // NX only
+            (4099, 0xb, true, false), // not in the GP list
+            (5000, 0xc, true, true),
+            (2003, 0xe, true, true),
+            (10022, 0x1e, true, true), // a code-named character: never drawn
+            (7027, 0x10, true, true),  // a GP backpack: never drawn
+        ],
+        "[ClassVest0]\nItemID=11\nMoveHandicap=10\n[ClassVest1]\nItemID=12\nMoveHandicap=-5\n\
+         [ClassVest2]\nItemID=15\nMoveHandicap=0\n[ClassVest3]\nItemID=28\nMoveHandicap=20\n",
+    )
 }
 
 #[cfg(test)]
@@ -1453,5 +1623,91 @@ GMS_COOP=c.gms
             (VEST_BASE..VEST_BASE + 1000).contains(&v) && row.2 > 0 && row.3,
             "{row:?}"
         );
+    }
+
+    /// LG-454: the wear draw takes only GP-listed worn items of the vest, head gear, goggle and uniform slots, the
+    /// vest by its shares (the fastest GP vest, the others, none), every other slot alike with "none"; never a
+    /// character, a backpack, an NX-only or an unlisted item; a seed gives one draw; the outfit is the kit's guns and
+    /// then the wear.
+    #[test]
+    fn a_random_wear_is_gp_wear_in_its_shares() {
+        let rom = wear_fixture();
+        let items = rom.random_wear_items();
+        assert_eq!(items[&SLOT_VEST], vec![3011, 3012, 3015]);
+        assert_eq!(items[&4], vec![4003, 4004]);
+        assert_eq!(items[&6], vec![5000]);
+        assert_eq!(items[&7], vec![2003]);
+        assert_eq!(items.len(), 4, "{items:?}");
+        let n = 30_000u64;
+        let mut got = std::collections::BTreeMap::<(i64, i64), u64>::new();
+        for s in 0..n {
+            let w = rom.random_wear(s);
+            assert_eq!(rom.random_wear(s), w, "stable");
+            for slot in [SLOT_VEST, 4, 6, 7] {
+                let item = w.iter().find(|p| p.0 == slot).map_or(0, |p| p.1);
+                *got.entry((slot, item)).or_default() += 1;
+            }
+            let kit = rom.random_kit(s).unwrap();
+            let spec = rom.random_wear_spec(s);
+            let outfit = rom.random_outfit(s).unwrap();
+            if spec.is_empty() {
+                assert_eq!(outfit, kit);
+            } else {
+                assert_eq!(outfit, format!("{kit},{spec}"));
+            }
+        }
+        let share = |slot, item| *got.get(&(slot, item)).unwrap_or(&0) as f64 / n as f64 * 100.0;
+        let near = |v: f64, want: f64, what: &str| {
+            assert!((v - want).abs() < 2.0, "{what}: {v:.1} % against {want}")
+        };
+        near(share(SLOT_VEST, 3011), 50.0, "the fast vest");
+        near(share(SLOT_VEST, 3012), 15.0, "the heavy vest");
+        near(share(SLOT_VEST, 3015), 15.0, "the middle vest");
+        near(share(SLOT_VEST, 0), 20.0, "no vest");
+        for item in [0, 4003, 4004] {
+            near(share(4, item), 100.0 / 3.0, "head gear");
+        }
+        for item in [0, 5000] {
+            near(share(6, item), 50.0, "goggles");
+        }
+        // without a GP vest the vest slot stays empty; without a shop nothing is drawn
+        let mut bare = shop_fixture();
+        assert!(bare.random_wear(1).is_empty());
+        assert_eq!(bare.random_outfit(1), bare.random_kit(1));
+        bare.shop.catalog = None;
+        assert!(bare.random_wear(1).is_empty());
+    }
+
+    /// ROM-gated (skipped without CA_ROM), LG-454: on the user's ROM the wear draw finds GP vests, head gear, goggles
+    /// and uniforms, the vest it gives most is the light vest of the pool kit, and nothing it draws is sold for NX only.
+    #[test]
+    fn rom_the_wear_draw_finds_gp_wear() {
+        let Some(dir) = std::env::var_os("CA_ROM")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
+            println!("skipped: CA_ROM unset");
+            return;
+        };
+        let r = RomData::load(&dir);
+        let items = r.random_wear_items();
+        println!("wear {items:?}");
+        for slot in [SLOT_VEST, 4, 6, 7] {
+            assert!(
+                items.get(&slot).is_some_and(|v| !v.is_empty()),
+                "slot {slot}: {items:?}"
+            );
+        }
+        let mut vests = std::collections::BTreeMap::<i64, u64>::new();
+        for s in 0..4000u64 {
+            for (slot, item) in r.random_wear(s) {
+                assert!(items[&slot].contains(&item));
+                if slot == SLOT_VEST {
+                    *vests.entry(item).or_default() += 1;
+                }
+            }
+        }
+        let top = vests.iter().max_by_key(|v| *v.1).map(|v| *v.0);
+        assert_eq!(top, r.light_vest(), "{vests:?}");
     }
 }

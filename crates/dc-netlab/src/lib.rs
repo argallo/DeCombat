@@ -37,7 +37,8 @@ pub struct RunConfig {
     pub seed: u64,
     pub dserver_args: String,
     /// `--bot-kit <spec>` (BOT-175): items every bot of a ROM run wears on top of the starter kit, in the lobby's
-    /// `--start-loadout` syntax (`8:<vest>`); empty: the starter kit only.
+    /// `--start-loadout` syntax (`8:<vest>`; `wear`: each bot's random GP wear, LG-454); empty: the starter kit
+    /// only.
     pub bot_kit: String,
     pub xfail: Vec<String>,
     /// `--skills <a,b,...>`: the skill level of each bot of a ROM room in join order (the list repeats when the

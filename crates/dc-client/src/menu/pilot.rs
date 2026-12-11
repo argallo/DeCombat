@@ -750,6 +750,9 @@ pub fn run(menu: &mut Menu, pilot: &mut Pilot, play: &mut GameRunner) -> PilotRe
     let start = Instant::now();
     // the last match was played and its result screen is up: the run ends in the waiting room after it
     let mut finishing = false;
+    // CLI-2002: the plan's time-out is the menu's own time; the matches played are not counted in it (a match longer
+    // than the time-out ended the run on the result screen before its image)
+    let mut in_matches = Duration::ZERO;
     loop {
         menu.update();
         if let Some(p) = menu.popup() {
@@ -782,7 +785,9 @@ pub fn run(menu: &mut Menu, pilot: &mut Pilot, play: &mut GameRunner) -> PilotRe
                     menu.mod_recipe(),
                     (menu.data.room.hacks_offered != 0).then_some(menu.data.room.hacks),
                 );
+                let played = Instant::now();
                 let back = play(server, *lobby, mode);
+                in_matches += played.elapsed();
                 pilot.matches += 1;
                 report.matches = pilot.matches;
                 menu.back_from_match(back.lobby, back.result);
@@ -819,7 +824,7 @@ pub fn run(menu: &mut Menu, pilot: &mut Pilot, play: &mut GameRunner) -> PilotRe
             report.end = "matches played".into();
             break;
         }
-        if start.elapsed() > pilot.plan.timeout {
+        if start.elapsed().saturating_sub(in_matches) > pilot.plan.timeout {
             report.end = format!("timeout on {}", menu.screen_name());
             break;
         }

@@ -65,6 +65,8 @@ impl Game {
         if (win == 1 || win == 2) && !self.is_ffa() {
             self.round_wins[(win - 1) as usize] += 1;
         }
+        // DC-DEFAULT: DSV-782 (proposed) the Quarantine win points of the round
+        self.qrt_on_round_end(win);
         let looped = self.round_loop();
         // DC-DEFAULT: DSV-567 (proposed; USER DECISION 2026-11-04) the warm-up's end takes this path too
         // (`warmup::tick_warmup`): never the match's end, no side switch
@@ -505,9 +507,12 @@ impl Game {
     pub(super) fn tick_round(&mut self, now: Millis) {
         if let RoundPhase::Running { start } = self.phase {
             let secs = self.rules.round_secs;
-            if secs > 0 && since(now, start) >= secs.saturating_mul(1000) && self.is_coop() {
-                // DC-DEFAULT: FT-15 (proposed) the mission timer ran out: the time-out banner
-                self.coop_finish(now, super::coop::STAGE_TIMEOUT);
+            if self.is_coop() {
+                // DSV-767: a stopped mission timer does not run out
+                if secs > 0 && since(self.coop_clock_now(now), start) >= secs.saturating_mul(1000) {
+                    // DC-DEFAULT: FT-15 (proposed) the mission timer ran out: the time-out banner
+                    self.coop_finish(now, super::coop::STAGE_TIMEOUT);
+                }
             } else if secs > 0
                 && since(now, start) >= secs.saturating_mul(1000)
                 // DC-DEFAULT: DSV-203 (proposed) the round clock stops at the plant (the bomb timer decides)

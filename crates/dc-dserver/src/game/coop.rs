@@ -178,6 +178,10 @@ pub struct CoopTuning {
     /// every statement of those rounds has run); clamped to the difficulty's last round. 1 = from the first round.
     // DC-DEFAULT: DSV-684 (proposed) 1
     pub start_round: u32,
+    /// An operator's diagnostic setting: every this many ms the log gets one line per living AI (place, motion,
+    /// target, way) and each spawn logs its spot; 0 = off.
+    // DC-DEFAULT: DSV-765 (proposed) 0 (off)
+    pub trace_ms: u32,
 }
 
 impl Default for CoopTuning {
@@ -215,6 +219,7 @@ impl Default for CoopTuning {
             retire_range: 2_000.0,
             retire_age_ms: 20_000,
             start_round: 1,
+            trace_ms: 0,
         }
     }
 }
@@ -229,7 +234,7 @@ pub enum AiHealthSource {
 }
 
 /// The `-coop` keys.
-pub const COOP_KEYS: [&str; 25] = [
+pub const COOP_KEYS: [&str; 26] = [
     "max_alive",
     "default_alive",
     "lives",
@@ -255,6 +260,7 @@ pub const COOP_KEYS: [&str; 25] = [
     "retire_range",
     "retire_age_ms",
     "start_round",
+    "trace_ms",
 ];
 
 impl CoopTuning {
@@ -332,6 +338,7 @@ impl CoopTuning {
             "retire_range" => self.retire_range = num()?,
             "retire_age_ms" => self.retire_age_ms = int()?,
             "start_round" => self.start_round = int()?.clamp(1, 1000),
+            "trace_ms" => self.trace_ms = int()?,
             "ai_health" => {
                 self.ai_health = match v {
                     "rows" => AiHealthSource::Rows,
@@ -546,6 +553,8 @@ pub struct Coop {
     pub life_start: BTreeMap<u32, Millis>,
     pub longest_life: BTreeMap<u32, u32>,
     pub ai_killed: u32,
+    /// DSV-767: when `cooptimer off` stopped the mission's timer (the clock and the round's time limit); `None` runs.
+    pub timer_off: Option<Millis>,
     /// Points of earlier stays of rejoined accounts: still the team's (DSV-621; the team death total went with
     /// DSV-670, nothing sends it).
     pub banked_points: u32,
@@ -555,6 +564,8 @@ pub struct Coop {
     refusals_logged: std::collections::BTreeSet<u32>,
     started: Option<Millis>,
     last_step: Option<Millis>,
+    /// The last diagnostic trace (`coop.trace_ms`).
+    trace_at: Option<Millis>,
     /// Log of what the slice did (tests): spawns, kills, hides.
     pub events: Vec<String>,
     /// A mission world: the AI come from the world's statements, not from a wave plan (DSV-571).
@@ -640,6 +651,11 @@ fn key_of(uid: Option<u32>, pid: u8) -> u32 {
 fn norm2(v: [f32; 3]) -> Option<[f32; 3]> {
     let l = (v[0] * v[0] + v[2] * v[2]).sqrt();
     (l.is_finite() && l > 1e-4).then(|| [v[0] / l, 0.0, v[2] / l])
+}
+
+/// A place as whole units for the log.
+fn fmt3(p: [f32; 3]) -> String {
+    format!("({:.0}, {:.0}, {:.0})", p[0], p[1], p[2])
 }
 
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -729,12 +745,14 @@ impl Coop {
             life_start: BTreeMap::new(),
             longest_life: BTreeMap::new(),
             ai_killed: 0,
+            timer_off: None,
             waves_cleared: 0,
             stage: None,
             refusals_logged: std::collections::BTreeSet::new(),
             banked_points: 0,
             started: None,
             last_step: None,
+            trace_at: None,
             events: Vec::new(),
             mission: false,
             mission_queue: VecDeque::new(),
@@ -1519,12 +1537,27 @@ impl Game {
                     }
                     self.log(format!("co-op: AI {}", if f { "frozen" } else { "go on" }));
                 }
-                // DC-DEFAULT: DSV-688 (proposed) logged only: the 0xc9 sub 4 start needs seconds the statement does
-                // not carry (FIRETEAM_2009 §2.6.2)
-                Effect::MissionTimer(on) => self.log(format!(
-                    "co-op: mission timer {} (not shown)",
-                    if on { "on" } else { "off" }
-                )),
+                // DC-DEFAULT: DSV-688 (proposed) the 0xc9 sub 4 mission timer is not sent: its start needs seconds
+                // the statement does not carry (FIRETEAM_2009 §2.6.2)
+                // DC-DEFAULT: DSV-767 (proposed) while the round runs, `off` stops the mission's timer: the round
+                // clock the client shows (0xd7 sub 4 frozen, the message the round end sends, FIRETEAM_2009 §2.2 row
+                // 4) and the round's time limit; `on` resumes both from where they stood, so the limit moves out by
+                // the time it was off and the clock shows the same seconds left again
+                Effect::MissionTimer(on) => {
+                    let running = matches!(self.phase, RoundPhase::Running { .. });
+                    if running {
+                        self.coop_timer(on, now);
+                    }
+                    self.log(format!(
+                        "co-op: mission timer {}{}",
+                        if on { "on" } else { "off" },
+                        if running {
+                            " (round clock)"
+                        } else {
+                            " (round over: not sent)"
+                        }
+                    ));
+                }
                 Effect::Goal(op, n) => {
                     let state = match op {
                         GoalOp::Add => GOAL_OPEN,
@@ -1541,6 +1574,14 @@ impl Game {
                             }
                             g.1 = state;
                             false
+                        }
+                        // DC-DEFAULT: DSV-764 (proposed; UNPROVEN against the 2009 client) a check or fail of a goal not
+                        // added yet is dropped: the goal shows open when its add comes
+                        None if op != GoalOp::Add => {
+                            self.log(format!(
+                                "co-op: goal {n} {op:?} dropped (not added yet, DSV-764)"
+                            ));
+                            continue;
                         }
                         None => {
                             c.goals.push((n, state));
@@ -2024,8 +2065,26 @@ impl Game {
                 }
             }
         }
+        let named = c.plan.rounds.get(w).map_or(0, |r| r.spawners.len());
+        let from_row = !spots.is_empty();
         if spots.is_empty() {
             spots = self.nearest_spots();
+        }
+        if self.cfg.coop.trace_ms > 0 {
+            let list: Vec<String> = spots
+                .iter()
+                .map(|s| format!("#{:?} {}", self.spawner_index(s.pos), fmt3(s.pos)))
+                .collect();
+            self.log(format!(
+                "co-op trace: wave {} spots from {} ({named} named in the row): {}",
+                w + 1,
+                if from_row {
+                    "the row"
+                } else {
+                    "the nearest spawners"
+                },
+                list.join(", ")
+            ));
         }
         let mut queue: Vec<Pending> = Vec::new();
         for g in &wave.groups {
@@ -2176,6 +2235,17 @@ impl Game {
             shots: 0,
             hits: 0,
         };
+        if self.cfg.coop.trace_ms > 0 {
+            let idx = self.spawner_index(spot.pos);
+            self.log(format!(
+                "co-op trace: slot {slot} spawns at spawner #{idx:?} {} -> {}",
+                fmt3(spot.pos),
+                fmt3(pos)
+            ));
+        }
+        let Some(c) = self.coop.as_mut() else {
+            return false;
+        };
         if slot == c.ais.len() {
             c.ais.push(fresh);
             c.events.push(format!("spawn new slot {slot}"));
@@ -2296,6 +2366,48 @@ impl Game {
                 }
             }
         }
+    }
+
+    /// DSV-767: `cooptimer off` / `on` while the round runs.
+    fn coop_timer(&mut self, on: bool, now: Millis) {
+        let off = self.coop.as_ref().and_then(|c| c.timer_off);
+        match (on, off) {
+            (false, None) => {
+                let left = self.coop_timer_secs(now);
+                if let Some(c) = self.coop.as_mut() {
+                    c.timer_off = Some(now);
+                }
+                self.broadcast(&gs::coop_round_clock(false, left));
+            }
+            (true, Some(at)) => {
+                if let RoundPhase::Running { start } = &mut self.phase {
+                    *start = start.wrapping_add(since(now, at));
+                }
+                if let Some(c) = self.coop.as_mut() {
+                    c.timer_off = None;
+                }
+                let left = self.coop_timer_secs(now);
+                self.broadcast(&gs::coop_round_clock(true, left));
+            }
+            _ => {}
+        }
+    }
+
+    /// The whole seconds left that a client's clock shows at `now` (rounded down, as the client counts it down): a
+    /// frozen clock does not step back up by the part of a second the round's own reading rounds up.
+    fn coop_timer_secs(&self, now: Millis) -> u32 {
+        match self.phase {
+            RoundPhase::Running { start } if self.rules.round_secs != 0 => {
+                let gone = since(self.coop_clock_now(now), start).div_ceil(1000);
+                self.rules.round_secs.saturating_sub(gone).max(1)
+            }
+            _ => 0,
+        }
+    }
+
+    /// The time the round's clock reads at `now`: the moment `cooptimer off` stopped it while it is off (DSV-767).
+    pub(super) fn coop_clock_now(&self, now: Millis) -> Millis {
+        self.coop.as_ref().and_then(|c| c.timer_off).unwrap_or(now)
     }
 
     /// The mission is over: complete, failed or timed out (the end set of the round module follows).
@@ -2454,10 +2566,88 @@ impl Game {
             c.prof.step_us += us;
             c.prof.step_max_us = c.prof.step_max_us.max(us);
         }
+        self.coop_trace(now);
         // DC-DEFAULT: DSV-599 / DSV-600 (proposed) the dead AIs' dropped items and clouds
         self.coop_tick_hazards(now);
         if matches!(self.phase, RoundPhase::Running { .. }) {
             self.coop_check_failure(now);
+        }
+    }
+
+    /// The trace's fresh-grid checks per trace and probes per check (DSV-765).
+    // DC-DEFAULT: DSV-765 (proposed) 2 checks of 60000 probes (the house and its yard are a few thousand)
+    const TRACE_REACH_CHECKS: u32 = 2;
+    const TRACE_REACH_PROBES: usize = 60_000;
+
+    /// The index of the world's spawner standing at `pos` (the trace, DSV-765).
+    fn spawner_index(&self, pos: [f32; 3]) -> Option<usize> {
+        self.coop_world
+            .spawners
+            .iter()
+            .position(|s| len3(sub3(s.pos, pos)) < 0.5)
+    }
+
+    /// Every `coop.trace_ms`: one log line per living AI (object, place, motion, target and its distance, whether
+    /// the body fits on the grid, its way, and for an AI alive 30 s or more that holds as on an island whether a fresh
+    /// grid finds a whole way to the target: at most [`Self::TRACE_REACH_CHECKS`] such checks per trace, each of at most
+    /// [`Self::TRACE_REACH_PROBES`] probes, since they run on the room's tick).
+    // DC-DEFAULT: DSV-765 (proposed) an operator's diagnostic, off by default
+    fn coop_trace(&mut self, now: Millis) {
+        let every = self.cfg.coop.trace_ms;
+        if every == 0 {
+            return;
+        }
+        let Some(c) = self.coop.as_ref() else {
+            return;
+        };
+        if c.trace_at.is_some_and(|t| since(now, t) < every) {
+            return;
+        }
+        let ais: Vec<AiChar> = c
+            .ais
+            .iter()
+            .filter(|a| a.state == AiState::Alive)
+            .cloned()
+            .collect();
+        if let Some(c) = self.coop.as_mut() {
+            c.trace_at = Some(now);
+        }
+        for b in self.coop_nav_bans() {
+            self.log(format!("co-op trace: {b}"));
+        }
+        let humans = self.living_humans();
+        let mut checks = 0;
+        for a in ais {
+            let dims = a.dims(self.cfg.player_dims);
+            let t = a
+                .target
+                .and_then(|p| humans.iter().find(|h| h.0 == p).copied());
+            let age = since(now, a.spawned_at);
+            let reach = match t {
+                Some((_, tp))
+                    if age >= 30_000
+                        && checks < Self::TRACE_REACH_CHECKS
+                        && self.coop_nav_island(a.slot) =>
+                {
+                    checks += 1;
+                    self.coop_nav_reach(a.pos, tp, dims, Self::TRACE_REACH_PROBES)
+                }
+                _ => None,
+            };
+            self.log(format!(
+                "co-op trace: slot {} obj {:?} age {} s at {} {:?} target {:?} dist {} fits {:?} way {:?} island {} reach {:?}",
+                a.slot,
+                a.obj,
+                age / 1000,
+                fmt3(a.pos),
+                a.motion,
+                t.map(|x| x.0),
+                t.map_or(-1, |x| len3(sub3(x.1, a.pos)) as i32),
+                self.coop_nav_fits(a.pos),
+                self.coop_nav_way(a.slot),
+                self.coop_nav_island(a.slot),
+                reach
+            ));
         }
     }
 
@@ -2564,6 +2754,12 @@ impl Game {
                 Some(r) => (r, r * MELEE_CLOSE),
                 None => (cfg.shot_range, cfg.hold_range),
             };
+            // DSV-761: a plain model alone stops the line of an AI in reach: logged once a round per AI and model
+            if !los && !a.spec.unarmed && dist <= reach {
+                if let Some(m) = self.sight_model_between(eye, teye) {
+                    self.log_sight_model(slot, m, tpid);
+                }
+            }
             if !a.spec.unarmed && los && dist <= reach && !later(a.next_fire, now) {
                 let (left, wait) = self.ai_fire_wait(&a, cfg.fire_ms, cfg.bursts);
                 new.burst_left = left;
@@ -2734,7 +2930,15 @@ impl Game {
             None => cfg.hit_chance[goal] * falloff,
         };
         let roll = (self.next_rand() % 10_000) as f32 / 10_000.0;
-        let hit = roll < chance;
+        let mut hit = roll < chance;
+        // DC-DEFAULT: DSV-768 (proposed) an AI shot or strike does not hit a player inside its spawn window (it is
+        // drawn as a miss); the shield of DSV-156 / DSV-166 covered player hits and blasts only
+        if hit && self.spawn_shielded(tpid) {
+            hit = false;
+            self.log(format!(
+                "client {tpid}: AI slot {slot} hit refused (spawn shield)"
+            ));
+        }
         let d = sub3(teye, eye);
         let l = len3(d).max(1e-3);
         let dir = scale3(d, 1.0 / l);
@@ -3132,6 +3336,15 @@ impl Game {
                 }
             }
             self.broadcast(&gs::coop_points(u32::from(pid), obj, gained, total));
+            // DC-DEFAULT: DSV-762 (proposed) the killer's roster record again (0x6b refresh), so every co-op board's kill
+            // column counts the AI kill (the 2009 board takes kills from the 0x6b record only, as DSV-253 for a flag)
+            if let Some(info) = self
+                .players
+                .get(&pid)
+                .map(|p| self.info_of(p, gs::INFO_UPDATE))
+            {
+                self.broadcast(&gs::player_info(&info));
+            }
             // the killer's own banner: its AI kill count, the head flag of the lethal hit, the combo count
             // DC-DEFAULT: DSV-602 (proposed) 0xc8 per AI kill to the killer; the kill chain of DSV-105 (window 4 s)
             let count = self
@@ -3388,6 +3601,10 @@ mod tests {
         assert_eq!(t.lives, Some(3));
         assert_eq!(t.hit_chance, [0.5; 3]);
         assert!(!t.ray_hits);
+        // DSV-765: the trace is off unless set
+        assert_eq!(t.trace_ms, 0);
+        t.set("trace_ms", "5000").unwrap();
+        assert_eq!(t.trace_ms, 5000);
         assert!(t.set("nope", "1").is_err());
         assert!(t.set("speed", "-1").is_err());
         // DSV-589: one melee hit chance for every difficulty, at most 1

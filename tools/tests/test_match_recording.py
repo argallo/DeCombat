@@ -634,6 +634,42 @@ class Crafted(unittest.TestCase):
         self.assertGreater(tr["hold_err_deg"].count(30.0) if 30.0 in tr["hold_err_deg"] else
                            sum(1 for x in tr["hold_err_deg"] if round(x) == 30), 8)
 
+    def test_crosshair_stretches_swaps_without_a_shot_and_the_head_share(self):
+        """Player 7 at the origin sees 8 (1000 units along +z) and 9 (1000 along +x). His view is on 8 until 500 ms,
+        on 9 from 550 to 1000, on 8 again from 1050 and he fires at 1300; two of his three hits are on the head."""
+        data = header() + player(7, name="Ann") + player(8, bot=1, team=2, name="b8") + player(9, bot=1, team=2,
+                                                                                         name="b9")
+        for ms in range(0, 2001, 50):
+            yaw = math.radians(90.0) if 550 <= ms <= 1000 else 0.0
+            data += sample(ms, self.blky(7, 1, (0.0, 0.0, 0.0), yaw), self.blky(8, 2, (0.0, 0.0, 1000.0), 0.0),
+                           self.blky(9, 2, (1000.0, 0.0, 0.0), 0.0))
+        data += self.sight(0, (7, 8), (7, 9))
+        data += self.shot(1300, 7, (0.0, 0.0, 1.0))
+        head = lambda ms, zone: rec(mr.HIT, t(ms, bytes([7, 8, zone, 1]) + struct.pack("<fH", 25.0, 3) + bytes([2])  # noqa: E731
+                                              + b"ok"))
+        data += head(1350, 1) + head(1400, 1) + head(1450, 3)
+        o = self.stats_of(data)[7]
+        tr, mv = o["raw"]["trigger"], o["raw"]["move"]
+        self.assertEqual((tr["stretches"], tr["stretch_fired"], tr["swaps"]), (3, 1, 2))
+        self.assertEqual(tr["in_sight_ms"], 2000)
+        self.assertEqual((mv["hits_by"], mv["heads_by"]), (3, 2))
+
+    def test_pressed_at_a_wall_and_the_knife_out_travelling(self):
+        """Player 7 runs along x for 1 s with the knife (weapon 0), then pushes on at 285 u/s into a wall for 1 s
+        (his place stays), then a gun for 1 s running."""
+        data = header() + player(7, name="Ann")
+        x = 0.0
+        for ms in range(0, 3001, 50):
+            if not 1000 < ms <= 2000:
+                x += 285.0 * 0.05
+            w = 0 if ms <= 1000 else 3
+            data += sample(ms, mr.BLOCK.pack(7, 2, 1, 0, w, x, 0.0, 0.0, 285.0, 0.0, 0.0, 0.0, 0.0))
+        mv = self.stats_of(data)[7]["raw"]["move"]
+        # the knife in 20 of the 60 steps travelling (the first sample has no step before it)
+        self.assertEqual((mv["knife_travel"], mv["travel_n"]), (20, 60))
+        # the press shows once 300 ms of it have passed: 1300 .. 2000 (and the step into 2050 still made no way)
+        self.assertAlmostEqual(mv["pressed_ms"], 750, delta=100)
+
     def test_compare_style_rules_from_a_file_and_bad_rules(self):
         rules = self.file(b"# the lobby's groups\r\nhum*=human\ncls*=classic\n", "styles.txt")
         code, out, err = self.run_tool("compare", self.file(self.compare_file()), "--style-file", rules, "--json")

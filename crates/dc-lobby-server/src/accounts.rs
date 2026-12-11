@@ -503,10 +503,11 @@ fn list(c: &Connection, now: i64) -> rusqlite::Result<String> {
 
 /// LG-453: a bot account whose primary or secondary slot holds a gun an older random draw gave and today's would not
 /// (a specialist's item, a launcher, a gun the GP shop does not list; the starter kit's guns are kept) gets a new
-/// random kit, as `account loadout <name> random` gives it. Only for a kit that came from a draw: an account whose
-/// recorded loadout names items (a group's or the pool's fixed kit) is left alone. `Ok(None)`: nothing to change (or
-/// no account, no character, no shop to draw from).
-// DC-DEFAULT: LG-453 (proposed)
+/// random kit, as `account loadout <name> random` gives it. LG-454: else, a drawn kit that wears no vest, head gear
+/// or goggles gets the wear its name draws (`RomData::random_wear`), its guns kept. Only for a kit that came from a
+/// draw: an account whose recorded loadout names items (a group's or the pool's fixed kit) is left alone.
+/// `Ok(None)`: nothing to change (or no account, no character, no shop to draw from).
+// DC-DEFAULT: LG-453 (proposed), LG-454 (proposed)
 pub(crate) fn repair_bot_kit(
     c: &Connection,
     rom: &crate::rom::RomData,
@@ -550,10 +551,35 @@ pub(crate) fn repair_bot_kit(
     let bad = held
         .iter()
         .any(|&i| rom.weapon_kinds.contains_key(&i) && !rom.random_gun_ok(i) && !starter(i));
-    if !bad {
+    if bad {
+        return equip_loadout(c, rom, login, "random", None).map(Some);
+    }
+    // LG-454: a drawn kit from before the wear draw (no recorded spec, or one that draws) whose vest, head gear and
+    // goggle slots are all empty gets the wear its name draws; the guns stay
+    let spec = given.split(" @").next().unwrap_or("").trim();
+    let draws = spec.is_empty()
+        || spec.split(',').any(|p| {
+            p.trim().eq_ignore_ascii_case("random") || p.trim().eq_ignore_ascii_case("wear")
+        });
+    if !draws {
         return Ok(None);
     }
-    equip_loadout(c, rom, login, "random", None).map(Some)
+    let worn: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM items WHERE user_no = ?1 AND equip_slot IN (4, 6, 8)",
+            [acc.user_no as i64],
+            |r| r.get(0),
+        )
+        .map_err(e)?;
+    // a draw that wears none of the three (a uniform at most) changes nothing here: without this it would be given
+    // again at every check, the account showing the same empty slots
+    let seed = crate::grant::bot_seed(login);
+    let drawn = rom.random_wear(seed);
+    if worn > 0 || !drawn.iter().any(|(s, _)| [4, 6, 8].contains(s)) {
+        return Ok(None);
+    }
+    let wear = rom.random_wear_spec(seed);
+    equip_loadout(c, rom, login, &wear, None).map(Some)
 }
 
 /// `loadout`: gives the existing account the items of `spec` (permanent, or `days` long) and equips them; what the
@@ -580,11 +606,22 @@ pub(crate) fn equip_loadout(
     let mut parts = Vec::new();
     for p in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if p.eq_ignore_ascii_case("random") {
+            // LG-454: the guns and the wear
             parts.insert(
                 0,
-                rom.random_kit(seed)
+                rom.random_outfit(seed)
                     .ok_or("loadout random: the ROM folder has no shop catalog to draw from")?,
             );
+        } else if p.eq_ignore_ascii_case("wear") {
+            // LG-454: the wear alone (drawn first, so the named entries win their slots)
+            if rom.random_wear_items().is_empty() {
+                return Err("loadout wear: the ROM folder has no GP wear to draw from".into());
+            }
+            // a draw of "none" in every slot adds nothing
+            let w = rom.random_wear_spec(seed);
+            if !w.is_empty() {
+                parts.insert(0, w);
+            }
         } else if let Some((slot, _)) = p
             .split_once(':')
             .filter(|(_, v)| v.trim().eq_ignore_ascii_case("random"))
@@ -1282,6 +1319,118 @@ mod tests {
         assert_eq!(held("goodbot1"), vec![1]);
         assert!(repair_bot_kit(&c, &rom, "fixbot1").unwrap().is_none());
         assert_eq!(held("fixbot1"), vec![2901]);
+        drop(c);
+        remove(&p);
+    }
+
+    /// LG-454: a drawn bot kit from before the wear draw (no vest, head gear or goggles) gets the wear its name draws
+    /// once, its guns kept; a bot whose recorded loadout names items (a group's fixed kit, the pool's vest) keeps
+    /// exactly what it was given; `loadout <name> wear` draws the wear alone.
+    #[test]
+    fn an_old_drawn_kit_gets_its_wear_and_a_given_kit_keeps_its_own() {
+        let p = temp_db("wear");
+        let c = db::open(&p).unwrap();
+        let rom = crate::rom::wear_fixture();
+        let slots = |login: &str| -> Vec<(i64, i64)> {
+            let acc = db::account_by_login(&c, login).unwrap().unwrap();
+            let mut q = c
+                .prepare("SELECT equip_slot, item_no FROM items WHERE user_no = ?1 AND equip_slot >= 0 ORDER BY equip_slot")
+                .unwrap();
+            q.query_map([acc.user_no as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // a name whose draw wears something
+        let mut n = 1;
+        let login = loop {
+            let l = format!("oldbot{n}");
+            if !rom.random_wear(crate::grant::bot_seed(&l)).is_empty() {
+                break l;
+            }
+            n += 1;
+        };
+        for l in [login.as_str(), "fixbot1", "poolbot1"] {
+            let no = db::create_account(&c, l, 1).unwrap();
+            db::create_character(
+                &c,
+                &db::NewCharacter {
+                    user_no: no,
+                    nick: l,
+                    face: 0,
+                    exp: 0,
+                    gp: 0,
+                    nx: 0,
+                    now: 0,
+                },
+                true,
+            )
+            .unwrap();
+            db::add_item(
+                &c,
+                &db::NewItem {
+                    user_no: no,
+                    item_no: 1,
+                    start_time: 0,
+                    end_time: 0,
+                    slot: 0,
+                    default_type: 0,
+                },
+            )
+            .unwrap();
+        }
+        crate::botgroups::set_applied_loadout(&c, "fixbot1", "0:1", 1).unwrap();
+        crate::botgroups::set_applied_loadout(&c, "poolbot1", "8:3011", 1).unwrap();
+        assert!(repair_bot_kit(&c, &rom, &login).unwrap().is_some());
+        let mut want = vec![(0, 1)];
+        want.extend(rom.random_wear(crate::grant::bot_seed(&login)));
+        want.sort_unstable();
+        assert_eq!(slots(&login), want);
+        if want.iter().any(|w| [4, 6, 8].contains(&w.0)) {
+            assert!(repair_bot_kit(&c, &rom, &login).unwrap().is_none(), "once");
+        }
+        // a name whose draw wears none of vest, head gear and goggles is left as it is (not given again each check)
+        let mut n = 1;
+        let bare = loop {
+            let l = format!("barebot{n}");
+            if !rom
+                .random_wear(crate::grant::bot_seed(&l))
+                .iter()
+                .any(|(s, _)| [4, 6, 8].contains(s))
+            {
+                break l;
+            }
+            n += 1;
+        };
+        let no = db::create_account(&c, &bare, 1).unwrap();
+        db::create_character(
+            &c,
+            &db::NewCharacter {
+                user_no: no,
+                nick: &bare,
+                face: 0,
+                exp: 0,
+                gp: 0,
+                nx: 0,
+                now: 0,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(repair_bot_kit(&c, &rom, &bare).unwrap().is_none(), "{bare}");
+        for l in ["fixbot1", "poolbot1"] {
+            assert!(repair_bot_kit(&c, &rom, l).unwrap().is_none(), "{l}");
+            assert_eq!(slots(l), vec![(0, 1)], "{l}");
+        }
+        // `wear` draws the wear alone and keeps the guns
+        equip_loadout(&c, &rom, "fixbot1", "wear,0:1", None).unwrap();
+        let got = slots("fixbot1");
+        assert!(got.contains(&(0, 1)), "{got:?}");
+        assert!(
+            got.iter()
+                .all(|(s, i)| *s == 0 || rom.random_wear_items()[s].contains(i)),
+            "{got:?}"
+        );
         drop(c);
         remove(&p);
     }

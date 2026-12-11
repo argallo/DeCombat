@@ -17,8 +17,35 @@ use dc_client::sound::SoundCue;
 use dc_client::testkit::synth_font;
 use dc_ui_data::WidgetKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{RwLock, RwLockReadGuard};
+
+/// The tests of this file run in parallel in one process and share the client's process-wide sensitivity note
+/// (`settings::note_sensitivity`, taken by whichever menu's `update()` runs next). Every menu of this file holds this
+/// lock for reading for its test's life ([`menu`]); the test that notes a sensitivity holds it for writing, so no other
+/// test's menu updates between its note and its own update. (Tests only; the client's behaviour is unchanged.)
+static NOTE_LOCK: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    /// The read guard of this test thread's menus (dropped when the test's thread ends), and whether the thread holds
+    /// the write side.
+    static NOTE_READ: std::cell::RefCell<Option<RwLockReadGuard<'static, ()>>> = const { std::cell::RefCell::new(None) };
+    static NOTE_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Each menu's own profile folder: the process id, the time and a counter (two tests starting in the same clock tick
+/// got the same folder from the time alone, and one's options OK overwrote the other's saved profile).
+static MENU_NO: AtomicU64 = AtomicU64::new(0);
 
 fn menu() -> (Menu, PathBuf) {
+    if !NOTE_WRITER.with(|w| w.get()) {
+        NOTE_READ.with(|g| {
+            let mut g = g.borrow_mut();
+            if g.is_none() {
+                *g = Some(NOTE_LOCK.read().unwrap_or_else(|e| e.into_inner()));
+            }
+        });
+    }
     let mut m = Menu::new(MenuOptions {
         auth: "127.0.0.1:1".parse().unwrap(),
         user: "tester".into(),
@@ -53,8 +80,9 @@ fn menu() -> (Menu, PathBuf) {
         },
     ];
     let dir = std::env::temp_dir().join(format!(
-        "dc-menu-options-{}-{}",
+        "dc-menu-options-{}-{}-{}",
         std::process::id(),
+        MENU_NO.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -564,6 +592,9 @@ fn the_sound_rows_are_heard_at_once_and_cancel_restores_them() {
 fn the_match_sensitivity_keys_change_the_look_and_the_saved_setting() {
     use dc_client::input::{DeviceInput, InputSource, KeyboardMouse};
     use dc_client::{LookParams, ViewAngles};
+    // no other menu of this file updates (and takes the note) while this test runs
+    let _only = NOTE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    NOTE_WRITER.with(|w| w.set(true));
     let (mut m, file) = menu();
     let mut look = LookParams::DEFAULT;
     look.sensitivity = m.data.settings.sensitivity as f32;

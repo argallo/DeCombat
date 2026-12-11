@@ -69,7 +69,7 @@ fn rom_grayhammer_the_grid_reaches_every_spawn_point() {
     let spawns = spawn_points(r.rom(), &listed);
     assert!(spawns.len() > 10, "{} spawn points", spawns.len());
     // the bot's body: the server's teleport box (BOT-112 grows the grid for it)
-    let mut nav = NavGrid::new(w.collision.clone(), [16.0, 50.0, 16.0]);
+    let mut nav = NavGrid::new(w.collision.clone(), [16.0, 50.0, 16.0]).with_gap_jumps();
     // the first spawn point the body stands at (a spawn point lies at the floor or a little above it)
     let start = spawns
         .iter()
@@ -169,7 +169,7 @@ fn rom_grayhammer_the_body_walks_every_link_near_the_stuck_places() {
     let mut bad = Vec::new();
     let mut links = 0;
     for (at, goal) in places {
-        let mut nav = NavGrid::new(w.collision.clone(), [16.0, 50.0, 16.0]);
+        let mut nav = NavGrid::new(w.collision.clone(), [16.0, 50.0, 16.0]).with_gap_jumps();
         assert!(
             [
                 (0.0f32, 0.0f32),
@@ -188,6 +188,10 @@ fn rom_grayhammer_the_body_walks_every_link_near_the_stuck_places() {
         }
         for (n, to) in nav.links_near(at, 400.0) {
             for t in to {
+                // (BOT-273: a gap jump's link is the grid's own run of the body, jump and all)
+                if nav.leap_leg(n, t) {
+                    continue;
+                }
                 links += 1;
                 let left = body_gets_to(&w.collision, n, t);
                 if left > 40.0 {
@@ -230,7 +234,7 @@ fn rom_powersurge_every_crate_top_has_a_way_down() {
     ];
     let mut bad = Vec::new();
     for top in tops {
-        let mut nav = NavGrid::new(w.collision.clone(), [16.0, 50.0, 16.0]);
+        let mut nav = NavGrid::new(w.collision.clone(), [16.0, 50.0, 16.0]).with_gap_jumps();
         let home = spawns
             .iter()
             .find(|s| nav.seed(**s))
@@ -378,6 +382,9 @@ std::thread_local! {
     static LAST_FALL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     /// BOT-186: the jumps of the last walk on this thread, and its falls of more than 30 units within 3 s of a jump.
     static LAST_JUMPS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// The last walk's samples with the body inside the world's geometry (all, the most in a row) and its
+    /// time at a wall (ms: steering, under a quarter of the run speed's way made, the body a little wider touching).
+    static LAST_WALL: std::cell::Cell<(u32, u32, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// [`room_world`] with every door and switch open (the bots' grid takes doors as ways, BOT-120, and a bot opens the
@@ -495,7 +502,7 @@ fn spy_room(r: &RomWorlds, map: u32) -> RoomWorld {
 
 impl RoomWorld {
     fn grid(&self) -> NavGrid {
-        NavGrid::new(self.w.collision.clone(), BODY)
+        NavGrid::new(self.w.collision.clone(), BODY).with_gap_jumps()
             .with_kill_volumes(self.kill.clone())
             .with_hazard_volumes(self.hazard.clone())
             .with_ladders(&self.ladders)
@@ -673,6 +680,10 @@ impl RoomWorld {
         LAST_FALL.with(|c| c.set(0.0));
         LAST_JUMPS.with(|c| c.set((0, 0)));
         let mut jumps = 0u32;
+        let (mut inside, mut inside_run, mut inside_max, mut wall_ms) = (0u32, 0u32, 0u32, 0u32);
+        let snug = dc_sim::Cylinder::from_dims(dc_sim::V3::new(BODY[0] - 1.0, BODY[1] - 1.0, BODY[2] - 1.0));
+        let wide = dc_sim::Cylinder::from_dims(dc_sim::V3::new(BODY[0] + 2.0, BODY[1] - 4.0, BODY[2] + 2.0));
+        LAST_WALL.with(|c| c.set((0, 0, 0)));
         for step in 0..secs * 20 {
             let now = step * 50;
             let p = b.pos();
@@ -777,14 +788,20 @@ impl RoomWorld {
                     // BOT-134: the session takes the stuck jump only when its flight and landing are safe
                     // BOT-196: a jump only when the body's jump leaves the ground now
                     let said = f.stuck(&mut nav, now, p, b.can_jump()) == Stuck::Jump;
+                    // BOT-273: a gap jump takes the session's test of one
+                    let leap = f.last_jump.is_some_and(|w| w.leap);
                     jump = said
-                        && dc_botclient::evade::jump_safe(
-                            &b,
-                            &self.w.collision,
-                            &danger,
-                            Some(steer),
-                            None,
-                        );
+                        && if leap {
+                            dc_botclient::evade::leap_safe(&b, &self.w.collision, &danger, Some(steer))
+                        } else {
+                            dc_botclient::evade::jump_safe(
+                                &b,
+                                &self.w.collision,
+                                &danger,
+                                Some(steer),
+                                None,
+                            )
+                        };
                     // BOT-145: the session refuses a jump up whose flight its jump test refused (BOT-191: such
                     // refusals near one another count together)
                     // BOT-196: a jump not taken is no jump of a run
@@ -838,7 +855,10 @@ impl RoomWorld {
             // given up at every check that holds it (a ladder's climb leg is not tested)
             let ladder_leg = way_arm
                 && f.points().first().is_some_and(|wp| {
-                    nav.ladder_ends(*wp, p).is_some() || nav.ladder_ends(p, *wp).is_some()
+                    nav.ladder_ends(*wp, p).is_some()
+                        || nav.ladder_ends(p, *wp).is_some()
+                        // BOT-273: nor a gap jump's leg
+                        || nav.leap_leg(p, *wp)
                 });
             match (b.steer, b.on_ladder() || ladder_leg) {
                 (Some(y), false) => {
@@ -886,12 +906,30 @@ impl RoomWorld {
                 push: false,
                 note: None,
             });
+            let before = b.pos();
+            let steering = b.steer.is_some();
             for _ in 0..3 {
                 b.advance(16_667);
                 falls.feed(&b);
             }
             LAST_FALL.with(|c| c.set(falls.worst));
             let q = b.pos();
+            {
+                use dc_sim::Collider;
+                let at = dc_sim::V3::new(q[0], q[1] + 1.0, q[2]);
+                if self.w.collision.overlaps(&snug, at) {
+                    inside += 1;
+                    inside_run += 1;
+                    inside_max = inside_max.max(inside_run);
+                } else {
+                    inside_run = 0;
+                }
+                let at = dc_sim::V3::new(q[0], q[1] + 3.0, q[2]);
+                if steering && b.on_ground() && flat(before, q) < 285.0 * 0.05 * 0.25 && self.w.collision.overlaps(&wide, at) {
+                    wall_ms += 50;
+                }
+                LAST_WALL.with(|c| c.set((inside, inside_max, wall_ms)));
+            }
             if self
                 .kill
                 .iter()
@@ -1194,7 +1232,7 @@ fn rom_twotowers_a_case_in_the_water_is_no_goal() {
         [2046.0, -139.0, -203.0],
     ];
     // (and for a bot whose box is taller than the body the server lays the cases for)
-    let mut tall = NavGrid::new(room.w.collision.clone(), [16.0, 60.0, 16.0])
+    let mut tall = NavGrid::new(room.w.collision.clone(), [16.0, 60.0, 16.0]).with_gap_jumps()
         .with_kill_volumes(room.kill.clone())
         .with_ladders(&room.ladders);
     for c in placed {
@@ -2136,4 +2174,216 @@ fn rom_cabinfever_the_leave_goal_lies_outside_every_gas_volume() {
     }
     eprintln!("{inside} places in gas, {left} with a leave goal outside every volume");
     assert!(inside > 0 && left > 0, "{inside} {left}");
+}
+
+/// BOT-255: Overdose's Quarantine lock gates as the bot reads them from the world file: two lock boxes, each with the
+/// breakable bar stages by its doorway (found by role and place, not by name), and the bars' room beside each box.
+#[test]
+fn rom_overdose_the_lock_boxes_and_their_bars() {
+    let Some(r) = RomWorlds::from_env() else {
+        eprintln!("no CA_ROM: skipped");
+        return;
+    };
+    let listed = r.resolve(b"WORLDS/OVERDOSE.DAT").expect("the world");
+    let w = r.load(&listed).expect("loads");
+    let g = &w.gates;
+    assert_eq!(g.locks.len(), 2, "two lock boxes");
+    // BOT-283: room 2's box is worked from the place the bots reach before its door (the pit test's), outside its
+    // room, within the server's reach (DSV-753)
+    let before_door = [-1618.0f32, 482.0, -672.0];
+    assert!(g.locks[1].in_reach(before_door) && dc_botclient::gate::room_of(g, before_door).is_none());
+    assert_eq!(dc_botclient::gate::lock_at(g, before_door), Some(1));
+    for (i, l) in g.locks.iter().enumerate() {
+        let bars: Vec<_> = g.bars.iter().filter(|b| b.lock == i).collect();
+        println!(
+            "lock {i} at {:?} half {:?} {} s: {} bars {:?}",
+            l.pos,
+            l.dims,
+            l.secs,
+            bars.len(),
+            bars.iter()
+                .map(|b| (b.middle(), [0, 1, 2].map(|k| b.hi[k] - b.lo[k])))
+                .collect::<Vec<_>>()
+        );
+        assert!(bars.len() >= 3, "the bar stages of lock {i}");
+        assert_eq!(dc_botclient::gate::room_of(g, l.pos), Some(i), "the box lies in its room");
+        // BOT-256: from where an infected stands outside each bar, the claws find a point of the bar in reach
+        let reach = 70.0;
+        let mut found = 0;
+        for (k, b) in g.bars.iter().enumerate().filter(|(_, b)| b.lock == i) {
+            let s = dc_botclient::gate::Standing { bar: k, shift: [0.0; 3] };
+            let st = dc_botclient::gate::claw_stand(g, &s).expect("a stand");
+            let eye = [st[0], b.middle()[1], st[2]];
+            found += usize::from(dc_botclient::gate::claw_point(g, &s, eye, reach).is_some());
+        }
+        println!("lock {i}: {found} bars in the claws' reach from their stands");
+        assert!(found >= bars.len() * 3 / 4, "{found} of {}", bars.len());
+    }
+}
+
+/// BOT-273 / BOT-278: on Overdose a bot on the upper walk by the lift rooms jumps the pit across it (about 125 wide,
+/// 230 deep) to room 2's lock box with the knife in hand, from the walk and from the top of the stairs up to it, and
+/// back. Before, the grid had walks, drops and jumps up only: no way led over the pit (people jump it), and (BOT-274)
+/// the walk's lattice row ended 230 units short of the pit, where a kill volume in the wall came within the body's
+/// margin of the row on the 24-wide walk. At the bots' rifle speed (penalty 0.25) the jump lands the body's centre on
+/// the far rim and the grid's test with the follower's spread of take-offs and headings takes it neither way: the
+/// link is a knife gap jump (BOT-278), no way for a grid whose body cannot draw a knife.
+#[test]
+fn rom_overdose_bots_jump_the_pit_to_room_two_lock_box() {
+    let Some(r) = RomWorlds::from_env() else {
+        eprintln!("no CA_ROM: skipped");
+        return;
+    };
+    let room = room_world_open(&r, b"WORLDS/OVERDOSE.DAT");
+    let (spawn, stair_top) = ([-102.0f32, 104.0, 1275.0], [-415.0f32, 483.0, 261.0]);
+    // room 2's box is used from outside the car: the places within reach of it lie at z -672..-688 (the car's kill
+    // volume keeps the grid 32 units further off)
+    let box_side = [-1618.0f32, 482.0, -672.0];
+    let mut nav = room.grid();
+    assert!(nav.seed(spawn), "a node at the spawn point");
+    while nav.growing() && nav.probes < 4_000_000 {
+        nav.expand(2_000, None);
+    }
+    assert!(nav.has_knife_leaps(), "a knife gap jump");
+    let ends_at_box = |w: &[[f32; 3]]| {
+        let end = w[w.len() - 1];
+        flat(end, box_side) <= 72.0 && (end[1] - box_side[1]).abs() <= 30.0
+    };
+    // without the knife (an infected, a bot with no melee weapon) no way leads there
+    let way = nav.path(stair_top, box_side).unwrap_or_default();
+    assert!(way.is_empty() || !ends_at_box(&way), "a way without the knife: {way:?}");
+    nav.set_knife(true);
+    let way = nav.path(stair_top, box_side).expect("a way from the stair top");
+    assert!(ends_at_box(&way), "the way from the stair top ends at {:?}", way.last());
+    assert!(way.windows(2).any(|l| nav.knife_link(l[0], l[1])), "the way's leg over the pit is the knife's");
+    // the body walks it at the knife's speed (the walks here run at penalty 0), both ways
+    let near_box = [-1614.0f32, 482.0, -611.0];
+    let walk_side = [-1100.0f32, 483.0, -463.0];
+    // (the grid grown from the spawn first, as a session's is by the time it walks there: the gap jumps are tried
+    // once the walks are grown)
+    let knife_grid = || {
+        let mut g = room.grid();
+        assert!(g.seed(spawn));
+        while g.growing() && g.probes < 4_000_000 {
+            g.expand(2_000, None);
+        }
+        g.set_knife(true);
+        g
+    };
+    for (from, to, secs) in [(walk_side, near_box, 20), (stair_top, near_box, 40), (near_box, walk_side, 20)] {
+        let walk = room.walk(Some(knife_grid()), from, to, secs, |p| {
+            flat(p, to) <= 48.0 && (p[1] - to[1]).abs() <= 30.0
+        });
+        let (jumps, _) = LAST_JUMPS.with(|c| c.get());
+        eprintln!("from {from:?} to {to:?}: {walk:?}, {jumps} jumps");
+        assert!(walk.is_ok(), "from {from:?} to {to:?}: {walk:?}");
+        assert!(jumps >= 1, "from {from:?} to {to:?}: no jump");
+    }
+}
+
+
+/// The bots' body on Overdose's walks (spawn to the stair top, along the 24-wide walk by the lift rooms both ways,
+/// over the pit to room 2's box and back) is never inside the geometry for two samples in a row and spends little
+/// time at a wall. (BOT-274 moved lattice places off the lift rooms' kill volumes there; withdrawn: the walks were the
+/// same without it, and on the server's co-op AI grid a moved place put an AI into geometry.)
+#[test]
+fn rom_overdose_walks_stay_out_of_the_geometry() {
+    let Some(r) = RomWorlds::from_env() else {
+        eprintln!("no CA_ROM: skipped");
+        return;
+    };
+    let room = room_world_open(&r, b"WORLDS/OVERDOSE.DAT");
+    let spawn = [-102.0f32, 104.0, 1275.0];
+    let (stair_top, walk_side) = ([-415.0f32, 483.0, 261.0], [-1100.0f32, 483.0, -463.0]);
+    let near_box = [-1614.0f32, 482.0, -611.0];
+    let grown = || {
+        let mut g = room.grid();
+        assert!(g.seed(spawn));
+        while g.growing() && g.probes < 4_000_000 {
+            g.expand(2_000, None);
+        }
+        g.set_knife(true);
+        g
+    };
+    let mut failures = Vec::new();
+    for (from, to, secs) in [
+        (spawn, stair_top, 40),
+        (stair_top, walk_side, 30),
+        (walk_side, stair_top, 30),
+        (walk_side, near_box, 20),
+        (near_box, walk_side, 20),
+    ] {
+        let walk = room.walk(Some(grown()), from, to, secs, |p| {
+            flat(p, to) <= 48.0 && (p[1] - to[1]).abs() <= 30.0
+        });
+        let (inside, inside_max, wall) = LAST_WALL.with(|c| c.get());
+        eprintln!("{from:?} -> {to:?}: {walk:?}, {inside} samples inside ({inside_max} in a row), {wall} ms at a wall");
+        if walk.is_err() || inside_max >= 2 {
+            failures.push(format!("{from:?} -> {to:?}: {walk:?}, {inside_max} samples in a row inside"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+
+/// BOT-282: a grid grown as a session's is (a step's probes at a time between the body and its goal, the frontier never
+/// empty) gets the knife gap jump over Overdose's pit when its partial ways end at the rim: the way from the stair top
+/// then reaches room 2's box, which the use key reaches from there (BOT-283).
+#[test]
+fn rom_overdose_a_stepwise_grid_finds_the_pit_jump_to_room_two() {
+    let Some(r) = RomWorlds::from_env() else {
+        eprintln!("no CA_ROM: skipped");
+        return;
+    };
+    let room = room_world_open(&r, b"WORLDS/OVERDOSE.DAT");
+    let (stair_top, box_side) = ([-415.0f32, 483.0, 261.0], [-1618.0f32, 482.0, -672.0]);
+    let mut nav = room.grid();
+    nav.set_knife(true);
+    assert!(nav.seed(stair_top));
+    let mut end = stair_top;
+    let mut tried = 0;
+    for step in 0..400 {
+        nav.expand_between(dc_nav::follow::GROW_PROBES, stair_top, box_side);
+        if step % 10 == 9 {
+            end = nav.path(stair_top, box_side).and_then(|w| w.last().copied()).unwrap_or(end);
+            tried += nav.leap_near(&[end, box_side]);
+            if flat(end, box_side) <= 48.0 && (end[1] - box_side[1]).abs() <= 30.0 {
+                break;
+            }
+        }
+    }
+    eprintln!("{} nodes, growing {}, {tried} leap nodes, the way ends at {end:?}", nav.len(), nav.growing());
+    assert!(flat(end, box_side) <= 48.0 && (end[1] - box_side[1]).abs() <= 30.0, "{end:?}");
+}
+
+/// BOT-289: on Overdose the model under the catwalk (`worldmodel04`) stops two shots the bots had claimed: the server
+/// found it 496 units along a 543-unit shot and 337 along a 441-unit one (the second shot's end is a point on its
+/// line found again from the model, the claim gave its origin and lengths). The bot's shot line is a ray like the
+/// server's trace and finds the model at the same distance; the body sweep of the sight test (1 unit) passes it: the
+/// face met is a sloped face seen from below.
+#[test]
+fn rom_overdose_the_shot_line_meets_the_model_under_the_catwalk() {
+    let Some(r) = RomWorlds::from_env() else {
+        eprintln!("no CA_ROM: skipped");
+        return;
+    };
+    let listed = r.resolve(b"WORLDS/OVERDOSE.DAT").expect("the world");
+    let w = r.load(&listed).expect("loads");
+    let model = w.linked.iter().find(|l| l.name == b"worldmodel04").expect("the model");
+    let shots = [
+        ([-85.9f32, 147.1, 1165.6], [-484.2f32, 454.4, 961.6], 496.0f32),
+        ([-673.45, 215.97, 1221.19], [-446.18, 471.22, 942.48], 337.0),
+    ];
+    for (a, b, server) in shots {
+        let (va, vb) = (dc_sim::V3::from_array(a), dc_sim::V3::from_array(b));
+        let len = (vb - va).len();
+        for c in [&w.full, &w.collision] {
+            assert!(!dc_botclient::hunt::shot_clear(c.as_ref(), a, b), "{a:?}: the shot line meets the model");
+            let h = c.ray(va, vb).expect("a hit");
+            assert_eq!(h.model as usize, model.index);
+            assert!((h.t * len - server).abs() < 2.0, "{a:?}: at {} (the server's: {server})", h.t * len);
+            // (the body sweep passes the face: why the claims went out)
+            assert!(dc_botclient::hunt::line_clear(c.as_ref(), a, b));
+        }
+    }
 }

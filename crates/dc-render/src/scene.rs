@@ -278,6 +278,9 @@ pub struct SceneMesh {
     /// setting ([`world_two_sided`]). False for every ROM world.
     // DC-DEFAULT: MAP-118
     pub two_sided: bool,
+    /// The textures ([`SceneMesh::textures`] indices) that are the first texture of a drawn section and carry DTX
+    /// flag 0x1 ([`TextureTraits::hi`]: the alpha channel is a self-illumination mask).
+    pub self_lit_textures: std::collections::BTreeSet<u32>,
 }
 
 /// One world model of the scene: the name of its nested render world and the index range `[first_index,
@@ -509,6 +512,11 @@ impl Builder<'_> {
                 self.mesh.stats.sections_hidden += 1;
                 continue;
             };
+            if traits.hi {
+                if let Some(t) = tex0 {
+                    self.mesh.self_lit_textures.insert(t);
+                }
+            }
             // DeCombat: a blended world model cannot run the lightmap + multiply pair (the multiply would read
             // what is behind the model); its kind-4 / kind-9 sections take the vertex-lit recipe of their family
             // and its kind-2 sections are left out (OBSERVED: 1 + 1 such sections in the ROM, all other sections

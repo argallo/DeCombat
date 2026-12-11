@@ -72,6 +72,22 @@ pub(crate) const WORD_PAUSE: PropHash = ([0x62, 0x10, 0xc0, 0xbf, 0x05, 0x39, 0x
 pub(crate) const WORD_PLAY: PropHash = ([0xab, 0xa4, 0xcc, 0x9b, 0x8a, 0xf8, 0x2d, 0xf5], 4);
 pub(crate) const WORD_MOVETO: PropHash = ([0x8a, 0xa1, 0x9c, 0xf4, 0x44, 0xbb, 0x8f, 0x1d], 6);
 pub(crate) const WORD_FOV: PropHash = ([0x86, 0x4f, 0xa3, 0x6e, 0xe7, 0xf5, 0x48, 0xaa], 3);
+/// DSV-783: the global light's words (its bright scale, object bright scale, convert-to-ambient and inner colour; the
+/// same four properties DSV-40 reads from the object).
+pub(crate) const WORD_SUN_BRIGHT: PropHash = ([0xe0, 0xd3, 0xca, 0x72, 0x34, 0x68, 0x82, 0xc2], 11);
+pub(crate) const WORD_SUN_OBJECT_BRIGHT: PropHash =
+    ([0xe4, 0xa8, 0x8d, 0xcc, 0x2a, 0x1b, 0xe1, 0x29], 17);
+pub(crate) const WORD_SUN_TO_AMBIENT: PropHash =
+    ([0xbb, 0xd5, 0x2e, 0xbf, 0xca, 0x83, 0x06, 0x7f], 16);
+pub(crate) const WORD_SUN_INNER_COLOUR: PropHash =
+    ([0x54, 0xb0, 0xa2, 0x8a, 0x88, 0xe2, 0xc6, 0x84], 10);
+/// DSV-784: the world-settings object's fog words (its fog colour, near and far distance).
+pub(crate) const WORD_FOG_COLOUR: PropHash = ([0x03, 0xe6, 0xe6, 0xab, 0x06, 0x96, 0xba, 0xa3], 8);
+pub(crate) const WORD_FOG_NEAR: PropHash = ([0x3d, 0x83, 0x90, 0x3b, 0x0c, 0x91, 0x9f, 0xb7], 8);
+pub(crate) const WORD_FOG_FAR: PropHash = ([0xd6, 0x35, 0xd7, 0xa1, 0x57, 0xa2, 0xcf, 0x25], 7);
+/// DSV-785: the world-settings object's lightmap-factor word.
+pub(crate) const WORD_LIGHTMAP_FACTOR: PropHash =
+    ([0xe6, 0x56, 0x07, 0x25, 0x93, 0x3c, 0x3d, 0xad], 15);
 pub(crate) const WORD_HIDECHARACTER: PropHash =
     ([0xa9, 0xec, 0xae, 0xe9, 0x91, 0x57, 0xfe, 0xcb], 13);
 pub(crate) const WORD_ENABLE: PropHash = ([0xe9, 0x71, 0x66, 0xb5, 0x45, 0x00, 0xda, 0x3a], 6);
@@ -683,6 +699,18 @@ pub const EFFECTS_MAX: usize = 1024;
 // DC-DEFAULT: DSV-573 (proposed) 16 units, as the touched triggers (DSV-563)
 pub const ACTIVATE_MARGIN: f32 = 16.0;
 
+/// How far (units across, from the player's position to the box's sides) the use key reaches an activation box that
+/// starts on the use key: one body deep in front of the wall the box is set behind.
+// DC-DEFAULT: DSV-752 (proposed; amended by DSV-753: 128 -> 48, and the box's own height band) 48 units
+pub const USE_BOX_REACH: f32 = 48.0;
+
+/// The seed of a room's script network: the room's `rng_seed` with the per-room `salt` mixed in (DSV-763; a salt of 0,
+/// as with a given `-seed`, keeps the draws of the seed alone).
+// DC-DEFAULT: DSV-763 (proposed)
+pub fn script_seed(rng_seed: u64, salt: u64) -> u64 {
+    rng_seed ^ 0x9e37_79b9_7f4a_7c15 ^ salt
+}
+
 /// The run-time state of the mission objects and the variables of one room.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Network {
@@ -707,6 +735,14 @@ pub struct Network {
     pub round_counter: Option<Vec<u8>>,
     /// Statements the server takes but has nothing to send for (`pause` to an effect object, DSV-578).
     pub client_only: u32,
+    /// DSV-750: `msg` statements whose word no part of the server acts on ([`Taken::NotHandled`]).
+    pub not_handled: u32,
+    /// DSV-783: the global light's words of the run, in statement order: target, which property, its numbers (the
+    /// session applies them to the world's global light of that name).
+    pub sun: Vec<(Vec<u8>, SunWord, Vec<f32>)>,
+    /// DSV-784: the world-settings object's fog words of the run, in statement order: target, which value, its numbers
+    /// (the session applies them to the world-settings variables it sends a client at its world entry).
+    pub fog: Vec<(Vec<u8>, FogWord, Vec<f32>)>,
     /// What the run asks the clients to show, in statement order (DSV-579..DSV-582).
     pub cues: Vec<Cue>,
     /// The AI volumes the statements disabled (lower-case names; `enable` takes one back, DSV-582): server state for
@@ -753,15 +789,75 @@ pub enum Taken {
     AiVolume,
     /// `on` / `off` to a light group (DSV-683).
     Light,
+    /// DSV-783: one of the global light's words (bright scale, object bright scale, convert-to-ambient, inner colour).
+    Sun,
+    /// DSV-784: one of the world-settings object's fog words (fog colour, near, far).
+    Fog,
     /// `remove` / `hidden` to a model.
     ModelOff,
     /// `remove` to a trigger: it never fires again (DSV-690).
     Removed,
-    /// The doors' and triggers' words (`on`, `off`, `lock`, `unlock`, `trigger`, `visible`, `solid`) and any other
-    /// word: the target's kind decides who takes it (doors, rotating doors, triggers, models, kill volumes, ...).
+    /// The doors' and triggers' words (`on`, `off`, `lock`, `unlock`, `trigger`, `visible`, `solid`): the target's
+    /// kind decides who takes it (doors, rotating doors, triggers, models, kill volumes, ...).
     Object,
+    /// DSV-750: a word no part of the server acts on (`memorize` to a breakable, `fogcolor` to a volume, ...):
+    /// counted in [`Network::not_handled`], apart from the skipped forms.
+    NotHandled,
     /// A form the runner cannot read (no word, a cue without its argument).
     Unread,
+}
+
+/// DSV-783: which property of the global light a statement sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SunWord {
+    Bright,
+    ObjectBright,
+    ToAmbient,
+    InnerColour,
+}
+
+impl SunWord {
+    pub(crate) fn of(w: PropHash) -> Option<SunWord> {
+        match w {
+            WORD_SUN_BRIGHT => Some(SunWord::Bright),
+            WORD_SUN_OBJECT_BRIGHT => Some(SunWord::ObjectBright),
+            WORD_SUN_TO_AMBIENT => Some(SunWord::ToAmbient),
+            WORD_SUN_INNER_COLOUR => Some(SunWord::InnerColour),
+            _ => None,
+        }
+    }
+}
+
+/// DSV-784: which fog value of the world-settings object a statement sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FogWord {
+    Colour,
+    Near,
+    Far,
+    /// DSV-785: the lightmap factor (three components).
+    LightmapFactor,
+}
+
+impl FogWord {
+    pub(crate) fn of(w: PropHash) -> Option<FogWord> {
+        match w {
+            WORD_FOG_COLOUR => Some(FogWord::Colour),
+            WORD_FOG_NEAR => Some(FogWord::Near),
+            WORD_FOG_FAR => Some(FogWord::Far),
+            WORD_LIGHTMAP_FACTOR => Some(FogWord::LightmapFactor),
+            _ => None,
+        }
+    }
+
+    /// The world-settings variables (labels of `evars::WORLD_VARS`) the word sets, one per number.
+    pub fn labels(self) -> &'static [&'static str] {
+        match self {
+            FogWord::Colour => &["fog_r", "fog_g", "fog_b"],
+            FogWord::Near => &["fog_near_z"],
+            FogWord::Far => &["fog_far_z"],
+            FogWord::LightmapFactor => &[crate::evars::LIGHTMAP_FACTOR_LABEL],
+        }
+    }
 }
 
 /// One `msg` statement of a run, as [`Network::trace`] keeps it.
@@ -799,6 +895,8 @@ impl Network {
         self.switched.clear();
         self.cues.clear();
         self.ai_volumes_off.clear();
+        self.sun.clear();
+        self.fog.clear();
         self.lights_on = self.objects.lights.iter().map(|l| l.start_on).collect();
     }
 
@@ -992,6 +1090,24 @@ impl Network {
         (0..3).all(|k| (p[k] - a.pos[k]).abs() <= a.dims[k] + ACTIVATE_MARGIN)
     }
 
+    /// Whether a player at `p` works box `a`: in a room whose boxes start on the use key, within the use key's reach
+    /// of the box ([`USE_BOX_REACH`] across from the box's sides, at the box's own height); else standing in it
+    /// ([`ACTIVATE_MARGIN`]).
+    fn works(&self, a: &ActivateInfo, p: [f32; 3]) -> bool {
+        if !self.use_start {
+            return Self::inside(a, p);
+        }
+        // DC-DEFAULT: DSV-753 (proposed) the height as for a box worked by standing in it (no floor above or below)
+        if (p[1] - a.pos[1]).abs() > a.dims[1] + ACTIVATE_MARGIN {
+            return false;
+        }
+        let d2: f32 = [0, 2]
+            .iter()
+            .map(|&k| ((p[k] - a.pos[k]).abs() - a.dims[k]).max(0.0).powi(2))
+            .sum();
+        d2 <= USE_BOX_REACH * USE_BOX_REACH
+    }
+
     /// One step of the activation boxes with the living players `(pid, position)`: an unlocked box with activations
     /// left that a player stands in starts its work (the work command runs); the worker who left the box, died or
     /// was locked out gives up (the release command runs); one who stayed for the box's time completes it (the
@@ -1015,7 +1131,7 @@ impl Network {
                 // DC-DEFAULT: DSV-740 (proposed) a box that starts on the use key starts for a player who pressed it
                 // inside the box
                 if let Some((p, _)) = players.iter().find(|(p, at)| {
-                    Self::inside(a, *at) && may(*p) && (!self.use_start || pressed.contains(p))
+                    self.works(a, *at) && may(*p) && (!self.use_start || pressed.contains(p))
                 }) {
                     self.working[i] = Some((*p, now));
                     let c = a.work.clone();
@@ -1025,7 +1141,7 @@ impl Network {
             };
             let here = players
                 .iter()
-                .any(|(p, at)| *p == pid && Self::inside(a, *at));
+                .any(|(p, at)| *p == pid && self.works(a, *at));
             if !here || self.activate_locked[i] {
                 self.working[i] = None;
                 let c = a.release.clone();
@@ -1136,6 +1252,64 @@ mod tests {
     }
 
     #[test]
+    fn rooms_without_a_seed_draw_apart_and_a_seeded_room_repeats() {
+        // DSV-763: the first `Rand3` of a room (Desert Thunder's laptop) is the network's first draw of 3
+        let first = |salt: u64| {
+            Network::new(
+                MissionObjects::default(),
+                script_seed(0x0DEC_0BA7_5EED, salt),
+            )
+            .draw(3)
+        };
+        // rooms the lobby starts: other ports, other start times, no `-seed`
+        let picks: Vec<usize> = (0..24u16)
+            .map(|i| {
+                first(crate::cli::room_salt(
+                    false,
+                    27900 + i,
+                    1_765_000_000_000_000_000 + u128::from(i) * 7_919,
+                ))
+            })
+            .collect();
+        for k in 0..3 {
+            assert!(
+                picks.contains(&k),
+                "every laptop comes up over 24 rooms: {picks:?}"
+            );
+        }
+        // the same port a second later draws its own sequence too
+        let a: Vec<usize> = {
+            let mut n = Network::new(
+                MissionObjects::default(),
+                script_seed(1, crate::cli::room_salt(false, 27900, 1)),
+            );
+            (0..16).map(|_| n.draw(3)).collect()
+        };
+        let b: Vec<usize> = {
+            let salt = crate::cli::room_salt(false, 27900, 1_000_000_001);
+            let mut n = Network::new(MissionObjects::default(), script_seed(1, salt));
+            (0..16).map(|_| n.draw(3)).collect()
+        };
+        assert_ne!(a, b);
+        // a given `-seed`: no salt, the seed's own draws, the same in every room and every run
+        assert_eq!(crate::cli::room_salt(true, 27900, 123), 0);
+        assert_eq!(crate::cli::room_salt(true, 27901, 456), 0);
+        let seeded = |seed: u64| {
+            let mut n = Network::new(
+                MissionObjects::default(),
+                script_seed(seed, crate::cli::room_salt(true, 0, 9)),
+            );
+            (0..16).map(|_| n.draw(3)).collect::<Vec<usize>>()
+        };
+        assert_eq!(seeded(42), seeded(42));
+        assert_eq!(
+            script_seed(42, 0),
+            42 ^ 0x9e37_79b9_7f4a_7c15,
+            "a seeded room keeps the seed of today"
+        );
+    }
+
+    #[test]
     fn sign_joiners_read_as_and_or() {
         // DSV-643: the mission world's `&&` conditions gate its later spawns
         let mut n = Network::new(MissionObjects::default(), 7);
@@ -1192,6 +1366,47 @@ mod tests {
         assert!(
             off.queued.is_empty() && off.working[0].is_none(),
             "a box left out"
+        );
+    }
+
+    /// DSV-752: a box that starts on the use key is worked from within the use key's reach of its sides (a lock box
+    /// set behind its wall, as Overdose's second lock), not only from inside it; a box worked by standing in it keeps
+    /// its margin.
+    #[test]
+    fn a_use_key_box_is_worked_from_the_use_reach() {
+        let objects = MissionObjects {
+            activates: vec![ActivateInfo {
+                name: b"Box".to_vec(),
+                dims: [36.0, 50.0, 24.0],
+                secs: 1.0,
+                activate: b"a".to_vec(),
+                ..ActivateInfo::default()
+            }],
+            ..MissionObjects::default()
+        };
+        // the near side 24 + 40 away (behind a wall face), and too far
+        let near = [0.0, 0.0, 64.0];
+        let far = [0.0, 0.0, 24.0 + USE_BOX_REACH + 1.0];
+        // DSV-753: a floor below the box, within the reach across
+        let below = [0.0, -(50.0 + ACTIVATE_MARGIN + 1.0), 30.0];
+        let mut n = Network::new(objects.clone(), 1);
+        n.use_start = true;
+        n.pressed = vec![1];
+        n.activate_tick(&[(1, far)], 0);
+        assert!(n.working[0].is_none(), "out of reach");
+        n.pressed = vec![1];
+        n.activate_tick(&[(1, below)], 0);
+        assert!(n.working[0].is_none(), "another floor");
+        n.pressed = vec![1];
+        n.activate_tick(&[(1, near)], 0);
+        assert_eq!(n.working[0].map(|w| w.0), Some(1), "pressed within reach");
+        n.activate_tick(&[(1, near)], 1000);
+        assert_eq!(n.queued, [b"a".to_vec()], "held there for the box's time");
+        let mut stand = Network::new(objects, 1);
+        stand.activate_tick(&[(1, near)], 0);
+        assert!(
+            stand.working[0].is_none(),
+            "a standing box needs the player in it"
         );
     }
 

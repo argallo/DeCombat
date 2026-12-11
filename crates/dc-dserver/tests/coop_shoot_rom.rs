@@ -151,6 +151,8 @@ struct Shot {
     kill_points: Vec<u32>,
     kill_allowed: Vec<u32>,
     refusals: Vec<String>,
+    /// The shooter's kills in the shooter's own roster record (0x6b) after the kill (DSV-762).
+    roster_kills: Option<i16>,
 }
 
 /// One human joins the room, stands (for the round world, at the start, so round 1 begins), waits for an AI that
@@ -284,6 +286,7 @@ fn shoot_one(rom: &std::path::Path, key: &str, w: &WorldInfo, goal: u32) -> Shot
             now += 10;
         }
         out.banners = p.client.seen.multi_kill_banners.clone();
+        out.roster_kills = p.client.seen.roster.get(&pid).map(|r| r.kills);
         out.kill_points = p.client.seen.coop_points.iter().map(|c| c.3).collect();
         out.kill_allowed = first_kill_values(rom, key, &w.announce, goal);
         out.flags_at_death = p.client.seen.objects.get(&obj).and_then(|o| o.flags);
@@ -314,6 +317,12 @@ fn check(name: &str, s: &Shot) {
     );
     assert!(s.died, "{name}: the AI never died: {s:?}");
     assert!(s.kills >= 1, "{name}: the kill was not counted");
+    // DSV-762: the 0x6b refresh after the kill carries it in the record's kill column (the co-op board's)
+    assert_eq!(
+        s.roster_kills,
+        Some(1),
+        "{name}: the shooter's 0x6b record counts the AI kill"
+    );
     // DSV-605: the first kill pays the kill (or head kill) and the lethal hit's zone points, no chain bonus; on the
     // ROM's Cabin Fever row (factor 0.6) a body kill is 24 + 9
     assert!(

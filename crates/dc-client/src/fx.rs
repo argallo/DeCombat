@@ -556,6 +556,9 @@ pub enum Blend {
     Additive,
     /// Frame colour times source colour.
     Multiply,
+    /// Source colour added at full strength, whatever its alpha (ONE / ONE: the trails, [`crate::fxtrail`]).
+    // SPEC: RENDER_2009.md §12.3 (blend 1)
+    AddOne,
 }
 
 impl Blend {
@@ -723,7 +726,9 @@ pub enum KeyKind {
     Model(crate::fxkeys::ModelKey),
     /// A wave played once at the key's start ([`crate::fxkeys`]).
     Sound(crate::fxkeys::SoundKey),
-    /// Any other type (trail, lightning, ...): skipped.
+    /// A ribbon behind the key's place ([`crate::fxtrail`]).
+    Trail(crate::fxtrail::TrailKey),
+    /// Any other type (lightning, ...): skipped.
     Other,
 }
 
@@ -898,6 +903,9 @@ impl EffectKey {
                     .map_or(KeyKind::Other, KeyKind::Model),
                 FxType::Sound => crate::fxkeys::SoundKey::of(&k.properties)
                     .map_or(KeyKind::Other, KeyKind::Sound),
+                // fireteam-client10: the trail keys (FMT_SPR_LTC_FX §6.4)
+                FxType::Trail => crate::fxtrail::TrailKey::of(&k.properties)
+                    .map_or(KeyKind::Other, KeyKind::Trail),
                 _ => KeyKind::Other,
             };
         Some(EffectKey {
@@ -1355,6 +1363,26 @@ pub struct Quad {
 pub struct FxDraw {
     pub world: Vec<Quad>,
     pub view: Vec<Quad>,
+    /// Trail triangles ([`crate::fxtrail`]): world space and eye space.
+    pub world_strips: Vec<Strip>,
+    pub view_strips: Vec<Strip>,
+}
+
+/// The triangles of one trail key in one frame (six corners per neighbouring pair of points).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Strip {
+    pub corners: Vec<crate::fxtrail::Corner>,
+    pub texture: Option<String>,
+    pub blend: Blend,
+    pub depth_test: bool,
+}
+
+impl Strip {
+    /// The middle of its corners (the back-to-front order of the effect pass).
+    pub fn centre(&self) -> Vec3 {
+        let n = self.corners.len().max(1) as f32;
+        self.corners.iter().map(|c| c.pos).sum::<Vec3>() / n
+    }
 }
 
 /// Counters for reports and tests.
@@ -1407,6 +1435,8 @@ struct LiveFx {
     motion: crate::fxkeys::GroupMotion,
     /// w2-fx: the placed-effect object that owns the group (its value and lower-case group name).
     owner: Option<Owner>,
+    /// fireteam-client10: the running trail of each trail key (`None` until the key starts).
+    trails: Vec<Option<crate::fxtrail::Trail>>,
 }
 
 /// The placed-effect object of a live group (w2-fx).
@@ -1514,6 +1544,9 @@ pub struct FxRunner {
     /// CLI-1591: the drawn third-person weapon's muzzle socket (world transform) of each remote shooter this frame,
     /// by object id; a remote shot's muzzle group and tracer start there instead of at the record position.
     pub remote_muzzle: BTreeMap<u16, Mat4>,
+    /// fireteam-client10: the sockets and nodes of the placed effect models this frame, by model key id
+    /// ([`FxRunner::set_model_points`]).
+    model_points: HashMap<u64, ModelPoints>,
     live: Vec<LiveFx>,
     tracers: Vec<Tracer>,
     marks: Vec<MarkFx>,
@@ -1547,6 +1580,7 @@ impl FxRunner {
             library,
             textures,
             remote_muzzle: BTreeMap::new(),
+            model_points: HashMap::new(),
             live: Vec::new(),
             tracers: Vec::new(),
             marks: Vec::new(),
@@ -1557,6 +1591,37 @@ impl FxRunner {
             thrown_started: Default::default(),
             stats: FxStats::default(),
         }
+    }
+
+    /// fireteam-client10: the world places of the effect models' sockets and nodes in this frame's pose
+    /// ([`crate::fxmodels::FxModelSet::points`]); the keys placed at a socket or node of a linked model key sit there.
+    pub fn set_model_points(&mut self, points: HashMap<u64, ModelPoints>) {
+        self.model_points = points;
+    }
+
+    /// The world place of key `ki` when it is placed at a socket or node of the model key it links to and that
+    /// model is drawn this frame.
+    // DC-DEFAULT: CLI-1985 (proposed) a sprite or trail key whose update position is 3 (node) or 4 (socket) and that
+    // links to a model key sits at the named node / socket of that model in its pose this frame, plus its offset; the
+    // 2009 module's tracking of a node or socket was not traced (UNPROVEN); a particle key keeps its place (its
+    // emission history), a key without a drawn model too
+    fn model_point(&self, l: &LiveFx, ki: usize, off_rot: Quat) -> Option<Vec3> {
+        let k = l.group.keys.get(ki)?;
+        let name = k.attach?;
+        let link = k.link?;
+        let pki = l
+            .group
+            .keys
+            .iter()
+            .position(|o| o.id == link && matches!(o.kind, KeyKind::Model(_)))?;
+        let pts = self.model_points.get(&model_key_id(l.seed, pki))?;
+        let list = match k.place {
+            Place::Socket => &pts.sockets,
+            Place::Node => &pts.nodes,
+            _ => return None,
+        };
+        let p = list.iter().find(|(n, _)| *n == name)?.1;
+        Some(p + off_rot * Vec3::from(k.offset))
     }
 
     /// The runner of the user's ROM (`None`: empty tables, nothing is drawn).
@@ -1738,6 +1803,8 @@ impl FxRunner {
         for k in &group.keys {
             let tail = match &k.kind {
                 KeyKind::Particles(p) => p.life.0.max(p.life.1),
+                // a trail's points outlive its key by their life (and one clock step to clear)
+                KeyKind::Trail(tk) => tk.point_life.max(0.0) + 2.0 / crate::fxtrail::TRAIL_HZ,
                 _ => 0.0,
             };
             life = life.max((k.end + tail) as f64);
@@ -1756,6 +1823,7 @@ impl FxRunner {
             life,
             motion,
             owner: None,
+            trails: vec![None; n],
         });
         self.stats.groups_started += 1;
     }
@@ -2299,8 +2367,11 @@ impl FxRunner {
         let right = camera.rot * Vec3::X;
         let up = camera.rot * Vec3::Y;
         let mut out = FxDraw::default();
-        let live = std::mem::take(&mut self.live);
-        for l in &live {
+        let mut live = std::mem::take(&mut self.live);
+        let world_view = camera.view();
+        for l in &mut live {
+            let mut trails = std::mem::take(&mut l.trails);
+            let mut strips = Vec::new();
             if l.view {
                 let Some(sock) = view_socket else {
                     continue;
@@ -2321,10 +2392,24 @@ impl FxRunner {
                     Vec3::X,
                     Vec3::Y,
                     &mut out.view,
+                    (&mut trails, Mat4::IDENTITY, &mut strips),
                 );
+                out.view_strips.append(&mut strips);
             } else {
-                self.draw_group(l, l.pos, l.rot, l.rot, now, right, up, &mut out.world);
+                self.draw_group(
+                    l,
+                    l.pos,
+                    l.rot,
+                    l.rot,
+                    now,
+                    right,
+                    up,
+                    &mut out.world,
+                    (&mut trails, world_view, &mut strips),
+                );
+                out.world_strips.append(&mut strips);
             }
+            l.trails = trails;
         }
         self.live = live;
         for t in &self.tracers {
@@ -2395,12 +2480,18 @@ impl FxRunner {
         right: Vec3,
         up: Vec3,
         out: &mut Vec<Quad>,
+        (trails, view_m, strips): TrailOut<'_>,
     ) {
         let t = (now - l.t0) as f32;
         let views = key_views(&l.group);
         for (ki, k) in l.group.keys.iter().enumerate() {
-            // client-destructfx: a linked key sits on its parent (an anchor moves), see crate::fxkeys
-            let kpos = l.motion.key_pos(&views, ki, t, pos, off_rot);
+            // client-destructfx: a linked key sits on its parent (an anchor moves), see crate::fxkeys; fireteam-client10:
+            // or on its model's socket / node
+            let kpos = match (&k.kind, l.view) {
+                (KeyKind::Sprite(_) | KeyKind::Trail(_), false) => self.model_point(l, ki, off_rot),
+                _ => None,
+            }
+            .unwrap_or_else(|| l.motion.key_pos(&views, ki, t, pos, off_rot));
             match &k.kind {
                 KeyKind::Particles(p) => {
                     let emit = |te: f32| l.motion.key_pos(&views, ki, te, pos, off_rot);
@@ -2442,6 +2533,33 @@ impl FxRunner {
                         texture: Some(frame),
                         blend: s.blend,
                         depth_test: !s.no_depth,
+                    });
+                }
+                KeyKind::Trail(tk) => {
+                    if t < k.start {
+                        continue;
+                    }
+                    let Some(slot) = trails.get_mut(ki) else {
+                        continue;
+                    };
+                    // the first point at the key's place when it starts (clientfx+0x22c90); a finished trail stays
+                    // finished (the key does not start again)
+                    let tr = slot.get_or_insert_with(|| crate::fxtrail::Trail::new(kpos));
+                    tr.advance(tk, t - k.start, kpos, rot, t > k.end);
+                    let corners = tr.corners(tk, &k.colours, view_m);
+                    if corners.is_empty() {
+                        continue;
+                    }
+                    let texture = tk
+                        .image
+                        .as_deref()
+                        .and_then(|p| self.textures.frame(p, ((t - k.start) * 1000.0) as u32));
+                    strips.push(Strip {
+                        corners,
+                        texture,
+                        blend: crate::fxtrail::blend_of(tk.mix),
+                        // EVIDENCE: clientfx+0x227e0 (depth mode 1: tested, not written)
+                        depth_test: true,
                     });
                 }
                 _ => {}
@@ -2557,6 +2675,14 @@ impl FxRunner {
         }
     }
 }
+
+/// What a group's draw needs for its trail keys: their running trails, the space-to-camera matrix and the triangles
+/// out.
+type TrailOut<'a> = (
+    &'a mut Vec<Option<crate::fxtrail::Trail>>,
+    Mat4,
+    &'a mut Vec<Strip>,
+);
 
 /// A one-shot positional sound at `pos` with outer radius `radius`, in the sound director's server-sound form;
 /// `bullet`: a bullet's impact (its own voice group, CLI-1961), not a blast.
@@ -2726,7 +2852,7 @@ pub fn fx_fogged(
 ) -> [f32; 3] {
     let keep = fog.map_or(1.0, |f| f.factor(depth));
     let toward = match (blend, fog) {
-        (Blend::Additive, _) | (_, None) => [0.0; 3],
+        (Blend::Additive | Blend::AddOne, _) | (_, None) => [0.0; 3],
         (Blend::Multiply, _) => [1.0; 3],
         (Blend::Alpha, Some(f)) => f.colour.map(|v| (v / 255.0).clamp(0.0, 1.0)),
     };
@@ -2752,12 +2878,15 @@ pub struct FxPass {
     pipelines: HashMap<(Blend, bool), wgpu::RenderPipeline>,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// fireteam-client10: the trails' sampler (U and V repeat: a trail's U runs past 1).
+    wrap_sampler: wgpu::Sampler,
     world_uniform: wgpu::Buffer,
     view_uniform: wgpu::Buffer,
     world_group: wgpu::BindGroup,
     view_group: wgpu::BindGroup,
     white: wgpu::BindGroup,
-    textures: HashMap<String, Option<wgpu::BindGroup>>,
+    /// Per image: its group with the clamping sampler and with the repeating one.
+    textures: HashMap<String, Option<[wgpu::BindGroup; 2]>>,
     vertices: wgpu::Buffer,
     capacity: usize,
     /// CLI-1593: samples per pixel of the frame target the pipelines draw into (the world renderer's count; 1 off).
@@ -2782,6 +2911,18 @@ fn blend_state(b: Blend) -> wgpu::BlendState {
         Blend::Additive => wgpu::BlendState {
             color: BlendComponent {
                 src_factor: F::SrcAlpha,
+                dst_factor: F::One,
+                operation: O::Add,
+            },
+            alpha: BlendComponent {
+                src_factor: F::Zero,
+                dst_factor: F::One,
+                operation: O::Add,
+            },
+        },
+        Blend::AddOne => wgpu::BlendState {
+            color: BlendComponent {
+                src_factor: F::One,
                 dst_factor: F::One,
                 operation: O::Add,
             },
@@ -2894,7 +3035,12 @@ impl FxPass {
             attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4],
         };
         let mut pipelines = HashMap::new();
-        for b in [Blend::Alpha, Blend::Additive, Blend::Multiply] {
+        for b in [
+            Blend::Alpha,
+            Blend::Additive,
+            Blend::Multiply,
+            Blend::AddOne,
+        ] {
             for test in [true, false] {
                 let p = dc_render::render_pipeline(
                     device,
@@ -2911,7 +3057,7 @@ impl FxPass {
                             module: &module,
                             entry_point: Some(match b {
                                 Blend::Alpha => "fs_fx",
-                                Blend::Additive => "fs_fx_add",
+                                Blend::Additive | Blend::AddOne => "fs_fx_add",
                                 Blend::Multiply => "fs_fx_mul",
                             }),
                             compilation_options: Default::default(),
@@ -2953,6 +3099,21 @@ impl FxPass {
                 ..Default::default()
             },
         );
+        // SPEC: FMT_SPR_LTC_FX.md §6.4.5 (texture addressing; PLAUSIBLE, see there)
+        // EVIDENCE: engine+0x26e20, engine+0x30220; DISASM: engine+0x2fd37, engine+0x2f140
+        // DC-DEFAULT: CLI-1983 (proposed) a trail's image repeats along U, which grows by distance / half-width; V spans
+        // 0..1 across the ribbon, so its mode does not show
+        let wrap_sampler = dc_render::sampler(
+            device,
+            &wgpu::SamplerDescriptor {
+                label: Some("fx trail sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            },
+        );
         let white_tex = dc_render::perf::texture_with_data(
             device,
             &ctx.queue,
@@ -2981,6 +3142,7 @@ impl FxPass {
             capacity,
             tex_layout,
             sampler,
+            wrap_sampler,
             world_uniform,
             view_uniform,
             world_group,
@@ -3040,6 +3202,8 @@ impl FxPass {
     ) -> bool {
         if !self.textures.contains_key(path) {
             dc_render::perf::add(dc_render::perf::Counter::TextureLoads, 1);
+            // DC-DEFAULT: CLI-2012 (proposed) effect textures, trails' included, upload their top level only and sample
+            // without a mip filter (the 2009 draw's filtering of these is not traced)
             let g = store.image(path).and_then(|img| {
                 let (w, h) = (img.width.max(1), img.height.max(1));
                 let px = img.levels.first()?.get(..(w * h * 4) as usize)?;
@@ -3063,12 +3227,8 @@ impl FxPass {
                     wgpu::util::TextureDataOrder::LayerMajor,
                     px,
                 );
-                Some(Self::tex_group(
-                    &ctx.device,
-                    &self.tex_layout,
-                    &self.sampler,
-                    &tex,
-                ))
+                Some([&self.sampler, &self.wrap_sampler]
+                    .map(|smp| Self::tex_group(&ctx.device, &self.tex_layout, smp, &tex)))
             });
             self.textures.insert(path.to_string(), g);
         }
@@ -3108,49 +3268,68 @@ impl FxPass {
     ) {
         self.last_drawn = 0;
         let (w, h) = target.size;
-        if (draw.world.is_empty() && draw.view.is_empty()) || w == 0 || h == 0 {
+        let nothing = draw.world.is_empty()
+            && draw.view.is_empty()
+            && draw.world_strips.is_empty()
+            && draw.view_strips.is_empty();
+        if nothing || w == 0 || h == 0 {
             if w != 0 && h != 0 {
                 target.encode_resolve_only(encoder);
             }
             return;
         }
-        // world quads back to front, eye quads after them
-        let mut world: Vec<&Quad> = draw
+        // world quads and trails back to front, eye ones after them
+        let ok_quad = |q: &&Quad| q.centre.is_finite() && q.u.is_finite() && q.v.is_finite();
+        let ok_strip = |t: &&Strip| t.corners.iter().all(|c| c.pos.is_finite());
+        let mut world: Vec<Prim<'_>> = draw
             .world
             .iter()
-            .filter(|q| q.centre.is_finite() && q.u.is_finite() && q.v.is_finite())
+            .filter(ok_quad)
+            .map(Prim::Quad)
+            .chain(draw.world_strips.iter().filter(ok_strip).map(Prim::Strip))
             .collect();
         // SPEC: RENDER_2009.md §8.1 (objects that ignore depth are drawn last, with Z off)
         world.sort_by(|a, b| {
-            a.depth_test.cmp(&b.depth_test).reverse().then(
-                b.centre
+            a.depth_test().cmp(&b.depth_test()).reverse().then(
+                b.centre()
                     .distance_squared(camera.pos)
-                    .total_cmp(&a.centre.distance_squared(camera.pos)),
+                    .total_cmp(&a.centre().distance_squared(camera.pos)),
             )
         });
-        let view: Vec<&Quad> = draw
+        let view: Vec<Prim<'_>> = draw
             .view
             .iter()
-            .filter(|q| q.centre.is_finite() && q.u.is_finite() && q.v.is_finite())
+            .filter(ok_quad)
+            .map(Prim::Quad)
+            .chain(draw.view_strips.iter().filter(ok_strip).map(Prim::Strip))
             .collect();
         let mut verts = Vec::with_capacity((world.len() + view.len()) * 6);
-        let mut batches: Vec<(bool, Blend, bool, Option<String>, u32, u32)> = Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
         for (space, list) in [(false, &world), (true, &view)] {
             for q in list.iter() {
-                let tex = match q.texture.as_deref() {
-                    Some(p) if self.texture(ctx, store, p) => Some(p.to_string()),
+                let tex = match q.texture() {
+                    Some(p) if self.texture(ctx, store, p) => {
+                        Some((p.to_string(), matches!(q, Prim::Strip(_))))
+                    }
                     Some(_) => continue,
                     None => None,
                 };
                 let first = verts.len() as u32;
-                Self::quad_vertices(q, &mut verts);
+                match q {
+                    Prim::Quad(q) => Self::quad_vertices(q, &mut verts),
+                    Prim::Strip(t) => verts.extend(t.corners.iter().map(|c| FxVertex {
+                        pos: c.pos.to_array(),
+                        uv: c.uv,
+                        colour: c.colour,
+                    })),
+                }
+                let count = verts.len() as u32 - first;
+                let (blend, test) = (q.blend(), q.depth_test());
                 match batches.last_mut() {
-                    Some(b)
-                        if b.0 == space && b.1 == q.blend && b.2 == q.depth_test && b.3 == tex =>
-                    {
-                        b.5 += 6
+                    Some(b) if b.0 == space && b.1 == blend && b.2 == test && b.3 == tex => {
+                        b.5 += count
                     }
-                    _ => batches.push((space, q.blend, q.depth_test, tex, first, 6)),
+                    _ => batches.push((space, blend, test, tex, first, count)),
                 }
             }
         }
@@ -3158,7 +3337,7 @@ impl FxPass {
             target.encode_resolve_only(encoder);
             return;
         }
-        let quads = verts.len() / 6;
+        let quads = verts.len().div_ceil(6);
         crate::prof::FX_QUADS.fetch_add(quads as u64, std::sync::atomic::Ordering::Relaxed);
         if quads > self.capacity {
             self.capacity = quads.next_power_of_two();
@@ -3229,8 +3408,13 @@ impl FxPass {
                 set_pipe = Some(p);
             }
             let g = tex
-                .as_deref()
-                .and_then(|t| self.textures.get(t).and_then(|g| g.as_ref()))
+                .as_ref()
+                .and_then(|(t, wrap)| {
+                    self.textures
+                        .get(t)
+                        .and_then(|g| g.as_ref())
+                        .map(|g| &g[*wrap as usize])
+                })
                 .unwrap_or(&self.white);
             if !set_tex.is_some_and(|q| std::ptr::eq(q, g)) {
                 pass.set_bind_group(1, g, &[]);
@@ -3240,6 +3424,43 @@ impl FxPass {
             dc_render::perf::add(dc_render::perf::Counter::ClientDraws, 1);
         }
         self.last_drawn = quads;
+    }
+}
+
+/// One draw of the effect pass: eye space, blend, depth test, image (with "repeats", the trails' sampler), first
+/// vertex, vertex count.
+type Batch = (bool, Blend, bool, Option<(String, bool)>, u32, u32);
+
+/// One thing the effect pass draws: a quad or a trail's triangles.
+enum Prim<'a> {
+    Quad(&'a Quad),
+    Strip(&'a Strip),
+}
+
+impl Prim<'_> {
+    fn centre(&self) -> Vec3 {
+        match self {
+            Prim::Quad(q) => q.centre,
+            Prim::Strip(t) => t.centre(),
+        }
+    }
+    fn depth_test(&self) -> bool {
+        match self {
+            Prim::Quad(q) => q.depth_test,
+            Prim::Strip(t) => t.depth_test,
+        }
+    }
+    fn blend(&self) -> Blend {
+        match self {
+            Prim::Quad(q) => q.blend,
+            Prim::Strip(t) => t.blend,
+        }
+    }
+    fn texture(&self) -> Option<&str> {
+        match self {
+            Prim::Quad(q) => q.texture.as_deref(),
+            Prim::Strip(t) => t.texture.as_deref(),
+        }
     }
 }
 
@@ -3531,7 +3752,7 @@ impl FxRunner {
                     continue;
                 }
                 out.push(crate::fxkeys::FxModel {
-                    id: l.seed.rotate_left(12) ^ ki as u64,
+                    id: model_key_id(l.seed, ki),
                     model: crate::world::ModelRef {
                         model: m.model.clone(),
                         textures: m.skins.clone(),
@@ -3548,6 +3769,18 @@ impl FxRunner {
         self.stats.fx_models_max = self.stats.fx_models_max.max(out.len());
         out
     }
+}
+
+/// The id of the drawn model of model key `ki` of a running group ([`FxRunner::models_at`]).
+fn model_key_id(seed: u64, ki: usize) -> u64 {
+    seed.rotate_left(12) ^ ki as u64
+}
+
+/// The world places of one effect model's sockets and nodes (by lower-case name key) in this frame's pose.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelPoints {
+    pub sockets: Vec<(NameKey, Vec3)>,
+    pub nodes: Vec<(NameKey, Vec3)>,
 }
 
 /// The one-shot positional cue of a sound key.
@@ -4171,6 +4404,60 @@ mod tests {
                 1.0,
             )
         }
+    }
+
+    /// fireteam-client10 (CLI-1985): a trail key placed at a socket of the model key it links to sits on that socket
+    /// in the model's pose this frame; without the model's points it keeps its own place.
+    #[test]
+    fn a_socket_placed_trail_rides_on_its_models_socket() {
+        let model = EffectKey {
+            id: 0,
+            ..key(
+                KeyKind::Model(crate::fxkeys::ModelKey {
+                    model: "m.ltb".into(),
+                    skins: Vec::new(),
+                    styles: Vec::new(),
+                    anim: Default::default(),
+                }),
+                0.0,
+                2.0,
+            )
+        };
+        let nozzle = name_key(b"nozzle");
+        let trail = EffectKey {
+            place: Place::Socket,
+            attach: Some(nozzle),
+            offset: [0.0; 3],
+            id: 1,
+            link: Some(0),
+            ..key(KeyKind::Trail(crate::fxtrail::tests::key()), 0.0, 2.0)
+        };
+        let mut r = runner_with("jet", 2.0, vec![model, trail]);
+        assert!(r.start_group("jet", Vec3::ZERO, Quat::IDENTITY, false, 0.0));
+        let id = r.models_at(0)[0].id;
+        let cam = dc_render::Camera::looking(Vec3::new(0.0, 0.0, -500.0), 0.0, 0.0, 1.5, 1.2);
+        // the model's socket moves 300 units along x in 0.5 s: the ribbon follows it
+        let mut last = FxDraw::default();
+        for ms in (0..=500u32).step_by(16) {
+            let at = Vec3::new(0.6 * ms as f32, 50.0, 0.0);
+            let pts = ModelPoints {
+                sockets: vec![(nozzle, at)],
+                nodes: Vec::new(),
+            };
+            r.set_model_points(HashMap::from([(id, pts)]));
+            last = r.draw(ms, &cam, None);
+        }
+        let c = &last.world_strips[0].corners;
+        let xs: Vec<f32> = c.iter().map(|c| c.pos.x).collect();
+        assert!(xs.iter().any(|&x| x > 250.0), "{xs:?}");
+        assert!(c.iter().all(|c| (c.pos.y - 50.0).abs() < 15.0), "{c:?}");
+        // no points this frame: the key's own place (the group's, plus its offset of zero)
+        r.set_model_points(HashMap::new());
+        // CLI-2014: the steps between two frames go from the last frame's place to this one's
+        r.draw(516, &cam, None);
+        let d = r.draw(550, &cam, None);
+        let near = |c: &crate::fxtrail::Corner| c.pos.x.abs() < 15.0;
+        assert!(d.world_strips[0].corners.iter().any(near));
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub struct Offscreen {
     /// CLI-1095: every render is read back, also in profile mode (the menu's character view needs its pixels; the
     /// profiler's in-flight path hands back an empty image unless `DC_PROF_READBACK` is set).
     pub always_read: bool,
+    /// The next render is read back also in profile mode: a shot was asked for that frame ([`Offscreen::read_next`]).
+    read_once: std::cell::Cell<bool>,
     /// Persistent read-back buffer (rows padded to the copy alignment).
     readback: wgpu::Buffer,
     padded_row: u32,
@@ -90,6 +92,7 @@ impl Offscreen {
             format,
             ramp: None,
             always_read: false,
+            read_once: Default::default(),
             inflight: Default::default(),
             readback,
             padded_row,
@@ -321,7 +324,7 @@ impl Offscreen {
         let idx = ctx.queue.submit([cmd]);
         dc_render::perf::gpu_frame_submitted();
         laps.lap(PS::Submit);
-        if !crate::prof::on() || self.always_read {
+        if !crate::prof::on() || self.always_read || self.read_once.replace(false) {
             return self.read(ctx);
         }
         self.profile_wait(ctx, idx, laps)
@@ -367,6 +370,13 @@ impl Offscreen {
 
     /// Profile mode: keeps the configured number of frames in flight (0 = wait for this one), then reads the
     /// frame back only when asked (an empty image otherwise).
+    /// The next render is read back even with the profiler on (whose in-flight path hands back an empty image): a
+    /// screenshot asked for that frame wins over the profile's no-read-back rule. That one frame's time includes the
+    /// read-back.
+    pub fn read_next(&self) {
+        self.read_once.set(true);
+    }
+
     fn profile_wait(
         &self,
         ctx: &GpuContext,
