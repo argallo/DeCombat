@@ -19,9 +19,15 @@ server trusts.
 
 No. See [NOTICE.md](../NOTICE.md).
 
+## My ping is high. Can I play on my own PC?
+
+Yes. [LOCAL_PLAY.md](LOCAL_PLAY.md) runs the server, the bots and the game on your PC, so your ping is that of your own
+machine. Your progress there is local: it is not shared with the public servers.
+
 ## How do I play with bots?
 
-[BOTS.md](BOTS.md) shows how to fill a room with bots on your own machine or your own server.
+On a public server, [BOTS.md](BOTS.md) starts a few bots on your PC that join the room you are in. On your own PC,
+[LOCAL_PLAY.md](LOCAL_PLAY.md) starts them together with a server of your own.
 
 ## What is the difference between Vanilla, Vanilla++ and modded servers?
 
@@ -39,7 +45,8 @@ mod on their own modded server with no review.
 
 ## Can I run my own server?
 
-Yes. Start with [SERVER.md](SERVER.md). You need the client folder or a smaller server ROM ([SERVER_ROM.md](SERVER_ROM.md)).
+Yes. For yourself with bots, start with [LOCAL_PLAY.md](LOCAL_PLAY.md). For other players, start with
+[SERVER.md](SERVER.md). You need the client folder or a smaller server ROM ([SERVER_ROM.md](SERVER_ROM.md)).
 
 ## The game crashes a moment after it starts
 

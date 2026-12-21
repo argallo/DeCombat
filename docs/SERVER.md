@@ -1,6 +1,7 @@
 # SERVER.md: running a DeCombat server on its own
 
-How to start, watch and stop `dc-lobby-server` without a client, as an operator. Firewall and router set-up for
+How to start, watch and stop `dc-lobby-server` without a client, as an operator. A server on your own PC just for
+yourself, with bots: [LOCAL_PLAY.md](LOCAL_PLAY.md). Firewall and router set-up for
 players outside your network: [HOSTING.md](../HOSTING.md). Rules referred to here: LG-130 (graceful stop), LG-131
 (admin endpoint), LG-132 (a room closes when its last player leaves), LG-185 / LG-186 (network view) in
 [DC_DEFAULTS.md](../DC_DEFAULTS.md).
@@ -13,8 +14,8 @@ players outside your network: [HOSTING.md](../HOSTING.md). Rules referred to her
 - A `server.toml`: copy [examples/server.toml](../examples/server.toml) next to the exes and edit `[paths] rom`.
   Every other key of the full reference `crates/dc-config/server.example.toml` may be added.
 
-The minimal flag set is `--config`, `--dserver` (start a game server per room) and `--dserver-exe` (the game server
-is not found on its own). Everything else comes from the toml or has a built-in default:
+The minimal flag set is `--config` and `--dserver` (start a game server per room). The lobby starts the `dc-dserver`
+next to itself (LG-126); `--dserver-exe` names another. Everything else comes from the toml or has a built-in default:
 
 | what | toml key | flag | default |
 |---|---|---|---|

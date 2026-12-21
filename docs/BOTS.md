@@ -2,6 +2,9 @@
 
 A few bots that run on your PC and join you on a public lobby.
 
+The bots here play from your PC, but the match still runs on the public server, so they do not change your ping. If
+your ping is the problem, run the server on your own PC as well: [LOCAL_PLAY.md](LOCAL_PLAY.md).
+
 ## Simple use
 
 On Windows the bots are a download of their own (`DeCombat-win-<tag>-bots.zip`): unzip it into the same place as the

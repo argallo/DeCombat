@@ -235,8 +235,8 @@ cargo build --release -p dc-client -p dc-lobby-server -p dc-dserver -p dc-botcli
 CA_ROM="$HOME/CA/eu" cargo test --workspace                                    # ROM tests run with CA_ROM set
 ```
 
-Local play on loopback without the Windows launcher: `tools/play_local_mac.sh`, a transcription of the friend pack's
-`play_local.bat` (HOSTING.md "Local-play package"). **Written on Windows and not yet run.**
+Local play on loopback: `tools/play_local_mac.sh`, the macOS and Linux counterpart of the Windows launcher
+`tools/play_local.bat` ([LOCAL_PLAY.md](LOCAL_PLAY.md)). Its first run on a Mac is in "Mac session 1" above.
 
 ```sh
 tools/play_local_mac.sh rom/EU-ROM Player 3 TDM SnowValley      # the pilot creates and starts the room

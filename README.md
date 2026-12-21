@@ -87,6 +87,7 @@ clients. The playbook is [docs/MAPKIT_AGENTS.md](docs/MAPKIT_AGENTS.md), and the
 `dc-lobby-server` holds accounts and rooms and starts one `dc-dserver` per match. Both are configured by a `server.toml`
 (start from [examples/server.toml](examples/server.toml)) and need the client folder, or a smaller server ROM.
 
+- [docs/LOCAL_PLAY.md](docs/LOCAL_PLAY.md): a server on your own PC for yourself, with bots.
 - [docs/SERVER.md](docs/SERVER.md): start, stop, watch, back up.
 - [HOSTING.md](HOSTING.md): ports, firewall and accounts for players outside your network.
 - [docs/VPS.md](docs/VPS.md): the servers on a Linux VPS, including several instances on one box.
@@ -95,7 +96,8 @@ clients. The playbook is [docs/MAPKIT_AGENTS.md](docs/MAPKIT_AGENTS.md), and the
 
 ## Play with bots
 
-[docs/BOTS.md](docs/BOTS.md) shows how to fill a room with bots on your own machine or your own server.
+- **High ping?** Run the server, the bots and the game on your own PC: [docs/LOCAL_PLAY.md](docs/LOCAL_PLAY.md).
+- **On a public server:** [docs/BOTS.md](docs/BOTS.md) starts a few bots on your PC that join the room you are in.
 
 ## Report a bug
 

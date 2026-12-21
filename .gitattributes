@@ -17,3 +17,6 @@ examples/mods/**/*.r16 binary
 # lobby embeds are bytes, so a rebuild on any system can be compared with what is committed
 web/admin/** text eol=lf
 crates/dc-lobby-server/src/admin_app/** -text
+# batch files are stored with CRLF as they are: people download them straight from the repository page, and cmd.exe
+# can lose its place at a label in a file with LF endings
+*.bat -text

@@ -112,7 +112,8 @@ dashboard's Sync packs button and `tools/vps/packs_sync.sh` do the same as root 
 
 ## Playing alone with bots
 
-See [docs/BOTS.md](docs/BOTS.md).
+A server on your own PC for yourself, with bots, needs nothing of this page (no open port, no account set-up):
+[docs/LOCAL_PLAY.md](docs/LOCAL_PLAY.md). Bots that join you on someone else's server: [docs/BOTS.md](docs/BOTS.md).
 
 ## Accounts
 
